@@ -1164,7 +1164,7 @@ pub fn write_triage(w: &mut impl fmt::Write, node: &str, snap: &SnapshotV1) -> f
     }
 }
 
-/// Std convenience: print the pulse table to stderr (dev hotkey /
+/// Std convenience: print the pulse table to stderr (dev shortcut /
 /// telemetry console trigger). Cold path — snapshot first, render outside the lock.
 #[cfg(feature = "std")]
 pub fn print_health(node: &'static str, snap: &SnapshotV1, policy: &AnomalyPolicy) {

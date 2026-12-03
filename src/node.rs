@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 
 /// One recorded fault: what, where, in which transaction.
 ///
-/// `detail` carries the invariant predicate's reason (`"cps == 0"`,
+/// `detail` carries the invariant predicate's reason (`"rate == 0"`,
 /// `interval=359999640000`, …) for [`FaultKind::PoisonedPayload`] breachers
 /// and is `None` for every other kind. Static fast path stays zero-cost;
 /// owned text rides `alloc` (see [`FaultDetail`]).
@@ -922,7 +922,7 @@ impl SnubberNodeBuilder {
     ///
     /// ```rust
     /// use snubber::{FaultAction, FaultKind, FaultPolicy, LogLevel, SnubberNode};
-    /// let node = SnubberNode::builder("clicker_engine")
+    /// let node = SnubberNode::builder("worker_engine")
     ///     .policy(FaultKind::StaleEpoch, FaultPolicy::arm(
     ///         FaultAction::DiscardSilently,
     ///         LogLevel::Debug,
@@ -1936,7 +1936,7 @@ impl SnubberNode {
         SnubberNodeBuilder::new(name)
     }
 
-    /// Preset: desktop daemon / GUI app (clicker, Tauri, Win32 hooks).
+    /// Preset: desktop daemon / GUI app (automation script, Tauri, Win32 hooks).
     /// Single-flight critical path, breaker on 3 consecutive drops,
     /// console reporter armed with a small budget.
     #[must_use]
@@ -3198,15 +3198,15 @@ impl SnubberNode {
     /// ```rust
     /// use snubber::SnubberNode;
     /// #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    /// enum Clicker { Idle, Running }
-    /// let node = SnubberNode::builder("clicker-sm").build();
-    /// let mut state = Clicker::Idle;
-    /// node.transition(&mut state, Clicker::Running, || {}, |s| {
-    ///     assert_eq!(*s, Clicker::Idle);
+    /// enum Machine { Idle, Running }
+    /// let node = SnubberNode::builder("machine-sm").build();
+    /// let mut state = Machine::Idle;
+    /// node.transition(&mut state, Machine::Running, || {}, |s| {
+    ///     assert_eq!(*s, Machine::Idle);
     ///     Ok::<(), &'static str>(())
     /// })
     /// .unwrap();
-    /// assert_eq!(state, Clicker::Running);
+    /// assert_eq!(state, Machine::Running);
     /// ```
     #[track_caller]
     pub fn transition<S, T, E, R, W>(
@@ -3471,7 +3471,7 @@ impl SnubberNode {
     ///
     /// Arm a tracked guard behind an admission boundary invariant gate.
     ///
-    /// Rust types are not enough: `cps: u32` accepts `0` (division by
+    /// Rust types are not enough: `rate: u32` accepts `0` (division by
     /// zero) and `999999` (saturated dispatcher) with a straight face. The
     /// `invariant` predicate enforces domain constraints for this node —
     /// it runs BEFORE the epoch gate and the bulkhead, so poison never
@@ -3479,11 +3479,11 @@ impl SnubberNode {
     ///
     /// ```rust
     /// use snubber::SnubberNode;
-    /// struct Params { cps: u32, jitter_percent: u32 }
-    /// let node = SnubberNode::builder("clicker").build();
-    /// let p = Params { cps: 120, jitter_percent: 20 };
+    /// struct Params { rate: u32, jitter_percent: u32 }
+    /// let node = SnubberNode::builder("worker").build();
+    /// let p = Params { rate: 120, jitter_percent: 20 };
     /// let guard = node.enter_checked(1, 7, &p, |p| {
-    ///     if p.cps == 0 || p.cps > 200 { return Err("cps == 0 or cps > 200"); }
+    ///     if p.rate == 0 || p.rate > 200 { return Err("rate == 0 or rate > 200"); }
     ///     if p.jitter_percent > 100 { return Err("jitter_percent > 100"); }
     ///     Ok(())
     /// }, || {})?;

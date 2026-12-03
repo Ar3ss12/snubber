@@ -1,38 +1,38 @@
 //! Transition state machine + orphan contract pins.
 use snubber::{NoOrphanGuard, OrphanGuard, SnubberNode};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Clicker {
+enum Machine {
     Idle,
     Running,
 }
 #[test]
 fn transition_moves_one_enum_atomically() {
     let node = SnubberNode::builder("sm/one").build();
-    let mut state = Clicker::Idle;
+    let mut state = Machine::Idle;
     node.transition(
         &mut state,
-        Clicker::Running,
+        Machine::Running,
         || {},
         |s| {
-            assert_eq!(*s, Clicker::Idle);
+            assert_eq!(*s, Machine::Idle);
             Ok::<(), &'static str>(())
         },
     )
     .expect("move");
-    assert_eq!(state, Clicker::Running);
+    assert_eq!(state, Machine::Running);
 }
 #[test]
 fn transition_failure_keeps_old_state() {
     let node = SnubberNode::builder("sm/old").build();
-    let mut state = Clicker::Idle;
+    let mut state = Machine::Idle;
     let r = node.transition(
         &mut state,
-        Clicker::Running,
+        Machine::Running,
         || {},
         |_| Err::<(), &'static str>("jammed"),
     );
     assert!(r.is_err());
-    assert_eq!(state, Clicker::Idle, "old state restored");
+    assert_eq!(state, Machine::Idle, "old state restored");
     let s = node.stats();
     assert_eq!(s.committed, 0);
     assert_eq!(s.explicit_aborts + s.implicit_drops, 1);

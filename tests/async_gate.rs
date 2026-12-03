@@ -79,7 +79,7 @@ fn gate_admits_and_classifies_every_refusal() {
     assert_eq!(retry_after_ms(&EnterError::StaleEpoch), 0);
     assert!(backpressure_of(&EnterError::StaleEpoch).is_none());
     assert_eq!(
-        classify(&EnterError::InvariantBreach("cps == 0")),
+        classify(&EnterError::InvariantBreach("rate == 0")),
         Refusal::BadRequest,
         "bad input → 400"
     );

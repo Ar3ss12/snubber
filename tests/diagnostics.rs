@@ -224,45 +224,45 @@ fn streaming_anomaly_scan_matches_the_vec_wrapper() {
 
 #[test]
 fn diagnostic_line_and_health_render() {
-    let node = SnubberNode::builder("click_worker").build();
+    let node = SnubberNode::builder("worker").build();
     node.report(FaultKind::Panic, 1, 1);
     let snap = node.snapshot_v1();
     let policy = AnomalyPolicy::default();
-    let hits = find_anomalies_for_snapshot("click_worker", &snap, &policy);
+    let hits = find_anomalies_for_snapshot("worker", &snap, &policy);
     let cat = hits
         .iter()
         .find(|h| h.kind == AnomalyKind::Catastrophic)
         .expect("catastrophic");
-    let line = diagnostic_line("click_worker", cat, &snap);
+    let line = diagnostic_line("worker", cat, &snap);
     assert!(line.starts_with("[DIAG 0x"), "got {line}");
     assert!(line.contains("catastrophic_fault"));
 
     let mut buf = String::new();
-    write_health(&mut buf, "click_worker", &snap, &policy).expect("render");
+    write_health(&mut buf, "worker", &snap, &policy).expect("render");
     assert!(buf.contains("[SNUBBER PULSE]"));
     assert!(buf.contains("CRITICAL: 1 breaches"));
 
     let mut diag = String::new();
-    write_diagnostic_line(&mut diag, "click_worker", cat, &snap).expect("diag");
+    write_diagnostic_line(&mut diag, "worker", cat, &snap).expect("diag");
     assert_eq!(diag, line);
 }
 
 #[test]
 fn registry_boards_explicit_handles() {
-    let click = SnubberNode::builder("click").build();
-    let hotkey = SnubberNode::builder("hotkey").build();
-    hotkey.report(FaultKind::Panic, 1, 1);
+    let quiet = SnubberNode::builder("quiet").build();
+    let faulty = SnubberNode::builder("faulty").build();
+    faulty.report(FaultKind::Panic, 1, 1);
     let mut board = NodeSet::new();
     assert!(board.is_empty());
-    board.register("click", &click);
-    board.register("hotkey", &hotkey);
+    board.register("quiet", &quiet);
+    board.register("faulty", &faulty);
     assert_eq!(board.len(), 2);
     let snaps = board.snapshots();
     assert_eq!(snaps.len(), 2);
-    assert_eq!(snaps[0].0, "click");
+    assert_eq!(snaps[0].0, "quiet");
     let policy = AnomalyPolicy::default();
     let hits = board.find_all_anomalies(&policy);
-    assert!(hits.iter().any(|h| h.node == "hotkey"));
+    assert!(hits.iter().any(|h| h.node == "faulty"));
     board.clear();
     assert!(board.is_empty());
 }

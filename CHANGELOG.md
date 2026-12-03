@@ -6,8 +6,8 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## 0.7.7 — unreleased
 
-No library change: no `src/` behavior moved since 0.7.6 — the only `src/` edit
-is a rustdoc example string (see Documentation). What changed is what the
+No library change: no `src/` behavior moved since 0.7.6 — the only `src/` edits
+are rustdoc example strings (see Documentation). What changed is what the
 project can prove about itself: the bench suite got the rows that were
 missing, the storm harnesses got a declared report schema plus machine
 identity, and the doc gate got three new oracles — so a published number is
@@ -238,6 +238,20 @@ Nothing here is additive to the public API.
 - The same node-name string lived in the rustdoc examples (`src/diagnostics.rs`,
   `src/node.rs`); it is `worker` there too, so the guide and the API docs
   quote one line instead of two.
+- The rustdoc examples carried the rest of that application: a `clicker_engine`
+  node, an `enum Clicker` state machine, a `clicker-sm` node and a
+  `builder("clicker")` whose payload counted `cps` (clicks per second); the
+  `desktop()` preset advertised "(clicker, Tauri, Win32 hooks)". They read
+  `worker_engine`, `enum Machine`, `machine-sm` and `builder("worker")` with a
+  `rate` payload now, and the preset reads "(automation script, Tauri, Win32
+  hooks)". The test twins moved with them — `tests/invariants.rs` (the
+  `enter_checked` mirror: `ClickParams` became `RateParams`, `cps` became
+  `rate`), `tests/transition_orphan.rs` (`enum Clicker` became `enum Machine`),
+  `tests/erased.rs` and `tests/async_gate.rs` (the quoted `"cps == 0"` detail
+  string) and `tests/diagnostics.rs` (the `click_worker`, `click` and `hotkey`
+  node names) — because a doc that names one thing while its test names
+  another is exactly the drift the doc gate exists to catch.
+
 
 ## 0.7.6 — 2026-10-30
 

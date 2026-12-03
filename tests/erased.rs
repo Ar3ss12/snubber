@@ -107,10 +107,10 @@ fn erased_guard_rejection_boxes_nothing() {
 
 #[test]
 fn fault_detail_static_is_zero_cost() {
-    let d = FaultDetail::Static("cps == 0");
+    let d = FaultDetail::Static("rate == 0");
     assert!(d.is_static());
-    assert_eq!(d.detail(), "cps == 0");
-    assert_eq!(d.to_string(), "cps == 0");
+    assert_eq!(d.detail(), "rate == 0");
+    assert_eq!(d.to_string(), "rate == 0");
     let from: FaultDetail = "interval == 0".into();
     assert_eq!(from.detail(), "interval == 0");
 }

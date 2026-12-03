@@ -43,14 +43,14 @@ const _: () = {
 // 2. Admission Boundary: Invariant Validation (`enter_checked`)
 // ============================================================================
 
-struct ClickParams {
-    cps: u32,
+struct RateParams {
+    rate: u32,
     jitter_percent: u32,
 }
 
-fn physics(p: &ClickParams) -> Result<(), &'static str> {
-    if p.cps == 0 || p.cps > 200 {
-        return Err("cps == 0 or cps > 200");
+fn physics(p: &RateParams) -> Result<(), &'static str> {
+    if p.rate == 0 || p.rate > 200 {
+        return Err("rate == 0 or rate > 200");
     }
     if p.jitter_percent > 100 {
         return Err("jitter_percent > 100");
@@ -61,8 +61,8 @@ fn physics(p: &ClickParams) -> Result<(), &'static str> {
 #[test]
 fn valid_params_arm_normally() {
     let node = SnubberNode::builder("invariant_gate").build();
-    let p = ClickParams {
-        cps: 120,
+    let p = RateParams {
+        rate: 120,
         jitter_percent: 20,
     };
     node.enter_checked(1, 7, &p, physics, || {})
@@ -75,17 +75,17 @@ fn valid_params_arm_normally() {
 }
 
 #[test]
-fn zero_cps_rejected_at_the_admission_boundary() {
+fn zero_rate_rejected_at_the_admission_boundary() {
     let node = SnubberNode::builder("admission_boundary_zero").build();
-    let p = ClickParams {
-        cps: 0,
+    let p = RateParams {
+        rate: 0,
         jitter_percent: 20,
     };
     match node.enter_checked(1, 7, &p, physics, || {}) {
         Err(EnterError::InvariantBreach(reason)) => {
-            assert_eq!(reason, "cps == 0 or cps > 200");
+            assert_eq!(reason, "rate == 0 or rate > 200");
         }
-        _ => panic!("cps = 0 must breach"),
+        _ => panic!("rate = 0 must breach"),
     }
     let s = node.stats();
     // Hardware untouched: no slot armed, gate not advanced.
@@ -96,11 +96,11 @@ fn zero_cps_rejected_at_the_admission_boundary() {
     assert_eq!(fault.kind, FaultKind::PoisonedPayload);
     assert_eq!(
         fault.detail.as_ref().map(|d| d.detail()),
-        Some("cps == 0 or cps > 200")
+        Some("rate == 0 or rate > 200")
     );
     // Epoch 1 was never admitted — a LATER valid call with epoch 1 works.
-    let ok = ClickParams {
-        cps: 100,
+    let ok = RateParams {
+        rate: 100,
         jitter_percent: 0,
     };
     node.enter_checked(1, 8, &ok, physics, || {})
@@ -126,8 +126,8 @@ fn breach_fires_poison_policy_with_custom_command() {
             ),
         )
         .build();
-    let p = ClickParams {
-        cps: 999_999,
+    let p = RateParams {
+        rate: 999_999,
         jitter_percent: 0,
     };
     let _ = node.enter_checked(4, 1, &p, physics, || {});
@@ -138,8 +138,8 @@ fn breach_fires_poison_policy_with_custom_command() {
 #[test]
 fn breach_coordinates_point_at_the_call_site() {
     let node = SnubberNode::builder("admission_boundary_site").build();
-    let p = ClickParams {
-        cps: 50,
+    let p = RateParams {
+        rate: 50,
         jitter_percent: 150,
     };
     let _ = node.enter_checked(2, 2, &p, physics, || {});
