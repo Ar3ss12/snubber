@@ -8,40 +8,14 @@
 //!
 //! Skipped under Miri (OS process spawning is unsupported).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn example_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("exe");
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let bin = exe
-        .parent()
-        .expect("deps dir")
-        .parent()
-        .expect("profile dir")
-        .join("examples")
-        .join("16_streaming_checkpoint");
-    let bin = if cfg!(windows) {
-        bin.with_extension("exe")
-    } else {
-        bin
-    };
-    if !bin.exists() {
-        let mut build = Command::new("cargo");
-        build.args(["build", "--example", "16_streaming_checkpoint"]);
-        if profile == "release" {
-            build.arg("--release");
-        }
-        let status = build.status().expect("build example");
-        assert!(status.success(), "build 16_streaming_checkpoint");
-    }
-    assert!(bin.exists(), "example built: {bin:?}");
-    bin
+    common::example_bin("16_streaming_checkpoint")
 }
 
 fn work_dir(tag: &str) -> PathBuf {

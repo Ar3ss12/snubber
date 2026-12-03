@@ -1,6 +1,8 @@
 //! Process lifecycle supervision and token recovery: generation bump drops stale packets,
 //! pipe EOF fires the last-armed token. Deterministic supervisor, honest counters.
 
+mod common;
+
 use snubber::{
     DeathCause, EnterError, GenerationClock, PipeDrain, ProcessToken, SnubberEvent, SnubberNode,
     TransactionHeader, OP_COMMIT,
@@ -443,30 +445,7 @@ fn stdin_digest_chain_is_closed_tick0() {
     use snubber::{StateDigest, STATE_LEN};
     let mut bytes = [0u8; STATE_LEN];
     bytes[0] = 42;
-    let exe = std::env::current_exe().expect("exe");
-    let successor = exe
-        .parent()
-        .expect("deps dir")
-        .parent()
-        .expect("debug dir")
-        .join("examples")
-        .join("07_state_handoff");
-    let successor = if cfg!(windows) {
-        successor.with_extension("exe")
-    } else {
-        successor
-    };
-    if !successor.exists() {
-        // Build examples if not built yet, matching the active profile (debug vs release)
-        let mut build_cmd = std::process::Command::new("cargo");
-        build_cmd.args(["build", "--example", "07_state_handoff"]);
-        if !cfg!(debug_assertions) {
-            build_cmd.arg("--release");
-        }
-        let status = build_cmd.status().expect("build example");
-        assert!(status.success());
-    }
-    assert!(successor.exists(), "build examples first: {successor:?}");
+    let successor = common::example_bin("07_state_handoff");
     let digest = StateDigest::new(bytes);
     let mut cmd = std::process::Command::new(&successor);
     cmd.stdin(std::process::Stdio::piped());

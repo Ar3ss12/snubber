@@ -198,6 +198,7 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
+          mkdir -p target
           cargo test --locked 2>&1 | tee target/test-suite.log
 
       - name: Suite Health Gate
