@@ -7,7 +7,7 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 ## 0.7.7 — unreleased
 
 No library change: no `src/` behavior moved since 0.7.6 — the only `src/` edits
-are rustdoc example strings (see Documentation). What changed is what the
+are rustdoc strings: example strings and one doc comment (see Documentation). What changed is what the
 project can prove about itself: the bench suite got the rows that were
 missing, the storm harnesses got a declared report schema plus machine
 identity, and the doc gate got three new oracles — so a published number is
@@ -287,9 +287,17 @@ Nothing here is additive to the public API.
   guide). The two opening examples no longer repeat one business case:
   `Quick start` stays on the `server` preset, and `The delta` moved to a
   physical relay pin under the single-flight `desktop` preset — the preset now
-  sits where the resource really is single. `### Bulkhead Scope` stays (the
-  `probe_erased_auto` doc links to it) but keeps only the scope law and points
-  at Layer 2.
+  sits where the resource really is single. The README's `### Bulkhead Scope`
+  section went with the rest: the scope law lives in the API doc of
+  `probe_erased_auto` and in the User Guide it names, and the README stays a
+  showcase.
+- The `probe_erased_auto` doc comment pointed at the README's `Bulkhead Scope`
+  section, which is why that section had to stay. The pointer now names the
+  User Guide ("The iron law: WHO DOES THE WORK TAKES THE SLOT"), the README
+  section is gone, and
+  `tests/doc_sync.rs::test_erased_probe_bulkhead_scope_stays_documented` holds
+  the law in its two real homes while failing the suite if the internals creep
+  back into the README.
 
 
 

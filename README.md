@@ -159,14 +159,6 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
   CRC32 answers whether the system is healthy, and `assert_no_anomalies!()`
   turns that into a CI gate.
 
-### Bulkhead Scope
-
-`max_in_flight(N)` bounds **admissions**: the erased probe releases its slot at
-arm time, so it caps concurrent arm attempts, not live guarded transactions.
-Hold the slot for the guard's whole life (`enter_erased_holding_auto`) to bound
-live transactions. The full scope law: [Layer 2 in the
-guide](docs/USER_GUIDE.md#layer-2-concurrency-bulkhead-bounded-queues--backpressure).
-
 ---
 
 ## When to use / when not

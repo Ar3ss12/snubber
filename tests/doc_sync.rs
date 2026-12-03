@@ -114,6 +114,12 @@ fn test_low_level_entries_point_at_canonical() {
 /// owner had the six-line caveat deleted from the README's guarantee list,
 /// where it read as a legal disclaimer at the end of the wins; the pin moved
 /// with the text instead of being dropped, so the correction is still guarded.
+///
+/// On 2026-12-03 the README's `### Bulkhead Scope` section went the same way:
+/// the README is a showcase, and the scope law belongs where a reader who
+/// looks up `probe_erased_auto` actually is — the API doc, plus the guide it
+/// names. This tripwire now holds the law in those two homes AND keeps the
+/// internals out of the README.
 #[test]
 fn test_erased_probe_bulkhead_scope_stays_documented() {
     let guide = std::fs::read_to_string("docs/USER_GUIDE.md")
@@ -134,6 +140,11 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
         "TRIPWIRE FIRED: the User Guide stopped naming the HOLDING entry \
          (`enter_erased_holding_auto`) as the ceiling over live transactions."
     );
+    assert!(
+        guide.contains("### The iron law: WHO DOES THE WORK TAKES THE SLOT"),
+        "TRIPWIRE FIRED: the User Guide lost the heading the API doc names for \
+         the scope law — the pointer would dangle."
+    );
     let source = std::fs::read_to_string("src/node.rs")
         .expect("Failed to read src/node.rs for bulkhead-scope audit");
     let pos = source
@@ -144,12 +155,18 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
         doc_window.contains("Bulkhead scope"),
         "TRIPWIRE FIRED: probe_erased_auto doc lost the bulkhead-scope note."
     );
+    assert!(
+        doc_window.contains("docs/USER_GUIDE.md"),
+        "TRIPWIRE FIRED: probe_erased_auto doc must point at the scope law in \
+         the User Guide — the README no longer carries that section."
+    );
     let readme = std::fs::read_to_string("README.md")
         .expect("Failed to read README.md for bulkhead-scope audit");
     assert!(
-        readme.contains("### Bulkhead Scope"),
-        "TRIPWIRE FIRED: README lost the 'Bulkhead Scope' section that the \
-         probe_erased_auto doc comment links to."
+        !readme.contains("### Bulkhead Scope"),
+        "TRIPWIRE FIRED: README carries the 'Bulkhead Scope' section again — the \
+         scope law lives in the API doc of `probe_erased_auto` and in the User \
+         Guide; the README is a showcase, not the manual."
     );
 }
 

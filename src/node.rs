@@ -3315,7 +3315,8 @@ impl SnubberNode {
     /// slot is released immediately — `max_in_flight(N)` bounds concurrent
     /// admissions, not live erased transactions. Use
     /// [`Self::enter_erased_holding_auto`] when the ceiling must bound live
-    /// transactions (see "Bulkhead Scope" in the crate README).
+    /// transactions. The scope law with its boundary spelled out:
+    /// `docs/USER_GUIDE.md`, "The iron law: WHO DOES THE WORK TAKES THE SLOT".
     #[track_caller]
     #[cfg(feature = "alloc")]
     pub fn probe_erased_auto<F: FnOnce() + Send + 'static>(
@@ -3440,8 +3441,8 @@ impl SnubberNode {
         // Probe settlement is DEFERRED to the erased guard's real
         // outcome — see `probe_erased`. The supervised path stays a PROBE
         // admission on purpose: a slot that outlives a process generation
-        // change would block the replacement (see "Bulkhead Scope" in the
-        // crate README).
+        // change would block the replacement (see the scope law in
+        // `docs/USER_GUIDE.md`).
         let probed = self.enter_inner(seq, seq, None, || {})?;
         let was_probe = {
             let mut g = probed;
