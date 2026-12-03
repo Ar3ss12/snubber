@@ -127,7 +127,14 @@ fn sync_parking_lands_in_dwell() {
     let armed = Arc::new(AtomicBool::new(false));
     let releaser_armed = Arc::clone(&armed);
     let releaser = std::thread::spawn(move || {
+        // Deadline, not a retry count (F21): the releaser must observe the
+        // arm inside the budget even when the runner is loaded.
+        let arm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !releaser_armed.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < arm_deadline,
+                "releaser never observed the arm"
+            );
             std::thread::yield_now();
         }
         holder.commit();

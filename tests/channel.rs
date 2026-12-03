@@ -37,6 +37,10 @@ fn four_senders_one_host_reject_new() {
                 };
                 // Throttle is pacing, not loss: sleep the advised wait and retry.
                 // On transient Full under concurrent race, count shed and retry with yield.
+                // Deadline-bounded retry (F21): a count-bounded spin would
+                // give up before the consumer drains the gateway on a
+                // loaded runner.
+                let send_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     match door.send(c) {
                         Ok(()) => {
@@ -45,6 +49,10 @@ fn four_senders_one_host_reject_new() {
                         }
                         Err(GatewaySendError::Full) => {
                             shed += 1;
+                            assert!(
+                                std::time::Instant::now() < send_deadline,
+                                "gateway stayed full for 10s"
+                            );
                             std::thread::yield_now();
                         }
                         Err(GatewaySendError::Throttled { retry_after_ms, .. }) => {
@@ -64,7 +72,14 @@ fn four_senders_one_host_reject_new() {
     }
     let mut admitted = 0u64;
     let mut joined = false;
+    // Deadline-bounded drain (F21): the senders are scheduled by the OS, so
+    // the wait is bounded by wall time, never by a spin count.
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
+        assert!(
+            std::time::Instant::now() < drain_deadline,
+            "gateway drain did not finish in 10s"
+        );
         match host.try_recv() {
             Some(_) => {
                 let _g = node.enter(admitted + 1, admitted + 1, || {}).expect("host");
@@ -177,6 +192,7 @@ fn depth_counter_returns_to_zero_after_concurrent_storm() {
         producers.push(std::thread::spawn(move || {
             for i in 0..PER_PRODUCER {
                 let item = (p as u64) << 32 | i;
+                let send_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     match tx.send_critical(item) {
                         Ok(()) => {
@@ -184,6 +200,10 @@ fn depth_counter_returns_to_zero_after_concurrent_storm() {
                             break;
                         }
                         Err(snubber::GatewaySendError::Full) => {
+                            assert!(
+                                std::time::Instant::now() < send_deadline,
+                                "critical gateway stayed full for 10s"
+                            );
                             std::thread::yield_now();
                         }
                         Err(e) => panic!("unexpected gateway error: {e:?}"),

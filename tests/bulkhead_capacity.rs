@@ -155,6 +155,8 @@ fn hard_clamp_slots_guarantees_ceiling_under_evict_oldest_stress() {
                 let task_id = thread_id as u64 * 1000 + i;
                 match n.enter(task_id, task_id, || {}) {
                     Ok(guard) => {
+                        // F21: contention yield, not a wait — the point is to
+                        // hold the slot ACROSS a yield so a peer must bounce.
                         std::thread::yield_now();
                         guard.commit();
                     }

@@ -208,6 +208,21 @@ Nothing here is additive to the public API.
   They parse cleanly in local UTF-8 and are decoded as cp1252 on the Windows
   runner, where the last byte of each arrives as `U+201D`; the file is pure
   ASCII now, and the new byte-level gate keeps it that way.
+- A wait for an event another thread produces is no longer bounded by a retry
+  count. `tests/supervisor.rs::supervisor_with_lease_terminates_hung_worker_and_rescues_token`
+  failed once under parallel load on `assert!(drain.eof(), "pipe must hit EOF after
+  worker is killed")`: the EOF wait was `for _ in 0..50 { ... yield_now(); }`, and
+  `yield_now` is a scheduler hint, not a wait — fifty of them can retire before the
+  drain thread gets a timeslice, so the "timeout" was zero and the test passed only
+  because the machine was idle. It and four more waits (two gateway retries in
+  `tests/channel.rs`, the gateway drain wait, the releaser arm in `tests/profiling.rs`)
+  are bounded by an `Instant::now()` deadline now, and the yields that are NOT waits
+  (a contention yield, a worker idle spin, a manual executor) say so with an `F21:`
+  marker. The new
+  `tests/doc_sync.rs::test_waits_are_deadline_bounded_not_count_bounded` scans every
+  `tests/*.rs` and fails the suite naming file:line when a `yield_now()` sits in a
+  loop with neither a deadline nor an `F21:` marker; a planted count-bounded wait
+  fails it, so the gate is not vacuous.
 
 ### Removed
 

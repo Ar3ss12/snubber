@@ -397,6 +397,8 @@ fn spawn_guarded_binds_thread_guard_leash() {
                     Directive::Pause => {
                         let _ = conduit.wait_for_resume();
                     }
+                    // F21: the worker idles here until the test sends the
+                    // cancel directive; the test owns that deadline.
                     _ => std::thread::yield_now(),
                 }
             }
@@ -567,14 +569,18 @@ fn supervisor_with_lease_terminates_hung_worker_and_rescues_token() {
     );
     worker_thread.join().expect("worker terminated");
 
-    // Wait for EOF on pipe after termination
-    for _ in 0..50 {
-        if drain.eof() {
-            break;
-        }
+    // Wait for EOF on pipe after termination. The bound is a WALL-CLOCK
+    // deadline, not a retry count: `yield_now` is a scheduler hint, so a
+    // count-bounded spin can retire before the drain thread ever gets a
+    // timeslice and fail under parallel load (F21).
+    let eof_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !drain.eof() {
+        assert!(
+            std::time::Instant::now() < eof_deadline,
+            "pipe must hit EOF after worker is killed"
+        );
         std::thread::yield_now();
     }
-    assert!(drain.eof(), "pipe must hit EOF after worker is killed");
 
     // Reclaim armed token
     let rescued = Arc::new(AtomicU32::new(0));

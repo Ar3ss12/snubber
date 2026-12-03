@@ -39,6 +39,8 @@ fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
     loop {
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(v) => return v,
+            // F21: manual executor — this thread drives the future, so the
+            // spin is the driver, not a wait on another thread.
             std::task::Poll::Pending => std::thread::yield_now(),
         }
     }

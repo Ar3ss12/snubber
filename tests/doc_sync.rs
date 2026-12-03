@@ -2865,3 +2865,108 @@ fn test_powershell_scripts_are_pure_ascii() {
          quote characters: {offenders:?}"
     );
 }
+
+/// F21: a wait for an event another thread produces is bounded by a
+/// WALL-CLOCK deadline, never by a retry count. `yield_now` is a scheduler
+/// hint, not a wait: a count-bounded spin can retire before the other thread
+/// ever gets a timeslice, so it passes on an idle machine and fails under
+/// parallel load — the 50-yield EOF wait in `tests/supervisor.rs` failed
+/// exactly that way while every other run was green. Every `yield_now()` in
+/// a test therefore needs either a deadline inside its own loop or an
+/// explicit `F21:` marker saying why that yield is not a wait.
+#[test]
+fn test_waits_are_deadline_bounded_not_count_bounded() {
+    // Spelled in pieces so this scanner never reads its own needle.
+    let needle = ["yield_", "now()"].concat();
+    let mut offenders: Vec<String> = Vec::new();
+
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("tests")
+        .expect("read tests/ directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+
+    for path in &files {
+        let source = std::fs::read_to_string(path).expect("read test source");
+        let lines: Vec<&str> = source.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains(&needle) {
+                continue;
+            }
+            // The enclosing loop: the nearest header above whose block still
+            // contains this line. Indentation is the block boundary because
+            // rustfmt owns the shape of this tree.
+            let indent = wait_indent(line);
+            let mut owner = None;
+            for header in (0..i).rev() {
+                let trimmed = lines[header].trim_start();
+                let is_loop_header = trimmed.starts_with("for ")
+                    || trimmed.starts_with("while ")
+                    || trimmed.starts_with("loop {")
+                    || trimmed.starts_with("loop{");
+                if !is_loop_header || wait_indent(lines[header]) >= indent {
+                    continue;
+                }
+                if i <= wait_block_end(&lines, header) {
+                    owner = Some(header);
+                    break;
+                }
+            }
+            let Some(header) = owner else {
+                continue; // not inside a loop: nothing to bound
+            };
+            let end = wait_block_end(&lines, header);
+            let block = lines[header..=end].join("\n");
+            let deadline_bounded = block.contains("Instant::now()")
+                || block.contains(".elapsed()")
+                || block.contains("elapsed(")
+                || block.contains("deadline");
+            if deadline_bounded {
+                continue;
+            }
+            // A yield that is NOT a wait says so: an explicit F21 marker in
+            // the block names why no deadline applies.
+            if line.contains("F21:")
+                || (i > 0 && lines[i - 1].contains("F21:"))
+                || block.contains("F21:")
+            {
+                continue;
+            }
+            offenders.push(format!(
+                "{}:{}: yield_now() inside a wait with no deadline — bound it by \
+                 Instant::now() + Duration, or mark the site with F21: and say why \
+                 it is not a wait",
+                path.display(),
+                i + 1
+            ));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "TRIPWIRE FIRED: a wait bounded by a retry count instead of a deadline: \
+         {offenders:?}"
+    );
+}
+
+/// Indentation of a line in spaces. rustfmt owns the shape of this tree, so
+/// indentation is the block boundary the scanner reads.
+fn wait_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Last line of the block opened by the loop header at `header`: the first
+/// following non-empty line whose indentation is back at the header's level.
+fn wait_block_end(lines: &[&str], header: usize) -> usize {
+    let level = wait_indent(lines[header]);
+    for (i, line) in lines.iter().enumerate().skip(header + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if wait_indent(line) <= level {
+            return i;
+        }
+    }
+    lines.len().saturating_sub(1)
+}
