@@ -6,16 +6,30 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## 0.7.7 — unreleased
 
-No library change: no `src/` behavior moved since 0.7.6 — the only `src/` edits
-are rustdoc strings: example strings and one doc comment (see Documentation). What changed is what the
-project can prove about itself: the bench suite got the rows that were
-missing, the storm harnesses got a declared report schema plus machine
-identity, and the doc gate got three new oracles — so a published number is
-now re-derived from a committed artifact instead of being asserted in prose.
-Nothing here is additive to the public API.
+One library change, and it is a correctness fix: the rollback phase view is
+now PER BODY instead of per node (see Fixed). The rest of the release is
+about what the project can prove about itself: the bench suite got the rows
+that were missing, the storm harnesses got a declared report schema plus
+machine identity, and the doc gate got three new oracles — so a published
+number is now re-derived from a committed artifact instead of being asserted
+in prose. The public API grows by one field and one constant; nothing
+breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
 
 ### Added
 
+- `RollbackPhase::untracked` counts the rollback bodies that ran WITHOUT a
+  registry slot: the node's live-body registry holds at least 16 bodies
+  (`max_in_flight + 4` above that), up to the new
+  `snubber::ROLLBACK_BODY_SLOTS_MAX` (64). While the counter is non-zero the
+  phase view can UNDER-report — a stall of an unnamed body can be missed —
+  and it never over-reports, because an age always belongs to the body it
+  names.
+- `snubber::ROLLBACK_BODY_SLOTS_MAX` — the published ceiling for the
+  live-body registry, beside the other ceilings the crate exports.
+- `tests/rollback_phase.rs` — the concurrency law of the rollback phase,
+  from OUTSIDE the crate: a hung body named with its own identity, a
+  settled body that lends its age to nobody, a clock that follows the
+  survivor, and eight bodies at once that never mix their identities.
 - Two bench groups for the APIs the docs carried as structure without a
   measurement: `layer2_watchdogs` (`MemoryTrend::sample`,
   `MemoryTrend::verdict`, `HandleWatch::sample`, `jitter_ms`,
@@ -123,6 +137,29 @@ Nothing here is additive to the public API.
 
 ### Fixed
 
+- Mixed telemetry in the rollback phase under `max_in_flight > 1`. The node
+  kept `epoch`, `task_id` and the clock stamp as three NODE-GLOBAL
+  scalars: every new rollback body overwrote the identity, so
+  `watchdog::poll_rollback_node` could report a hung body's AGE next to a
+  newer body's task id — measured against the pre-fix mirror as
+  `RollbackStall { epoch: 2, task_id: 22, elapsed_ms: 1201, budget_ms: 1000 }`
+  while body 1 was the one hanging. The stamp was written once per busy
+  period and never cleared, so a body that began while another one was
+  alive inherited the FIRST body's start: a false `RollbackStall` for a body
+  that never ran long. The mirror now holds a REGISTRY of live bodies (one
+  slot each, released when the body settles) and the view answers with the
+  OLDEST live body, so an age and an identity always belong to the same
+  transaction. `RollbackPhase::epoch` and `RollbackPhase::task_id` now
+  name that body (they used to name whichever body started LAST) and read
+  `0` while no body runs. Pinned by the four cases in
+  `tests/rollback_phase.rs` (all four fail against the pre-fix mirror with
+  exactly the reported symptoms) and by five unit tests on the private
+  stamp API in `src/node.rs`.
+- The registry's slot claim uses a STRONG compare-exchange: a weak one may
+  fail SPURIOUSLY (Miri does exactly that), and every spurious failure
+  would skip a free slot for good — the registry would shrink, bodies
+  would count as untracked and the view would under-report. Miri caught it
+  on the first run of the new suite; native runs never showed it.
 - Integration tests spawning compiled examples (`tests/checkpoint_loop.rs`,
   `tests/supervisor_memory_loop.rs`, and
   `tests/supervisor.rs::stdin_digest_chain_is_closed_tick0`) assumed

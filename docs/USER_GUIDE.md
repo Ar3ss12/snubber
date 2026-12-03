@@ -131,6 +131,12 @@ the body sooner), the 0.6-shaped `poll_rollback(&node, my_budget_ms)` still
 takes it explicitly — it can be stricter than the builder, but it can no
 more manufacture age than the node form.
 
+The verdict names ONE transaction: the OLDEST live body, with that body's
+own age. A node with `max_in_flight > 1` can run several rollback bodies
+at once, and the view never mixes them — the age you read belongs to the
+body the verdict names. A body that settles releases its record, so the
+next body never inherits a dead body's age.
+
 **What to do instead of re-locking the foreign mutex.** Queue the
 compensating action (a lock-free send, an atomic flag) and let the thread
 that owns the lock apply it after your body returns. If the lock is truly
@@ -140,11 +146,22 @@ switch belongs to your supervisor (`Supervisor`), and the in-process
 alternative is this verdict. Worked example:
 `examples/20_rollback_budget.rs` (finishes while its worker stays wedged).
 
-* `active`, `epoch`, `task_id` and `reentries` always work: two atomic
-  writes per body, no clock read, nothing to configure.
+* `active`, `epoch`, `task_id` and `reentries` always work: one
+  registry slot per live body, no clock read, nothing to configure.
+* `epoch`, `task_id` and `elapsed_ms` belong to the SAME body — the OLDEST
+  live one. With `max_in_flight > 1` several bodies run at once, and the
+  view never mixes them: the age you read is the age of the body it
+  names. A body that settles releases its record, so the next body starts
+  from zero instead of inheriting a dead body's age (which would read as
+  a stall that never happened).
 * `elapsed_ms`, `max_ms` and `stalls` need a budget:
   `SnubberNode::builder(..).rollback_budget_ms(200)`. Until one is armed
   they stay `0` — the default keeps the abort path clock-free.
+* `untracked` counts bodies that ran without a registry slot: the node
+  holds at least 16 live bodies (`max_in_flight + 4` above that), up to
+  `snubber::ROLLBACK_BODY_SLOTS_MAX`. While that counter is non-zero the
+  view can UNDER-report (a stall of an unnamed body can be missed) — it
+  never over-reports, because an age always belongs to the body it names.
 * An overrun is a NAMED fault, not just a counter: a body that returns
   after its budget lands in `stats().reported[FaultKind::RollbackStall]`,
   in `last_fault`, in the flight ring, and through the default policy
@@ -155,7 +172,9 @@ alternative is this verdict. Worked example:
 * Honest limits: guards you build by hand (`SnubberGuard::new`,
   `ErasedGuard::new`) carry no node handle and are invisible; a body that
   waits on a foreign lock shows as `active` forever — that is the finding,
-  not a gap. Reference: `tests/rollback_guardrails.rs`.
+  not a gap. Reference: `tests/rollback_guardrails.rs` (the parked,
+  overrun and unarmed shapes) and `tests/rollback_phase.rs` (the
+  concurrent ones).
 
 ### Re-entrant admission from a rollback body is a policy
 
@@ -2115,10 +2134,10 @@ never disagree with the chapter map above.
 | `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B on the guard (304 → 320); caller's `Arc` is the only allocation | Same verdicts for per-thread state (thread handle, worker counter); wins over the plain `fn` when both are attached |
 | `guard.stall_kind()` | 1.5 / std | 1 clock + 1 sample | Non-destructive hang verdict (no settle) |
 | `guard.check_timeout()` | 1.5 / std | 1 clock + 1 sample | Cooperative watchdog: `WithinBudget` / `TimedOut` / `SpinDetected` / `DeadlockSuspected` |
-| `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over phase atomics, no lock/alloc | Outside verdict: a rollback body older than the node's own `rollback_budget_ms`, with `epoch`/`task_id`; books nothing |
+| `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the OLDEST live rollback body, past the node's own `rollback_budget_ms`, with THAT body's `epoch`/`task_id`; books nothing |
 | `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | 0.6 shape, kept for callers that outrank the builder; cannot manufacture age |
 | `node.rollback_budget_ms()` | 1 / std | 1 field read | The armed budget, so the watcher and the builder cannot disagree |
-| `node.rollback_phase()` | 1 / std | 7 relaxed atomic loads (+1 clock read only while a body is armed), no lock/alloc | Live rollback view: `active`, `epoch`, `task_id`, `elapsed_ms`, `budget_ms`, `max_ms`, `stalls`, `reentries` |
+| `node.rollback_phase()` | 1 / std | 1 pass over the live-body registry (relaxed loads, +1 clock read only while a body is armed), no lock/alloc | Live rollback view, PER BODY: `active`, `epoch`, `task_id`, `elapsed_ms`, `budget_ms`, `max_ms`, `stalls`, `reentries`, `untracked` |
 | `node.builder(..).rollback_budget_ms(n)` | 1 / std | per body: 1 `active` add + 1 `active` sub + 2 identity stores; `started_ms` is written only by the begin that found the count empty and never cleared; 1 clock read when `n > 0` | Arms the rollback clock; off by default, so `abort`/drop stays clock-free |
 | `RollbackReentrancy::{Allow, Refuse}` + `.rollback_reentrancy(..)` | 1 / std | 1 relaxed load per admission; TLS marker read only while a body is active | Policy for an admission attempted from this node's own rollback thread: `Refuse` returns `EnterError::RollbackReentrant` before any lock |
 | `IsrBridge::try_push/pop` + `trip/take_trips` + `IsrSignal` | 1.5 / core | 80 B, ~2 bus cycles | ISR signal into main loop; trip latch bypasses a full ring; no mutex/alloc/`unsafe` (M0-safe byte atomics); `head`/`tail` separated by 64 B cells, no `align(64)` pads |

@@ -80,10 +80,12 @@ about OUR lock; a rollback that re-takes a FOREIGN mutex the caller's
 `work()` already holds hangs anyway: no counter books it, and only an
 external `watchdog::poll_rollback_node` names the still-active body.
 The open-call window itself is observable from any thread without the
-lock: `SnubberNode::rollback_phase()` reads plain atomics (two writes per
-body, a clock stamp only when `rollback_budget_ms` is armed) and names the
-`epoch`/`task_id` whose slot the bulkhead is still holding —
-`tests/rollback_guardrails.rs` pins the parked, overrun and unarmed cases.
+lock: `SnubberNode::rollback_phase()` reads plain atomics (one registry
+slot per live body, a clock stamp only when `rollback_budget_ms` is armed)
+and names the `epoch`/`task_id` of the OLDEST live body — the body whose
+slot the bulkhead is still holding. `tests/rollback_guardrails.rs` pins
+the parked, overrun and unarmed cases, `tests/rollback_phase.rs` pins the
+concurrent ones.
 The rollback half of the law is a static gate, not a hope:
 `tests/lock_hierarchy.rs::rollback_bodies_never_run_under_the_node_lock`
 scans every pinned invocation site (13, across `src/lib.rs`,
@@ -390,8 +392,8 @@ The node cannot cancel a rollback body (`#![forbid(unsafe_code)]`; no
 library may kill a caller thread), so the guarantee is detect-and-report:
 - While the body runs, `SnubberNode::rollback_phase()` answers from any
   thread with no lock and no allocation (`active`, `epoch`, `task_id`,
-  `reentries`, and — when `rollback_budget_ms` is armed — `elapsed_ms`,
-  `max_ms`, `stalls`).
+  `reentries`, `untracked`, and — when `rollback_budget_ms` is armed —
+  `elapsed_ms`, `max_ms`, `stalls`).
 - When the body RETURNS past its budget, the node books the overrun as
   `FaultKind::RollbackStall` (Invariant 6).
 - While the body is STILL running past its budget,
@@ -408,19 +410,36 @@ library may kill a caller thread), so the guarantee is detect-and-report:
   instead of inventing age. The `no_std` build keeps the same law; the
   observer itself lives under `std` (it needs no more than a thread the
   caller already has).
-- The clock word has one writer class. `started_ms` is written only by a
-  `begin` whose `active` increment found the count empty, and a closing
-  body never touches it: a `fetch_sub` followed by a clear put a second
-  writer on the same word and a concurrent `begin` could claim it between
-  the two instructions, leaving the surviving body to report `active: true`
-  with `elapsed_ms: 0` for its whole life — the exact wedge
-  `watchdog::poll_rollback_node` exists to name. A stamp that outlives the
-  body that took it is answered by the `active == 0` gate in
-  `rollback_phase()`; while other bodies are still counted it belongs to
-  the oldest claim, so `elapsed_ms` can over-report but never under-report.
-  Per-body billing (`max_ms`, `stalls`) always uses that body's own start.
-  Tripwires: `a_closer_leaves_the_clock_it_did_not_claim`,
-  `concurrent_bodies_share_one_clock_a_closer_cannot_take`.
+- The clock belongs to a BODY, not to the node. The pre-0.7.7 mirror kept
+  `epoch`, `task_id` and the clock stamp as three NODE-GLOBAL scalars:
+  every `begin` overwrote the identity, and the stamp was written once per
+  busy period and never cleared — so with `max_in_flight > 1` the watchdog
+  could read body A's age next to body B's task id, and a body that began
+  while another one was alive inherited the FIRST body's start (a false
+  `RollbackStall` for a body that never ran long). The mirror now holds a
+  REGISTRY of live bodies: one slot each, released when the body settles.
+  The view answers with the OLDEST live body, so an age and an identity
+  always belong to the same transaction, and a settled body can never lend
+  its age to the next one. Per-body billing (`max_ms`, `stalls`) still
+  uses that body's own start. Tripwires: `the_oldest_live_body_owns_the_view`,
+  `a_settled_body_leaves_no_age_behind`,
+  `a_hung_body_keeps_its_own_identity` (unit, `src/node.rs`) and
+  `tests/rollback_phase.rs` from OUTSIDE the crate:
+  `the_watchdog_names_the_hung_body_not_the_newest_one`,
+  `a_settled_body_does_not_lend_its_age_to_the_next_one`,
+  `the_identity_follows_the_survivor`,
+  `many_concurrent_bodies_never_mix_their_identities`.
+- Honest limit — the registry is bounded: a node names at least 16 live
+  bodies (`max_in_flight + 4` above that), up to `ROLLBACK_BODY_SLOTS_MAX`
+  (64). A body past that runs UNTRACKED, and `RollbackPhase::untracked` says
+  so: the view then UNDER-reports (a stall of an unnamed body can be
+  missed) and never over-reports, because an age always belongs to the
+  body it names.
+- The registry never shrinks: a slot claim uses a STRONG compare-exchange,
+  because a weak one may fail SPURIOUSLY (Miri does) and a spurious
+  failure would skip a free slot for good — the body would count as
+  untracked and the view would under-report. Miri is the only oracle that
+  sees this class of defect; the live-body registry runs under it.
 - Honest limit — the guarantee is a name, not a cure: nothing here
   prevents the wedge. `tests/rollback_guardrails.rs`
   (`wedged_rollback_wedges_the_node_forever`) proves a child process can

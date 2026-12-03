@@ -45,7 +45,7 @@ use std::collections::VecDeque;
 #[cfg(feature = "std")]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(feature = "std")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex};
 
@@ -1069,7 +1069,7 @@ impl SnubberNodeBuilder {
             rollback_budget_ms: self.rollback_budget_ms,
             rollback_reentrancy: self.rollback_reentrancy,
             inner: Arc::new(NodeLedger {
-                rollback: RollbackMirror::new(),
+                rollback: RollbackMirror::new(rollback_body_slots(self.max_in_flight)),
                 books: Mutex::new(NodeInner {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
@@ -1534,6 +1534,12 @@ impl<const IN_FLIGHT: usize, const QUEUE: usize> StaticNode<IN_FLIGHT, QUEUE> {
 /// returns, so `active == true` names the transaction behind refused
 /// admissions (`BulkheadFull` while `in_flight` may already read 0).
 ///
+/// The view is PER BODY, not per node: `epoch`, `task_id` and
+/// `elapsed_ms` all belong to the OLDEST live body, so an observer can
+/// never read one body's age next to another body's identity. With
+/// `max_in_flight > 1` several bodies run at once, and each one owns its
+/// own identity and its own clock stamp.
+///
 /// Honest limits: standalone guards built by hand (`SnubberGuard::new`,
 /// `ErasedGuard::new`) carry no node handle and are therefore invisible
 /// here; so is a body that re-takes a FOREIGN mutex the caller's `work()`
@@ -1544,21 +1550,21 @@ impl<const IN_FLIGHT: usize, const QUEUE: usize> StaticNode<IN_FLIGHT, QUEUE> {
 pub struct RollbackPhase {
     /// A rollback body is running right now.
     pub active: bool,
-    /// Epoch of the most recently started body (`0` = never observed).
+    /// Epoch of the OLDEST live body (`0` = no body is running).
     pub epoch: u64,
-    /// Task id of the most recently started body (`0` = never observed).
+    /// Task id of the OLDEST live body (`0` = no body is running).
     pub task_id: u64,
-    /// Age of the OLDEST active body, ms (`0` while no body runs).
+    /// Age of the OLDEST live body, ms (`0` while no body runs).
     ///
     /// Always `0` while no budget is armed: the clock stamp is off by
     /// default (mirror of `needs_stamp`), so an abort costs one atomic
     /// counter and no OS clock read.
     ///
-    /// With CONCURRENT bodies the stamp belongs to the oldest body that
-    /// claimed the clock, which may already have settled: `elapsed_ms` then
-    /// over-reports and never under-reports, so a watcher can name a stall
-    /// early but cannot miss one. Per-body billing — `max_ms` and `stalls` —
-    /// always uses that body's own start.
+    /// The age and the identity belong to the SAME body: a body that
+    /// settles releases its slot, so the next body starts from zero
+    /// instead of inheriting a dead body's age (which would be a false
+    /// `RollbackStall`), and a body that hangs keeps its own age while
+    /// younger bodies come and go around it.
     pub elapsed_ms: u64,
     /// Armed budget, ms (`0` = disabled).
     pub budget_ms: u64,
@@ -1566,6 +1572,14 @@ pub struct RollbackPhase {
     pub max_ms: u64,
     /// Bodies that overran `budget_ms` (own column, never merged).
     pub stalls: u64,
+    /// Bodies that ran WITHOUT a registry slot — the node's registry was
+    /// full (see [`ROLLBACK_BODY_SLOTS_MAX`]).
+    ///
+    /// Such a body is running and counted in `active`, but the view
+    /// cannot name it: while this counter is non-zero the phase may
+    /// UNDER-report (a stall of an unnamed body can be missed). It never
+    /// over-reports — an age always belongs to the body it names.
+    pub untracked: u64,
     /// Admission attempts that arrived on the very thread running a
     /// rollback body of this node (all-time, not "right now").
     ///
@@ -1607,31 +1621,256 @@ pub enum RollbackReentrancy {
     Refuse,
 }
 
-/// "No rollback clock has been stamped on this node yet" sentinel —
-/// see `RollbackMirror::started_ms`.
+/// "No rollback clock has been stamped on this body" sentinel — see
+/// `RollbackBodySlot::start_ms`.
 const IDLE_MS: u64 = u64::MAX;
+
+/// Slot phase inside a registry slot's state word.
+const SLOT_FREE: u64 = 0;
+/// The slot holds a body whose data is readable.
+const SLOT_LIVE: u64 = 1;
+/// A body is publishing itself: the slot's data is NOT readable yet.
+const SLOT_CLAIMED: u64 = 2;
+/// The low two bits of a slot's state word carry the phase.
+const SLOT_PHASE_MASK: u64 = 0b11;
+/// The begin order lives in the high bits of the state word.
+const SLOT_ORDER_MASK: u64 = (1 << 62) - 1;
+/// How many times a reader re-reads a slot that moved under it.
+const SLOT_READ_ATTEMPTS: usize = 4;
+
+/// Live rollback bodies a node can name at once — the floor.
+///
+/// A daemon's thread count is not known to the node (the erased probe
+/// path releases its slot at admission, so those bodies are not bounded
+/// by `max_in_flight`), so the registry keeps room for a handful of
+/// workers even on a single-flight node.
+const ROLLBACK_BODY_SLOTS_MIN: usize = 16;
+/// Live rollback bodies a node can name at once — the ceiling.
+///
+/// The registry is sized after the bulkhead (see
+/// [`rollback_body_slots`]), so this ceiling only binds a node built
+/// with a huge `max_in_flight`. Past it the view degrades honestly:
+/// the overflow lands in [`RollbackPhase::untracked`] instead of
+/// inventing an identity.
+pub const ROLLBACK_BODY_SLOTS_MAX: usize = 64;
+
+/// How many live rollback bodies the node can name at once.
+///
+/// The bulkhead bounds live holders at `max_in_flight + 1` (the
+/// `EvictOldest` overbooking) and a probe may run without holding a
+/// slot, so the registry is sized for `max_in_flight + 4` bodies. The
+/// ceiling keeps a node's footprint bounded when `max_in_flight` is
+/// huge.
+fn rollback_body_slots(max_in_flight: usize) -> usize {
+    max_in_flight
+        .saturating_add(4)
+        .clamp(ROLLBACK_BODY_SLOTS_MIN, ROLLBACK_BODY_SLOTS_MAX)
+}
+
+/// One live rollback body, as the registry sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveBody {
+    /// Begin order: monotonic per node and never reused inside one
+    /// node's lifetime. The oldest live body is the one with the
+    /// smallest order.
+    order: u64,
+    /// Admission epoch of THIS body.
+    epoch: u64,
+    /// Admission task id of THIS body.
+    task_id: u64,
+    /// Clock stamp of THIS body (`IDLE_MS` = the clock was not armed).
+    start_ms: u64,
+}
+
+/// One registry slot.
+///
+/// The state word packs the body's begin ORDER with its phase:
+/// `(order << 2) | phase`. Two jobs in one word: the phase tells a
+/// reader whether the slot is free, being published, or live; the
+/// ORDER makes every claim a DISTINCT word, so a reader can detect
+/// that the slot was recycled under it (the classic seqlock check)
+/// without a second atomic.
+struct RollbackBodySlot {
+    state: AtomicU64,
+    epoch: AtomicU64,
+    task_id: AtomicU64,
+    /// Clock stamp of THIS body (`IDLE_MS` = the clock was not armed).
+    start_ms: AtomicU64,
+}
+
+/// Registry of the node's LIVE rollback bodies.
+///
+/// Why a registry and not three node-global scalars: `epoch`,
+/// `task_id` and the clock stamp belong to a BODY, not to the node.
+/// With `max_in_flight > 1` several bodies run at once, and the next
+/// `begin` overwrote the scalars — so a watcher could read body A's
+/// age next to body B's identity, and a stamp that outlived its body
+/// made the NEXT body inherit a dead body's age (a false
+/// `RollbackStall`).
+///
+/// The registry keeps one record per live body, and the phase view
+/// answers with the OLDEST one: the body a watcher is actually
+/// measuring, with its own identity and its own clock. A body that
+/// closes releases its slot, so a settled body can never lend its age
+/// to the next one.
+struct RollbackBodies {
+    slots: Box<[RollbackBodySlot]>,
+    /// Next begin order (monotonic, never reused).
+    next_order: AtomicU64,
+    /// Round-robin hint: where the next claim starts looking.
+    cursor: AtomicUsize,
+    /// Bodies that found every slot taken.
+    untracked: AtomicU64,
+}
+
+impl RollbackBodies {
+    /// Build a registry for `capacity` concurrent bodies.
+    fn new(capacity: usize) -> Self {
+        let mut slots = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots.push(RollbackBodySlot {
+                state: AtomicU64::new(0),
+                epoch: AtomicU64::new(0),
+                task_id: AtomicU64::new(0),
+                start_ms: AtomicU64::new(IDLE_MS),
+            });
+        }
+        Self {
+            slots: slots.into_boxed_slice(),
+            next_order: AtomicU64::new(1),
+            cursor: AtomicUsize::new(0),
+            untracked: AtomicU64::new(0),
+        }
+    }
+
+    /// Register a body and return its slot.
+    ///
+    /// `None` means the registry was full: the body runs, but the phase
+    /// view cannot name it. The overflow is counted, never hidden.
+    fn claim(&self, epoch: u64, task_id: u64, start_ms: u64) -> Option<usize> {
+        let capacity = self.slots.len();
+        let order = self.next_order.fetch_add(1, Ordering::Relaxed) & SLOT_ORDER_MASK;
+        let cursor = self.cursor.load(Ordering::Relaxed) % capacity;
+        for offset in 0..capacity {
+            let index = (cursor + offset) % capacity;
+            let slot = &self.slots[index];
+            let current = slot.state.load(Ordering::Acquire);
+            if current & SLOT_PHASE_MASK != SLOT_FREE {
+                continue; // live, or being published by another body
+            }
+            let claimed = (order << 2) | SLOT_CLAIMED;
+            // STRONG CAS on purpose. A weak compare-exchange may fail
+            // SPURIOUSLY — Miri does exactly that (measured: five of nine
+            // claims failed on FREE slots) — and a spurious failure here
+            // would skip a free slot and shrink the registry for good:
+            // the body would count as untracked and the view would
+            // under-report. A strong CAS fails only when another body
+            // really took the slot.
+            if slot
+                .state
+                .compare_exchange(current, claimed, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue; // another body took the slot first
+            }
+            // The slot is OURS: publish the body, then the LIVE phase.
+            // The Release store is the edge a reader's Acquire pairs with.
+            slot.epoch.store(epoch, Ordering::Relaxed);
+            slot.task_id.store(task_id, Ordering::Relaxed);
+            slot.start_ms.store(start_ms, Ordering::Relaxed);
+            slot.state
+                .store((order << 2) | SLOT_LIVE, Ordering::Release);
+            self.cursor.store((index + 1) % capacity, Ordering::Relaxed);
+            return Some(index);
+        }
+        self.untracked.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Release a slot: the body is gone, the slot is free again.
+    ///
+    /// Only the owner of a slot releases it, so this store cannot race a
+    /// claim: the slot stays `LIVE` until this exact instruction.
+    fn release(&self, index: usize) {
+        if let Some(slot) = self.slots.get(index) {
+            slot.state.store(0, Ordering::Release);
+        }
+    }
+
+    /// The OLDEST live body, or `None` when no body is registered.
+    ///
+    /// "Oldest" = the largest age (the smallest clock stamp); ties are
+    /// broken by the begin order, so the answer is deterministic.
+    fn oldest(&self) -> Option<LiveBody> {
+        let mut oldest: Option<LiveBody> = None;
+        for slot in self.slots.iter() {
+            let Some(body) = read_body(slot) else {
+                continue;
+            };
+            let older = match oldest {
+                None => true,
+                Some(current) => {
+                    body.start_ms < current.start_ms
+                        || (body.start_ms == current.start_ms && body.order < current.order)
+                }
+            };
+            if older {
+                oldest = Some(body);
+            }
+        }
+        oldest
+    }
+}
+
+/// Read one slot's body.
+///
+/// `None` when the slot is free, or when it moved under the reader (the
+/// seqlock check): a slot recycled between the two reads would
+/// otherwise hand back a MIX of two bodies — the very defect this
+/// registry exists to remove.
+fn read_body(slot: &RollbackBodySlot) -> Option<LiveBody> {
+    for _ in 0..SLOT_READ_ATTEMPTS {
+        let first = slot.state.load(Ordering::Acquire);
+        let phase = first & SLOT_PHASE_MASK;
+        if phase == SLOT_FREE {
+            return None;
+        }
+        if phase == SLOT_CLAIMED {
+            // A body is publishing itself right now: its data is not
+            // readable yet. It is also the NEWEST body, so skipping it
+            // cannot hide the oldest one — spin a little and look again.
+            core::hint::spin_loop();
+            continue;
+        }
+        let order = first >> 2;
+        let epoch = slot.epoch.load(Ordering::Relaxed);
+        let task_id = slot.task_id.load(Ordering::Relaxed);
+        let start_ms = slot.start_ms.load(Ordering::Relaxed);
+        let second = slot.state.load(Ordering::Acquire);
+        if first != second {
+            continue; // recycled under the reader
+        }
+        return Some(LiveBody {
+            order,
+            epoch,
+            task_id,
+            start_ms,
+        });
+    }
+    None
+}
 
 /// Lock-free rollback mirror, stored NEXT TO the ledger in one allocation.
 ///
 /// Guard handles already carry that `Arc`, so stamping a body costs no
-/// extra clone and no extra allocation on the admission path.
+/// extra clone and no extra allocation on the admission path. The live
+/// bodies live in their own box (one slot each) — allocated once, when
+/// the node is built, never on the admission path.
 struct RollbackMirror {
     /// Bodies running right now (`0` = idle).
     active: AtomicU64,
-    /// Identity of the most recently started body.
-    epoch: AtomicU64,
-    task_id: AtomicU64,
-    /// Start of the OLDEST active body (`IDLE_MS` = never stamped).
-    /// NOT `0`: `now_ms()` legitimately returns `0` inside the process's
-    /// first millisecond, and a zero sentinel was misread as "no body"
-    /// (the same trap `elapsed_since_stamp` documents).
-    ///
-    /// Written only by a body whose `active` increment saw an empty count,
-    /// and never cleared by a closing body: while a body is counted, no other
-    /// begin can reach this word, so a live body's stamp cannot be lost.
-    /// A stamp that outlives its body is answered by the `active == 0` gate
-    /// in [`SnubberNode::rollback_phase`].
-    started_ms: AtomicU64,
+    /// The live bodies, one slot each (see [`RollbackBodies`]).
+    bodies: RollbackBodies,
     max_ms: AtomicU64,
     stalls: AtomicU64,
     /// Admissions attempted from this node's own rollback thread.
@@ -1639,12 +1878,10 @@ struct RollbackMirror {
 }
 
 impl RollbackMirror {
-    const fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             active: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
-            task_id: AtomicU64::new(0),
-            started_ms: AtomicU64::new(IDLE_MS),
+            bodies: RollbackBodies::new(capacity),
             max_ms: AtomicU64::new(0),
             stalls: AtomicU64::new(0),
             reentries: AtomicU64::new(0),
@@ -1713,27 +1950,33 @@ struct RollbackStamp<'a> {
     /// TLS value this body replaced (see [`RollbackStamp::close`]).
     prev_body: usize,
     billed: bool,
+    /// The registry slot THIS body owns (`None` = the registry was full,
+    /// so the phase view cannot name this body).
+    slot: Option<usize>,
 }
 
 impl<'a> RollbackStamp<'a> {
-    /// Begin a body: always bumps the live counter and marks the rolling
-    /// thread (one atomic RMW + one TLS write, no clock read); stamps a
-    /// start only when a budget is armed and no other body is counted.
+    /// Begin a body: bumps the live counter, marks the rolling thread and
+    /// registers the body in the node's live-body registry — one atomic
+    /// RMW, one TLS write, one slot claim, and no clock read unless a
+    /// budget armed it.
+    ///
+    /// The registry is what makes the phase view per-body: the old
+    /// node-global `epoch`/`task_id`/clock scalars belonged to whichever
+    /// body started LAST, so a watcher could read one body's age next to
+    /// another body's identity.
     fn begin(ledger: &'a NodeLedger, epoch: u64, task_id: u64, budget_ms: u64) -> Self {
         let mirror = &ledger.rollback;
         let armed_at_ms = if budget_ms > 0 { now_ms() } else { 0 };
-        mirror.epoch.store(epoch, Ordering::Relaxed);
-        mirror.task_id.store(task_id, Ordering::Relaxed);
-        // Count FIRST, then claim the clock from a count that was empty.
-        // `fetch_add` hands the `prev == 0` answer to exactly one body, and
-        // while that body is counted no other begin can write `started_ms`:
-        // a live body's stamp can never be lost, so no closer has to clear it
-        // (see [`RollbackStamp::close`]). Oldest start wins — a second
-        // concurrent body leaves the clock the first one stamped.
-        let prev_active = mirror.active.fetch_add(1, Ordering::Relaxed);
-        if budget_ms > 0 && prev_active == 0 {
-            mirror.started_ms.store(armed_at_ms, Ordering::Relaxed);
-        }
+        // Count FIRST: the body is running from this instruction on, and the
+        // re-entry marker must see it.
+        mirror.active.fetch_add(1, Ordering::Relaxed);
+        // Register the body. The clock stamp is per body too: `IDLE_MS`
+        // when no budget armed the clock, so an unarmed body never lends an
+        // age to the next one (and a settled body never lends one at all —
+        // it releases its slot on close).
+        let stamped_ms = if budget_ms > 0 { armed_at_ms } else { IDLE_MS };
+        let slot = mirror.bodies.claim(epoch, task_id, stamped_ms);
         let prev_body = rollback_body_enter(ledger);
         Self {
             ledger,
@@ -1741,6 +1984,7 @@ impl<'a> RollbackStamp<'a> {
             budget_ms,
             prev_body,
             billed: false,
+            slot,
         }
     }
 
@@ -1761,14 +2005,15 @@ impl<'a> RollbackStamp<'a> {
     /// duration when a budget armed the clock, and name an overrun.
     fn close(&mut self) -> Option<u64> {
         let mirror = &self.ledger.rollback;
-        // NO clock clear here. The stamp is written only by the body that
-        // counted itself first, so a closing body that reset it could wipe
-        // the stamp a begin had just taken — `fetch_sub` and that store are
-        // adjacent instructions, and the next begin's claim lands inside
-        // them often enough to matter over a process lifetime: the wedged
-        // body then reports `active: true` with `elapsed_ms: 0` forever and
-        // the watchdog never names the stall. A stamp left by a settled body
-        // is answered by the `active == 0` gate in `rollback_phase` instead.
+        // Release the slot FIRST. The body is done, so its record must stop
+        // answering for it before the counter drops: a body that kept its
+        // slot would go on naming a SETTLED transaction, and its clock
+        // stamp would be the age the next body inherits — the false
+        // `RollbackStall` this registry exists to prevent. Only the owner
+        // of a slot releases it, so this store cannot race a claim.
+        if let Some(slot) = self.slot.take() {
+            mirror.bodies.release(slot);
+        }
         mirror.active.fetch_sub(1, Ordering::Relaxed);
         rollback_body_leave(self.prev_body);
         if self.budget_ms == 0 {
@@ -2224,20 +2469,37 @@ impl SnubberNode {
     pub fn rollback_phase(&self) -> RollbackPhase {
         let mirror = &self.inner.rollback;
         let active = mirror.active.load(Ordering::Relaxed);
-        let started = mirror.started_ms.load(Ordering::Relaxed);
+        // The OLDEST live body is the one a watcher measures: its age and
+        // its identity come from the SAME registry slot, so the view can
+        // never mix two bodies (the node-global scalars did exactly that).
+        let (epoch, task_id, elapsed_ms) = if active == 0 {
+            (0, 0, 0)
+        } else {
+            match mirror.bodies.oldest() {
+                Some(body) => {
+                    let elapsed = if body.start_ms == IDLE_MS {
+                        0
+                    } else {
+                        now_ms().saturating_sub(body.start_ms)
+                    };
+                    (body.epoch, body.task_id, elapsed)
+                }
+                // A body runs, but the registry could not hold it (the
+                // registry was full): the view says "unnamed" instead of
+                // inventing an identity.
+                None => (0, 0, 0),
+            }
+        };
         RollbackPhase {
             active: active > 0,
-            epoch: mirror.epoch.load(Ordering::Relaxed),
-            task_id: mirror.task_id.load(Ordering::Relaxed),
-            elapsed_ms: if active == 0 || started == IDLE_MS {
-                0
-            } else {
-                now_ms().saturating_sub(started)
-            },
+            epoch,
+            task_id,
+            elapsed_ms,
             budget_ms: self.rollback_budget_ms,
             max_ms: mirror.max_ms.load(Ordering::Relaxed),
             stalls: mirror.stalls.load(Ordering::Relaxed),
             reentries: mirror.reentries.load(Ordering::Relaxed),
+            untracked: mirror.bodies.untracked.load(Ordering::Relaxed),
         }
     }
 
@@ -6569,80 +6831,190 @@ mod async_poison_tests {
 
 #[cfg(all(test, feature = "std"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-// The law is about WHO may write the rollback clock — a race no public call
-// can schedule, so it is pinned on the private stamp API.
+// The law is about WHO owns the rollback clock — a race no public call can
+// schedule, so it is pinned on the private stamp API.
 mod rollback_clock_tests {
-    use super::{RollbackStamp, SnubberNode, IDLE_MS};
+    use super::{rollback_body_slots, RollbackStamp, SnubberNode};
     use core::sync::atomic::Ordering;
+    use std::time::Duration;
 
-    /// `started_ms` is written ONLY by a body whose `active` increment found
-    /// an empty count, and never by a closer. The pre-fix pair — `fetch_sub`
-    /// then `store(IDLE_MS)` — put a second writer on that word, and a
-    /// concurrent `begin` could land between its two instructions: the live
-    /// body then kept `active: true` with `elapsed_ms: 0` for its whole life,
-    /// which is exactly the wedge [`crate::watchdog::poll_rollback`] exists
-    /// to name.
+    /// The view names the OLDEST live body, and the age it reports is
+    /// THAT body's age: two concurrent bodies, one clock, one owner.
+    ///
+    /// The pre-fix mirror kept `epoch`/`task_id`/`started_ms` as three
+    /// node-global scalars: every `begin` overwrote the identity, so a
+    /// watcher read body A's age next to body B's task id, and a stamp
+    /// that outlived its body made the next body inherit a dead body's
+    /// age (a false `RollbackStall`).
     #[test]
-    fn a_closer_leaves_the_clock_it_did_not_claim() {
-        let node = SnubberNode::builder("unit/rollback/clock-claim")
-            .max_in_flight(2)
-            .rollback_budget_ms(1_000)
-            .build();
-        let ledger = &*node.inner;
-        let mut first = RollbackStamp::begin(ledger, 4, 40, node.rollback_budget_ms());
-        let claimed = ledger.rollback.started_ms.load(Ordering::Relaxed);
-        assert_ne!(claimed, IDLE_MS, "the first counted body stamps the clock");
-        assert_eq!(ledger.rollback.active.load(Ordering::Relaxed), 1);
-
-        assert_eq!(
-            first.finish(),
-            None,
-            "an instant body cannot overrun 1000 ms"
-        );
-
-        assert_eq!(ledger.rollback.active.load(Ordering::Relaxed), 0);
-        assert_ne!(
-            ledger.rollback.started_ms.load(Ordering::Relaxed),
-            IDLE_MS,
-            "only a claim writes the clock — a closer must not"
-        );
-        assert_eq!(
-            node.rollback_phase().elapsed_ms,
-            0,
-            "the phase view answers `0` from the live count, not from a stamp a closer erased"
-        );
-    }
-
-    /// Oldest start wins and a non-last closer leaves it alone: two
-    /// concurrent bodies share one clock, and the survivor is still timed
-    /// after the first one settles.
-    #[test]
-    fn concurrent_bodies_share_one_clock_a_closer_cannot_take() {
-        let node = SnubberNode::builder("unit/rollback/clock-shared")
+    fn the_oldest_live_body_owns_the_view() {
+        let node = SnubberNode::builder("unit/rollback/oldest-owns")
             .max_in_flight(4)
             .rollback_budget_ms(1_000)
             .build();
         let ledger = &*node.inner;
         let mut older = RollbackStamp::begin(ledger, 1, 10, node.rollback_budget_ms());
-        let stamp = ledger.rollback.started_ms.load(Ordering::Relaxed);
         let mut younger = RollbackStamp::begin(ledger, 2, 20, node.rollback_budget_ms());
-        assert_eq!(
-            ledger.rollback.started_ms.load(Ordering::Relaxed),
-            stamp,
-            "a second body must not reset the clock a watcher is already measuring"
-        );
         assert_eq!(ledger.rollback.active.load(Ordering::Relaxed), 2);
 
-        assert_eq!(younger.finish(), None);
-        assert_eq!(ledger.rollback.active.load(Ordering::Relaxed), 1);
-        assert_eq!(ledger.rollback.started_ms.load(Ordering::Relaxed), stamp);
         let phase = node.rollback_phase();
-        assert!(
-            phase.active && phase.stalls == 0,
-            "the survivor keeps a running clock: {phase:?}"
+        assert!(phase.active, "both bodies run: {phase:?}");
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (1, 10),
+            "the view names the OLDEST live body, not the newest: {phase:?}"
         );
 
-        assert_eq!(older.finish(), None);
+        // The older body settles: the clock follows the survivor, with the
+        // survivor's own identity.
+        assert_eq!(
+            older.finish(),
+            None,
+            "an instant body cannot overrun 1000 ms"
+        );
+        let phase = node.rollback_phase();
+        assert!(phase.active, "the younger body still runs: {phase:?}");
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (2, 20),
+            "the clock follows the survivor: {phase:?}"
+        );
+
+        assert_eq!(younger.finish(), None);
+        let phase = node.rollback_phase();
+        assert!(!phase.active, "no body, no phase: {phase:?}");
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (0, 0),
+            "no body, no identity: {phase:?}"
+        );
+        assert_eq!(phase.elapsed_ms, 0, "no body, no age");
+    }
+
+    /// A settled body leaves NOTHING behind: the next body starts from
+    /// zero instead of inheriting the dead body's age. That inheritance
+    /// was the false `RollbackStall` — a body that finished long ago
+    /// kept the clock running for every body that came after it.
+    #[test]
+    fn a_settled_body_leaves_no_age_behind() {
+        let node = SnubberNode::builder("unit/rollback/no-inherited-age")
+            .max_in_flight(4)
+            .rollback_budget_ms(1_000)
+            .build();
+        let ledger = &*node.inner;
+        let mut first = RollbackStamp::begin(ledger, 7, 70, node.rollback_budget_ms());
+        std::thread::sleep(Duration::from_millis(60));
+        let aged = node.rollback_phase().elapsed_ms;
+        assert!(aged >= 40, "the first body is measurably old: {aged} ms");
+        assert_eq!(first.finish(), None, "60 ms is inside a 1000 ms budget");
+
+        let mut second = RollbackStamp::begin(ledger, 8, 80, node.rollback_budget_ms());
+        let phase = node.rollback_phase();
+        assert!(
+            phase.elapsed_ms < 40,
+            "the second body must start from zero, not inherit {aged} ms: {phase:?}"
+        );
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (8, 80),
+            "the view names the body that is actually running: {phase:?}"
+        );
+        assert_eq!(second.finish(), None);
         assert_eq!(node.rollback_phase().elapsed_ms, 0, "no body, no age");
+    }
+
+    /// A body that hangs keeps its OWN identity while younger bodies come
+    /// and go around it: the mixed-telemetry defect (body A's age next to
+    /// body B's task id) cannot come back, and a younger closer never
+    /// touches the older body's clock.
+    #[test]
+    fn a_hung_body_keeps_its_own_identity() {
+        let node = SnubberNode::builder("unit/rollback/hung-identity")
+            .max_in_flight(4)
+            .rollback_budget_ms(1_000)
+            .build();
+        let ledger = &*node.inner;
+        let mut older = RollbackStamp::begin(ledger, 5, 50, node.rollback_budget_ms());
+        let mut younger = RollbackStamp::begin(ledger, 6, 60, node.rollback_budget_ms());
+
+        assert_eq!(younger.finish(), None);
+        let phase = node.rollback_phase();
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (5, 50),
+            "a younger closer must not rename the hung body: {phase:?}"
+        );
+        assert!(phase.active, "the hung body is still running: {phase:?}");
+
+        assert_eq!(older.finish(), None);
+        assert!(!node.rollback_phase().active, "both bodies settled");
+    }
+
+    /// The registry is sized after the node's own bulkhead, so an ordinary
+    /// node never overflows it and the view is always exact.
+    #[test]
+    fn a_normal_node_never_overflows_the_registry() {
+        let node = SnubberNode::builder("unit/rollback/no-overflow")
+            .max_in_flight(4)
+            .rollback_budget_ms(1_000)
+            .build();
+        let ledger = &*node.inner;
+        let mut stamps = Vec::new();
+        for index in 0..4u64 {
+            stamps.push(RollbackStamp::begin(
+                ledger,
+                index + 1,
+                index + 1,
+                node.rollback_budget_ms(),
+            ));
+        }
+        assert_eq!(
+            node.rollback_phase().untracked,
+            0,
+            "four bodies fit a node built for four: {:?}",
+            node.rollback_phase()
+        );
+        for mut stamp in stamps {
+            assert_eq!(stamp.finish(), None);
+        }
+        assert_eq!(
+            node.rollback_phase().untracked,
+            0,
+            "the counter is all-time"
+        );
+    }
+
+    /// Honest overflow: a registry that is full COUNTS the body it could
+    /// not hold instead of inventing an identity for it. The oldest live
+    /// body is still named — the view degrades by saying less, never by
+    /// saying something false.
+    #[test]
+    fn a_full_registry_counts_the_overflow_instead_of_guessing() {
+        let node = SnubberNode::builder("unit/rollback/overflow")
+            .max_in_flight(1)
+            .rollback_budget_ms(1_000)
+            .build();
+        let ledger = &*node.inner;
+        let capacity = rollback_body_slots(1);
+        let mut stamps = Vec::new();
+        for index in 0..=capacity {
+            stamps.push(RollbackStamp::begin(
+                ledger,
+                index as u64 + 1,
+                index as u64 + 1,
+                node.rollback_budget_ms(),
+            ));
+        }
+        let phase = node.rollback_phase();
+        assert_eq!(phase.untracked, 1, "the overflow is counted: {phase:?}");
+        assert_eq!(
+            (phase.epoch, phase.task_id),
+            (1, 1),
+            "the oldest live body is still named: {phase:?}"
+        );
+        for mut stamp in stamps {
+            assert_eq!(stamp.finish(), None);
+        }
+        assert!(!node.rollback_phase().active, "every body settled");
     }
 }

@@ -44,20 +44,24 @@ pub fn isolate_once<F: FnOnce()>(cmd: F) -> bool {
 /// records its OWN overruns ([`crate::FaultKind::RollbackStall`]) only when
 /// a body RETURNS, so a body that never returns produces no such record.
 /// This verdict is what remains observable while the body is still running.
+/// It names ONE transaction: the oldest live body, with that body's age.
 ///
-/// `epoch` and `task_id` identify the most recently started body, matching
-/// [`crate::RollbackPhase`]; `elapsed_ms` is the age of the OLDEST active
-/// body, because that is the one a watcher is measuring. With one body —
-/// the wedged case — both refer to the same transaction.
+/// `epoch` and `task_id` name the OLDEST live body, and `elapsed_ms` is
+/// THAT body's age: the identity and the age always belong to the same
+/// transaction, so a verdict can never mix two bodies (the pre-0.7.7
+/// mirror kept `epoch`/`task_id` as node-global scalars and could report
+/// a hung body's age next to a newer body's id). The oldest live body is
+/// the one a watcher is measuring — the only one whose age can exceed
+/// the budget while its identity is still true.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct RollbackStall {
-    /// Epoch of the most recently started rollback body.
+    /// Epoch of the oldest live rollback body.
     pub epoch: u64,
-    /// Task id of the most recently started rollback body.
+    /// Task id of the oldest live rollback body.
     pub task_id: u64,
-    /// Age of the oldest active body when this verdict was read, ms.
+    /// Age of that same body when this verdict was read, ms.
     pub elapsed_ms: u64,
     /// Budget the observer asked about, ms.
     pub budget_ms: u64,

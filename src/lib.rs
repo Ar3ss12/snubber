@@ -243,6 +243,7 @@ pub use node::{
     ScopeToken, SnubberError, SnubberNode, SnubberNodeBuilder, SnubberStats, SpawnedGuard,
     StageKind, StageSpan, StaticNode, SystemClock, TelemetrySink, TimeoutCheck, TrackedGuard,
     DEFAULT_POLICIES, PROFILE_HAS_CPU, PROFILE_SATURATED, PROFILE_STAGES, PROFILE_STAGE_OVERFLOW,
+    ROLLBACK_BODY_SLOTS_MAX,
 };
 
 #[cfg(feature = "std")]

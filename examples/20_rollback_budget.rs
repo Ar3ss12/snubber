@@ -5,7 +5,7 @@
 //! (`#![forbid(unsafe_code)]`) and does not kill caller threads; what it can
 //! do is say so from another thread without the node lock.
 //!
-//! `snubber::watchdog::poll_rollback_node` reads the phase atomics and returns
+//! `snubber::watchdog::poll_rollback_node` reads the live-body registry and returns
 //! `RollbackStall` once the body outlives the budget armed on the node —
 //! the same number the builder took, so the observer cannot drift from it.
 //! This process finishes in under two seconds even though the worker thread

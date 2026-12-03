@@ -462,6 +462,11 @@ jobs:
           cargo miri test --locked --test state_handoff
           cargo miri test --locked --test worker_lifecycle
           cargo miri test --locked --test passthrough_canary
+          # The live-body registry is hand-written atomics: its ordering
+          # must run under Miri, or a mixed-telemetry regression passes
+          # every gate. The suite scales its wall-clock constants under
+          # #[cfg(miri)].
+          cargo miri test --locked --test rollback_phase
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
