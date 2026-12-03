@@ -20,7 +20,9 @@
 //! panic there, so every body publishes its arrival over a channel and
 //! the test thread — whose panic is NOT swallowed — reads it.
 
-use snubber::watchdog::{poll_rollback, poll_rollback_node};
+use snubber::watchdog::{
+    poll_rollback, poll_rollback_all, poll_rollback_all_node, poll_rollback_node,
+};
 use snubber::SnubberNode;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -335,4 +337,146 @@ fn many_concurrent_bodies_never_mix_their_identities() {
     let calm = node.rollback_phase();
     assert!(!calm.active, "every body settled: {calm:?}");
     assert_eq!(calm.untracked, 0, "nothing was dropped from the registry");
+}
+
+/// The multi-body view: EVERY hung body is named, each with its own task
+/// id and its own age. The slot array is what makes that possible — one
+/// node-global identity could only ever name the last writer.
+#[test]
+fn every_hung_body_is_named_apart() {
+    let node = SnubberNode::builder("phase/every-hung-body")
+        .max_in_flight(16)
+        .rollback_budget_ms(BUDGET_MS)
+        .build();
+
+    let first = park_body(&node, 1, 11);
+    first.wait_until_inside();
+    let second = park_body(&node, 2, 22);
+    second.wait_until_inside();
+
+    // Both bodies outlived the budget the node armed.
+    std::thread::sleep(Duration::from_millis(BUDGET_MS + 200));
+    let all = poll_rollback_all_node(&node);
+    assert_eq!(all.len(), 2, "both hung bodies are named: {all:?}");
+    assert_eq!(
+        (all[0].epoch, all[0].task_id),
+        (1, 11),
+        "the OLDEST body comes first: {all:?}"
+    );
+    assert_eq!(
+        (all[1].epoch, all[1].task_id),
+        (2, 22),
+        "each verdict names the body it measures: {all:?}"
+    );
+    assert!(
+        all[0].elapsed_ms >= all[1].elapsed_ms,
+        "the first verdict is the oldest one: {all:?}"
+    );
+
+    // The single verdict is the OLDEST entry of the list.
+    let single = poll_rollback_node(&node).expect("the oldest body is over the budget");
+    assert_eq!(
+        (single.epoch, single.task_id),
+        (all[0].epoch, all[0].task_id),
+        "one verdict and a list must agree on the oldest body: {single:?} vs {all:?}"
+    );
+
+    first.release();
+    second.release();
+    assert!(
+        poll_rollback_all_node(&node).is_empty(),
+        "no body left, no verdict"
+    );
+}
+
+/// A body INSIDE its budget is not named: the list is the set of the
+/// bodies that are really late, not the set of the bodies that run.
+#[test]
+fn a_body_inside_the_budget_is_not_named() {
+    let node = SnubberNode::builder("phase/inside-budget")
+        .max_in_flight(16)
+        .rollback_budget_ms(BUDGET_MS)
+        .build();
+
+    let hung = park_body(&node, 1, 11);
+    hung.wait_until_inside();
+    std::thread::sleep(Duration::from_millis(BUDGET_MS + 200));
+
+    // A body that starts NOW is inside its budget, whatever else is late.
+    let fresh = park_body(&node, 2, 22);
+    fresh.wait_until_inside();
+
+    let all = poll_rollback_all_node(&node);
+    assert_eq!(
+        all.len(),
+        1,
+        "only the body that is really late is named: {all:?}"
+    );
+    assert_eq!(
+        (all[0].epoch, all[0].task_id),
+        (1, 11),
+        "the late body is named: {all:?}"
+    );
+    assert_eq!(
+        poll_rollback_all(&node, 0).len(),
+        0,
+        "no threshold, no verdict"
+    );
+    assert_eq!(
+        poll_rollback_all(&node, BUDGET_MS * 10).len(),
+        0,
+        "a looser threshold names nobody"
+    );
+
+    fresh.release();
+    hung.release();
+}
+
+/// The node's own list: every live body, oldest first, and a settled body
+/// leaves it at once.
+#[test]
+fn the_node_lists_every_live_body_itself() {
+    let node = SnubberNode::builder("phase/node-list")
+        .max_in_flight(16)
+        .rollback_budget_ms(BUDGET_MS)
+        .build();
+
+    assert!(node.rollback_bodies().is_empty(), "no body, no list");
+
+    let first = park_body(&node, 1, 11);
+    first.wait_until_inside();
+    let second = park_body(&node, 2, 22);
+    second.wait_until_inside();
+
+    let bodies = node.rollback_bodies();
+    assert_eq!(bodies.len(), 2, "both bodies are listed: {bodies:?}");
+    assert_eq!(
+        (bodies[0].epoch, bodies[0].task_id),
+        (1, 11),
+        "the oldest body comes first: {bodies:?}"
+    );
+    assert_eq!(
+        (bodies[1].epoch, bodies[1].task_id),
+        (2, 22),
+        "each entry names its own body: {bodies:?}"
+    );
+
+    first.release();
+    let bodies = node.rollback_bodies();
+    assert_eq!(
+        bodies.len(),
+        1,
+        "a settled body leaves the list: {bodies:?}"
+    );
+    assert_eq!(
+        (bodies[0].epoch, bodies[0].task_id),
+        (2, 22),
+        "the survivor is the oldest live body: {bodies:?}"
+    );
+
+    second.release();
+    assert!(
+        node.rollback_bodies().is_empty(),
+        "every body settled, the list is empty"
+    );
 }

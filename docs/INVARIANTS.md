@@ -429,6 +429,17 @@ library may kill a caller thread), so the guarantee is detect-and-report:
   `a_settled_body_does_not_lend_its_age_to_the_next_one`,
   `the_identity_follows_the_survivor`,
   `many_concurrent_bodies_never_mix_their_identities`.
+- The watchdog can name EVERY stuck body, not only the oldest one.
+  `SnubberNode::rollback_bodies()` lists all live bodies (oldest first,
+  each with its own identity and its own age), and
+  `watchdog::poll_rollback_all_node(node)` turns that into one verdict per
+  body that is past the node's budget. The list is empty exactly when
+  `poll_rollback_node` returns `None`, and the single verdict is its
+  OLDEST entry — one law, two shapes. The read books nothing; the list
+  allocates only when a body is over the budget. Tripwires:
+  `every_hung_body_is_named_apart`,
+  `a_body_inside_the_budget_is_not_named`,
+  `the_node_lists_every_live_body_itself` (`tests/rollback_phase.rs`).
 - Honest limit — the registry is bounded: a node names at least 16 live
   bodies (`max_in_flight + 4` above that), up to `ROLLBACK_BODY_SLOTS_MAX`
   (64). A body past that runs UNTRACKED, and `RollbackPhase::untracked` says

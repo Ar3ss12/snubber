@@ -1593,6 +1593,26 @@ pub struct RollbackPhase {
     pub reentries: u64,
 }
 
+/// One live rollback body, as the node sees it.
+///
+/// The per-body counterpart of [`RollbackPhase`]: the phase view names
+/// the OLDEST live body (the one a watcher measures), this one names
+/// ALL of them — so a supervisor can see every transaction that is
+/// stuck, each with its own identity and its own age.
+///
+/// A body that settles leaves the list at once: it cannot lend its age
+/// to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct RollbackBody {
+    /// Epoch of THIS body.
+    pub epoch: u64,
+    /// Task id of THIS body.
+    pub task_id: u64,
+    /// Age of THIS body, ms (`0` while no budget is armed).
+    pub elapsed_ms: u64,
+}
+
 /// What a node does when its own rollback body calls back into admission.
 ///
 /// The crate cannot stop a body from hanging or from re-taking a foreign
@@ -1801,12 +1821,12 @@ impl RollbackBodies {
     ///
     /// "Oldest" = the largest age (the smallest clock stamp); ties are
     /// broken by the begin order, so the answer is deterministic.
+    ///
+    /// Allocation-free by construction: the phase view answers from the
+    /// scan itself, it never materializes the list.
     fn oldest(&self) -> Option<LiveBody> {
         let mut oldest: Option<LiveBody> = None;
-        for slot in self.slots.iter() {
-            let Some(body) = read_body(slot) else {
-                continue;
-            };
+        self.scan(|body| {
             let older = match oldest {
                 None => true,
                 Some(current) => {
@@ -1817,8 +1837,29 @@ impl RollbackBodies {
             if older {
                 oldest = Some(body);
             }
-        }
+        });
         oldest
+    }
+
+    /// Every live body, OLDEST first.
+    ///
+    /// The vector is allocated only when a body is actually running.
+    fn live_bodies(&self) -> Vec<LiveBody> {
+        let mut bodies: Vec<LiveBody> = Vec::new();
+        self.scan(|body| bodies.push(body));
+        // Oldest first: the smallest clock stamp wins, the begin order
+        // breaks a tie (two bodies inside the same millisecond).
+        bodies.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(a.order.cmp(&b.order)));
+        bodies
+    }
+
+    /// One pass over the slots.
+    fn scan(&self, mut visit: impl FnMut(LiveBody)) {
+        for slot in self.slots.iter() {
+            if let Some(body) = read_body(slot) {
+                visit(body);
+            }
+        }
     }
 }
 
@@ -2501,6 +2542,46 @@ impl SnubberNode {
             reentries: mirror.reentries.load(Ordering::Relaxed),
             untracked: mirror.bodies.untracked.load(Ordering::Relaxed),
         }
+    }
+
+    /// Every LIVE rollback body, OLDEST first.
+    ///
+    /// The per-body view: [`SnubberNode::rollback_phase`] names the
+    /// OLDEST live body (the one a watcher measures), this one names ALL
+    /// of them, each with its own identity and its own age — so a
+    /// supervisor can see every transaction that is stuck, not only the
+    /// worst one. A body that settles leaves the list at once: it can
+    /// never lend its age to the next one.
+    ///
+    /// The clock is read only when a budget armed it (a body with no
+    /// stamp reports `elapsed_ms: 0`). No lock, no thread; the list is
+    /// allocated only while a body actually runs.
+    #[must_use]
+    pub fn rollback_bodies(&self) -> Vec<RollbackBody> {
+        let mirror = &self.inner.rollback;
+        if mirror.active.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let bodies = mirror.bodies.live_bodies();
+        // One clock read for the whole list, and only when some body
+        // carries a stamp.
+        let now = if bodies.iter().any(|body| body.start_ms != IDLE_MS) {
+            now_ms()
+        } else {
+            0
+        };
+        bodies
+            .into_iter()
+            .map(|body| RollbackBody {
+                epoch: body.epoch,
+                task_id: body.task_id,
+                elapsed_ms: if body.start_ms == IDLE_MS {
+                    0
+                } else {
+                    now.saturating_sub(body.start_ms)
+                },
+            })
+            .collect()
     }
 
     /// Book a re-entrant admission attempt and apply the policy.

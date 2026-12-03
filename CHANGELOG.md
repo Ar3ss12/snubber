@@ -26,6 +26,15 @@ breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
   names.
 - `snubber::ROLLBACK_BODY_SLOTS_MAX` — the published ceiling for the
   live-body registry, beside the other ceilings the crate exports.
+- The multi-body view: `SnubberNode::rollback_bodies()` lists every LIVE
+  rollback body (oldest first, each with its own identity and its own age),
+  and `watchdog::poll_rollback_all` / `poll_rollback_all_node` turn that
+  into one verdict per body that is really late. The phase view names the
+  OLDEST live body; these name every stuck transaction, each verdict
+  naming the body it measures. The list is empty exactly when
+  `poll_rollback_node` returns `None`, and the single verdict is its
+  oldest entry. `RollbackBody` (new) is the per-body record:
+  `epoch`, `task_id`, `elapsed_ms`.
 - `tests/rollback_phase.rs` — the concurrency law of the rollback phase,
   from OUTSIDE the crate: a hung body named with its own identity, a
   settled body that lends its age to nobody, a clock that follows the

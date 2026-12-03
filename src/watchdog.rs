@@ -15,7 +15,9 @@
 //!
 //! The module also carries [`poll_rollback`], the outside-the-lock observer
 //! that names a rollback body which never returned (a read-only companion
-//! to [`isolate_once`], not another thread).
+//! to [`isolate_once`], not another thread), and [`poll_rollback_all`], the
+//! multi-body form that names EVERY stuck body of a node — one verdict per
+//! transaction, each with its own identity and its own age.
 #[cfg(feature = "std")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -107,8 +109,61 @@ pub fn poll_rollback(node: &crate::SnubberNode, budget_ms: u64) -> Option<Rollba
 /// [`crate::SnubberStats`] or the flight ring — observing a stall must not
 /// change the books. Use [`poll_rollback`] only when the caller's threshold
 /// deliberately differs from the builder's.
+///
+/// This names the OLDEST live body only. When a node runs several
+/// rollback bodies at once (`max_in_flight > 1`), the full list of the
+/// bodies that are really late is [`poll_rollback_all`] /
+/// [`poll_rollback_all_node`].
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback_node(node: &crate::SnubberNode) -> Option<RollbackStall> {
     poll_rollback(node, node.rollback_budget_ms())
+}
+
+/// Names EVERY live rollback body that outlived the CALLER's threshold.
+///
+/// The multi-body counterpart of [`poll_rollback`]: a node with
+/// `max_in_flight > 1` can run several rollback bodies at once, and each
+/// of them owns its own identity and its own clock stamp. The verdicts
+/// come back OLDEST first (the worst offender first), and every one of
+/// them names the body it measures — an age and an identity always
+/// belong to the same transaction.
+///
+/// The list is EMPTY when no body is over the threshold, and that is
+/// exactly when [`poll_rollback_node`] returns `None`: the single
+/// verdict is the OLDEST entry of this list.
+///
+/// Allocates only when a body is over the threshold (an empty list costs
+/// no allocation); no lock, no thread, and it books nothing.
+#[cfg(feature = "std")]
+#[inline]
+pub fn poll_rollback_all(node: &crate::SnubberNode, budget_ms: u64) -> Vec<RollbackStall> {
+    if budget_ms == 0 {
+        return Vec::new();
+    }
+    node.rollback_bodies()
+        .into_iter()
+        .filter(|body| body.elapsed_ms > budget_ms)
+        .map(|body| RollbackStall {
+            epoch: body.epoch,
+            task_id: body.task_id,
+            elapsed_ms: body.elapsed_ms,
+            budget_ms,
+        })
+        .collect()
+}
+
+/// Names every live rollback body that outlived the budget THE NODE WAS
+/// BUILT WITH.
+///
+/// The supervisor-tick form of [`poll_rollback_all`]: the threshold
+/// comes from the node ([`crate::SnubberNode::rollback_budget_ms`]), so a
+/// watcher cannot time a body against a number the node never armed.
+///
+/// The list is empty when no body is over the budget — and that is
+/// exactly when [`poll_rollback_node`] returns `None`.
+#[cfg(feature = "std")]
+#[inline]
+pub fn poll_rollback_all_node(node: &crate::SnubberNode) -> Vec<RollbackStall> {
+    poll_rollback_all(node, node.rollback_budget_ms())
 }

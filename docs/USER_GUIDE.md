@@ -122,6 +122,24 @@ if let Some(stall) = poll_rollback_node(&node) {
 }
 ```
 
+Two rollback bodies can run at once (`max_in_flight > 1`), and each
+one owns its own identity and its own clock. `poll_rollback_node` names the
+OLDEST live body — the one a watcher measures — while
+`poll_rollback_all_node` names EVERY body that is really late, oldest
+first, each verdict naming the body it measures:
+
+```rust
+use snubber::watchdog::poll_rollback_all_node;
+for stall in poll_rollback_all_node(&node) {
+    // stall.epoch / stall.task_id / stall.elapsed_ms / stall.budget_ms
+    // — one entry per stuck transaction, not just the worst one
+}
+```
+
+The list is empty exactly when `poll_rollback_node` returns `None`, and
+the single verdict is its oldest entry. The list allocates only when a
+body is over the budget; the read itself is lock-free.
+
 You choose where to poll from (a supervisor tick, a `main` loop) and how
 often. The elapsed clock belongs to the node, so `rollback_budget_ms(..)`
 must be armed as well; otherwise `elapsed_ms` stays `0` and the function
@@ -2136,9 +2154,12 @@ never disagree with the chapter map above.
 | `guard.check_timeout()` | 1.5 / std | 1 clock + 1 sample | Cooperative watchdog: `WithinBudget` / `TimedOut` / `SpinDetected` / `DeadlockSuspected` |
 | `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the OLDEST live rollback body, past the node's own `rollback_budget_ms`, with THAT body's `epoch`/`task_id`; books nothing |
 | `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | 0.6 shape, kept for callers that outrank the builder; cannot manufacture age |
+| `snubber::watchdog::poll_rollback_all_node(&node)` | 1 / std | 1 pass over the live-body registry; allocates only when a body is over the budget | Every verdict: EVERY live body past the node's own `rollback_budget_ms`, oldest first, each naming its own body; books nothing |
+| `snubber::watchdog::poll_rollback_all(&node, budget_ms)` | 1 / std | same read, caller's threshold | The list form of `poll_rollback`; empty exactly when the single verdict is `None` |
 | `node.rollback_budget_ms()` | 1 / std | 1 field read | The armed budget, so the watcher and the builder cannot disagree |
 | `node.rollback_phase()` | 1 / std | 1 pass over the live-body registry (relaxed loads, +1 clock read only while a body is armed), no lock/alloc | Live rollback view, PER BODY: `active`, `epoch`, `task_id`, `elapsed_ms`, `budget_ms`, `max_ms`, `stalls`, `reentries`, `untracked` |
-| `node.builder(..).rollback_budget_ms(n)` | 1 / std | per body: 1 `active` add + 1 `active` sub + 2 identity stores; `started_ms` is written only by the begin that found the count empty and never cleared; 1 clock read when `n > 0` | Arms the rollback clock; off by default, so `abort`/drop stays clock-free |
+| `node.rollback_bodies()` | 1 / std | 1 pass over the live-body registry; allocates only while a body runs | Every LIVE body, oldest first, each with its own `epoch`/`task_id`/`elapsed_ms` |
+| `node.builder(..).rollback_budget_ms(n)` | 1 / std | per body: 1 `active` add + 1 `active` sub + 1 slot claim (strong CAS) + 1 slot release; 2 clock reads when `n > 0` (start stamp + own billing) | Arms the rollback clock; off by default, so `abort`/drop stays clock-free |
 | `RollbackReentrancy::{Allow, Refuse}` + `.rollback_reentrancy(..)` | 1 / std | 1 relaxed load per admission; TLS marker read only while a body is active | Policy for an admission attempted from this node's own rollback thread: `Refuse` returns `EnterError::RollbackReentrant` before any lock |
 | `IsrBridge::try_push/pop` + `trip/take_trips` + `IsrSignal` | 1.5 / core | 80 B, ~2 bus cycles | ISR signal into main loop; trip latch bypasses a full ring; no mutex/alloc/`unsafe` (M0-safe byte atomics); `head`/`tail` separated by 64 B cells, no `align(64)` pads |
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
