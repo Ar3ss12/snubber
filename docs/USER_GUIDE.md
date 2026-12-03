@@ -176,10 +176,12 @@ alternative is this verdict. Worked example:
   `SnubberNode::builder(..).rollback_budget_ms(200)`. Until one is armed
   they stay `0` — the default keeps the abort path clock-free.
 * `untracked` counts bodies that ran without a registry slot: the node
-  holds at least 16 live bodies (`max_in_flight + 4` above that), up to
-  `snubber::ROLLBACK_BODY_SLOTS_MAX`. While that counter is non-zero the
-  view can UNDER-report (a stall of an unnamed body can be missed) — it
-  never over-reports, because an age always belongs to the body it names.
+  holds `max_in_flight + 4` live bodies (at least 16), up to
+  `snubber::ROLLBACK_BODY_SLOTS_MAX` (1024). So EVERY body the bulkhead can
+  hold is named, and the counter stays `0` for any node with
+  `max_in_flight <= 1020`. While it is non-zero the view can UNDER-report
+  (a stall of an unnamed body can be missed) — it never over-reports,
+  because an age always belongs to the body it names.
 * An overrun is a NAMED fault, not just a counter: a body that returns
   after its budget lands in `stats().reported[FaultKind::RollbackStall]`,
   in `last_fault`, in the flight ring, and through the default policy

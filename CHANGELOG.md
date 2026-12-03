@@ -18,12 +18,13 @@ breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
 ### Added
 
 - `RollbackPhase::untracked` counts the rollback bodies that ran WITHOUT a
-  registry slot: the node's live-body registry holds at least 16 bodies
-  (`max_in_flight + 4` above that), up to the new
-  `snubber::ROLLBACK_BODY_SLOTS_MAX` (64). While the counter is non-zero the
-  phase view can UNDER-report — a stall of an unnamed body can be missed —
-  and it never over-reports, because an age always belongs to the body it
-  names.
+  registry slot: the node's live-body registry holds `max_in_flight + 4`
+  bodies (at least 16), up to the new `snubber::ROLLBACK_BODY_SLOTS_MAX`
+  (1024). EVERY body the bulkhead can hold is named, and the counter stays
+  `0` for any node with `max_in_flight <= 1020`. While the counter is
+  non-zero the phase view can UNDER-report — a stall of an unnamed body can
+  be missed — and it never over-reports, because an age always belongs to
+  the body it names.
 - `snubber::ROLLBACK_BODY_SLOTS_MAX` — the published ceiling for the
   live-body registry, beside the other ceilings the crate exports.
 - The multi-body view: `SnubberNode::rollback_bodies()` lists every LIVE

@@ -133,6 +133,12 @@ pub fn poll_rollback_node(node: &crate::SnubberNode) -> Option<RollbackStall> {
 /// exactly when [`poll_rollback_node`] returns `None`: the single
 /// verdict is the OLDEST entry of this list.
 ///
+/// The list is COMPLETE for every body the bulkhead can hold (the
+/// registry is sized for `max_in_flight + 4` bodies). A body beyond the
+/// registry's capacity is not in the list — [`crate::SnubberNode::
+/// rollback_phase`] counts those in `untracked`, so a reader that needs
+/// the full picture reads both.
+///
 /// Allocates only when a body is over the threshold (an empty list costs
 /// no allocation); no lock, no thread, and it books nothing.
 #[cfg(feature = "std")]

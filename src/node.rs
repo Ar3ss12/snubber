@@ -1575,8 +1575,12 @@ pub struct RollbackPhase {
     /// Bodies that ran WITHOUT a registry slot — the node's registry was
     /// full (see [`ROLLBACK_BODY_SLOTS_MAX`]).
     ///
-    /// Such a body is running and counted in `active`, but the view
-    /// cannot name it: while this counter is non-zero the phase may
+    /// The registry is sized for `max_in_flight + 4` bodies, so EVERY
+    /// body the bulkhead can hold is named: this counter stays `0` for
+    /// every node whose concurrency fits (up to `max_in_flight = 1020`).
+    ///
+    /// A body counted here is running and counted in `active`, but the
+    /// view cannot name it: while this counter is non-zero the phase may
     /// UNDER-report (a stall of an unnamed body can be missed). It never
     /// over-reports — an age always belongs to the body it names.
     pub untracked: u64,
@@ -1667,20 +1671,29 @@ const SLOT_READ_ATTEMPTS: usize = 4;
 const ROLLBACK_BODY_SLOTS_MIN: usize = 16;
 /// Live rollback bodies a node can name at once — the ceiling.
 ///
-/// The registry is sized after the bulkhead (see
-/// [`rollback_body_slots`]), so this ceiling only binds a node built
-/// with a huge `max_in_flight`. Past it the view degrades honestly:
-/// the overflow lands in [`RollbackPhase::untracked`] instead of
-/// inventing an identity.
-pub const ROLLBACK_BODY_SLOTS_MAX: usize = 64;
+/// The registry is sized after the bulkhead: a node gets room for
+/// `max_in_flight + 4` bodies (the bulkhead can hold `max_in_flight + 1`
+/// holders, plus the eviction overbooking and one probe). This ceiling
+/// only binds a node built with a huge `max_in_flight` (above 1020), and
+/// it keeps two promises at once: the per-node footprint stays bounded
+/// (32 B per slot), and the saturated claim scan stays in the
+/// microsecond range.
+///
+/// Past the ceiling the view degrades HONESTLY: the overflow lands in
+/// [`RollbackPhase::untracked`] instead of inventing an identity, and
+/// the body that cannot be named is never the oldest one.
+pub const ROLLBACK_BODY_SLOTS_MAX: usize = 1024;
 
 /// How many live rollback bodies the node can name at once.
 ///
 /// The bulkhead bounds live holders at `max_in_flight + 1` (the
 /// `EvictOldest` overbooking) and a probe may run without holding a
-/// slot, so the registry is sized for `max_in_flight + 4` bodies. The
-/// ceiling keeps a node's footprint bounded when `max_in_flight` is
-/// huge.
+/// slot, so the registry is sized for `max_in_flight + 4` bodies: EVERY
+/// body the bulkhead can hold is named, not only the oldest one.
+///
+/// The ceiling (`ROLLBACK_BODY_SLOTS_MAX`) bounds the per-node
+/// footprint and the saturated claim scan. A node above it sees the
+/// overflow counted in `RollbackPhase::untracked`.
 fn rollback_body_slots(max_in_flight: usize) -> usize {
     max_in_flight
         .saturating_add(4)
@@ -2556,6 +2569,11 @@ impl SnubberNode {
     /// The clock is read only when a budget armed it (a body with no
     /// stamp reports `elapsed_ms: 0`). No lock, no thread; the list is
     /// allocated only while a body actually runs.
+    ///
+    /// The list is COMPLETE for every body the bulkhead can hold: the
+    /// registry is sized for `max_in_flight + 4` bodies. Only bodies
+    /// beyond the registry's capacity are missing, and
+    /// [`SnubberNode::rollback_phase`] counts them in `untracked`.
     #[must_use]
     pub fn rollback_bodies(&self) -> Vec<RollbackBody> {
         let mirror = &self.inner.rollback;

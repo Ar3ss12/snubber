@@ -339,6 +339,85 @@ fn many_concurrent_bodies_never_mix_their_identities() {
     assert_eq!(calm.untracked, 0, "nothing was dropped from the registry");
 }
 
+/// The registry covers every body the BULKHEAD can hold: a node built
+/// for sixteen in-flight transactions names all sixteen of them, so no
+/// stuck body is invisible to the observer and `untracked` stays zero.
+#[test]
+fn the_registry_covers_every_body_the_bulkhead_can_hold() {
+    const SLOTS: usize = 16;
+    let node = SnubberNode::builder("phase/covers-bulkhead")
+        .max_in_flight(SLOTS)
+        .rollback_budget_ms(BUDGET_MS)
+        .build();
+
+    let mut handles = Vec::new();
+    let mut entered = Vec::new();
+    let mut releases = Vec::new();
+    let mut go = Vec::new();
+    for index in 0..SLOTS {
+        let node = node.clone();
+        let (go_tx, go_rx) = channel::<()>();
+        let (entered_tx, entered_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        let epoch = index as u64 + 1;
+        handles.push(std::thread::spawn(move || {
+            let _ = go_rx.recv();
+            let guard = node
+                .enter(epoch, epoch, move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .expect("the admission takes a slot");
+            drop(guard);
+        }));
+        go.push(go_tx);
+        entered.push(entered_rx);
+        releases.push(release_tx);
+    }
+
+    // Admit them one at a time, so the order is known.
+    for index in 0..SLOTS {
+        go[index].send(()).expect("the body is waiting");
+        entered[index]
+            .recv_timeout(WAIT)
+            .expect("the rollback body started");
+    }
+
+    let phase = node.rollback_phase();
+    assert_eq!(
+        phase.untracked, 0,
+        "the registry covers every body the bulkhead can hold: {phase:?}"
+    );
+    let bodies = node.rollback_bodies();
+    assert_eq!(
+        bodies.len(),
+        SLOTS,
+        "every live body is named: {} of {SLOTS}",
+        bodies.len()
+    );
+    assert_eq!(
+        (bodies[0].epoch, bodies[0].task_id),
+        (1, 1),
+        "the oldest body comes first: {bodies:?}"
+    );
+    assert_eq!(
+        (bodies[SLOTS - 1].epoch, bodies[SLOTS - 1].task_id),
+        (SLOTS as u64, SLOTS as u64),
+        "the newest body is named too: {bodies:?}"
+    );
+
+    for release in releases.iter() {
+        let _ = release.send(());
+    }
+    for handle in handles {
+        handle.join().expect("the worker thread finished");
+    }
+    assert!(
+        node.rollback_bodies().is_empty(),
+        "every body settled, the list is empty"
+    );
+}
+
 /// The multi-body view: EVERY hung body is named, each with its own task
 /// id and its own age. The slot array is what makes that possible — one
 /// node-global identity could only ever name the last writer.

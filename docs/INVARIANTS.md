@@ -440,12 +440,15 @@ library may kill a caller thread), so the guarantee is detect-and-report:
   `every_hung_body_is_named_apart`,
   `a_body_inside_the_budget_is_not_named`,
   `the_node_lists_every_live_body_itself` (`tests/rollback_phase.rs`).
-- Honest limit — the registry is bounded: a node names at least 16 live
-  bodies (`max_in_flight + 4` above that), up to `ROLLBACK_BODY_SLOTS_MAX`
-  (64). A body past that runs UNTRACKED, and `RollbackPhase::untracked` says
-  so: the view then UNDER-reports (a stall of an unnamed body can be
-  missed) and never over-reports, because an age always belongs to the
-  body it names.
+- Honest limit — the registry is bounded: a node names `max_in_flight + 4`
+  live bodies (at least 16), up to `ROLLBACK_BODY_SLOTS_MAX` (1024). EVERY
+  body the bulkhead can hold is therefore named, and `untracked` stays `0`
+  for any node with `max_in_flight <= 1020`. A body past that runs
+  UNTRACKED, and `RollbackPhase::untracked` says so: the view then
+  UNDER-reports (a stall of an unnamed body can be missed) and never
+  over-reports, because an age always belongs to the body it names.
+  Tripwire: `the_registry_covers_every_body_the_bulkhead_can_hold`
+  (`tests/rollback_phase.rs`).
 - The registry never shrinks: a slot claim uses a STRONG compare-exchange,
   because a weak one may fail SPURIOUSLY (Miri does) and a spurious
   failure would skip a free slot for good — the body would count as
