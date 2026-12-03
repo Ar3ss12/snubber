@@ -85,12 +85,41 @@ fn spsc_ring_preserves_fifo_under_concurrency() {
     let seen = consumer.join().expect("consumer must not panic");
     assert_eq!(seen, n, "every pushed signal must be popped exactly once");
     assert!(bridge.is_empty(), "ring must drain completely");
-    // `shed_count` counts REFUSED push attempts (a Full ring keeps the
-    // unread signals and the producer retries) — it is a pressure gauge,
-    // not a loss gauge. The loss gauges are the FIFO order above and
-    // `seen == n`.
+
+    // The Full path is asserted on its OWN ring, with no consumer.
+    //
+    // The old assertion demanded that the 10k stream above SAW a refusal
+    // (`shed_count() > 0`), with an escape hatch that was dead by
+    // construction: `seen` counts popped signals and is already `n` when
+    // the consumer joins, so the hatch could never open. What it really
+    // demanded was that the producer outruns the consumer at least once —
+    // a property of the SCHEDULER, not of the ring. On a fast runner the
+    // consumer keeps up, the ring never holds 16 pending signals, and the
+    // test failed while the ring was perfect (CI, 2026-12-03).
+    //
+    // The contract that must hold is the ring's own: a full ring refuses,
+    // counts the refusal, and keeps what it accepted.
+    let solo = IsrBridge::new();
+    for i in 0..ISR_RING_CAP as u16 {
+        solo.try_push(IsrSignal::new(OP_PULSE, 1, i)).expect("room");
+    }
+    assert_eq!(solo.pending(), ISR_RING_CAP as u8);
     assert!(
-        bridge.shed_count() > 0 || seen <= ISR_RING_CAP as u64,
-        "a 10k push stream against a 16-slot ring must see Full refusals"
+        solo.try_push(IsrSignal::new(OP_PULSE, 1, u16::MAX))
+            .is_err(),
+        "a full ring must refuse the next push"
     );
+    assert!(solo.shed_count() > 0, "a refused push must be counted");
+    assert_eq!(
+        solo.pending(),
+        ISR_RING_CAP as u8,
+        "a refusal must not evict what the ring accepted"
+    );
+    for i in 0..ISR_RING_CAP as u16 {
+        let s = solo
+            .try_pop()
+            .expect("an accepted signal survives a refusal");
+        assert_eq!(s.value(), i, "a refusal must not break push order");
+    }
+    assert_eq!(solo.pending(), 0, "the ring drains after the refusal");
 }

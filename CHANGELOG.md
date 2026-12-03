@@ -226,6 +226,18 @@ Nothing here is additive to the public API.
   `tests/*.rs` and fails the suite naming file:line when a `yield_now()` sits in a
   loop with neither a deadline nor an `F21:` marker; a planted count-bounded wait
   fails it, so the gate is not vacuous.
+- `tests/isr_bridge.rs::spsc_ring_preserves_fifo_under_concurrency` failed on the
+  Linux CI runner with "a 10k push stream against a 16-slot ring must see Full
+  refusals" while the ring was perfect. The assertion carried an escape hatch
+  that was dead by construction (`seen` counts popped signals and is already `n`
+  when the consumer joins), so it reduced to `shed_count() > 0` — it demanded
+  that the producer outrun the consumer at least once, which is a property of
+  the scheduler, not of the ring. On this box the producer always filled the 16
+  slots (20 of 20 probe runs); on the runner the consumer kept up and the ring
+  never held 16 pending signals. The Full path is now asserted on its own ring
+  with no consumer (fill 16, the 17th is refused, the refusal is counted,
+  nothing is evicted, push order survives), and the concurrent test keeps the
+  law it was written for: FIFO order and exactly-once delivery.
 
 ### Removed
 
