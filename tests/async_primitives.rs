@@ -24,7 +24,23 @@ fn create_tracked_waker() -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) }
 }
 
-/// Minimal executor: yield until the waker fires.
+/// Poll ceiling for the manual executor below. The wall-clock deadline is
+/// the primary bound; the poll counter is the hard ceiling for a clock that
+/// never advances (Miri's virtual clock only moves on a real sleep). Scaled
+/// for Miri, which runs every thread on one host core (AGENTS.md Miri law:
+/// scale the constants, never ignore the test).
+#[cfg(not(miri))]
+const MANUAL_POLL_CEILING: u64 = 50_000_000;
+#[cfg(miri)]
+const MANUAL_POLL_CEILING: u64 = 200_000;
+
+/// Minimal executor: poll until the future is ready.
+///
+/// Bounded on purpose (F21): the waker below is a no-op, so the future can
+/// only become ready when ANOTHER thread changes the state it polls. That is
+/// a wait for an external event, and an unbounded spin turns a lost wakeup
+/// into a hang instead of a failure. The deadline is the bound that matters;
+/// the poll counter is the backstop for a clock that stands still.
 fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
     fn clone(_: *const ()) -> RawWaker {
         RawWaker::new(std::ptr::null(), &VT)
@@ -36,12 +52,23 @@ fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
     let waker: Waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) };
     let mut cx = std::task::Context::from_waker(&waker);
     let mut fut = unsafe { std::pin::Pin::new_unchecked(&mut fut) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut polls = 0u64;
     loop {
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(v) => return v,
-            // F21: manual executor — this thread drives the future, so the
-            // spin is the driver, not a wait on another thread.
-            std::task::Poll::Pending => std::thread::yield_now(),
+            std::task::Poll::Pending => {
+                polls += 1;
+                assert!(
+                    polls < MANUAL_POLL_CEILING,
+                    "the future never became ready: {polls} polls without progress"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the future never became ready inside the poll deadline"
+                );
+                std::thread::yield_now();
+            }
         }
     }
 }

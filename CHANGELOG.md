@@ -217,8 +217,11 @@ Nothing here is additive to the public API.
   because the machine was idle. It and four more waits (two gateway retries in
   `tests/channel.rs`, the gateway drain wait, the releaser arm in `tests/profiling.rs`)
   are bounded by an `Instant::now()` deadline now, and the yields that are NOT waits
-  (a contention yield, a worker idle spin, a manual executor) say so with an `F21:`
-  marker. The new
+  (a contention yield, a worker idle spin) say so with an `F21:` marker. The manual
+  executor in `tests/async_primitives.rs` is a wait too — its waker is a no-op, so the
+  future can only become ready when another thread changes the state it polls —
+  and it now carries the same deadline plus a poll ceiling scaled with
+  `#[cfg(miri)]` (the ceiling is the backstop for a clock that stands still). The new
   `tests/doc_sync.rs::test_waits_are_deadline_bounded_not_count_bounded` scans every
   `tests/*.rs` and fails the suite naming file:line when a `yield_now()` sits in a
   loop with neither a deadline nor an `F21:` marker; a planted count-bounded wait
