@@ -398,12 +398,12 @@ wrap the launch in `scoped_checked`!"*
 
 ```rust
 // Caller thread (UI or the "Start" command)
-click_node.scoped_checked(&params, validate, || {}, |_| {
+worker_node.scoped_checked(&params, validate, || {}, |_| {
     // 1. Caller thread claimed the slot: in_flight = 1. Capacity exhausted.
 
     std::thread::spawn(move || {
         // 2. The newborn worker thread attempts admission on the SAME node:
-        let _guard = click_node.probe_erased_auto(..)?;
+        let _guard = worker_node.probe_erased_auto(..)?;
         // ❌ REJECTED: The node observes in_flight == 1 and returns BulkheadFull!
         // The worker never started — it aborts immediately.
     });
@@ -420,8 +420,8 @@ Millisecond physics of the race condition:
 2. **ms 1:** the main thread tells the OS: `thread::spawn` (make me a
    background thread).
 3. **ms 2:** while the main thread has not left its braces yet, the
-   newborn clicker thread starts and makes its first call:
-   `click_node.probe_erased_auto()`.
+   newborn worker thread starts and makes its first call:
+   `worker_node.probe_erased_auto()`.
 4. **ms 3:** the node looks at its counter: limit 1, occupied 1. **It
    bounces the worker off the wall.** The worker panics or quietly closes
    with an error.
@@ -451,13 +451,13 @@ duty: without it, `max_in_flight(1)` would be an empty word, and two
 threads would shred the protected resource.
 
 But `std::thread::spawn` **does not wait** for the worker to finish
-clicking — it asks the kernel to create a thread and returns in ~0.1 ms.
+its work — it asks the kernel to create a thread and returns in ~0.1 ms.
 So the outer `scoped` guards the 0.1 ms of *creating* the thread, not
 the *hours* of its work:
 
 * worker wakes up in the first 0.1 ms → hits the locked door → dies;
 * worker wakes up at 0.2 ms → door is open, but then why was `scoped`
-  there at all? You guarded the spawn call, never the click loop.
+  there at all? You guarded the spawn call, never the worker loop.
 
 ### The iron law: WHO DOES THE WORK TAKES THE SLOT
 
@@ -483,7 +483,7 @@ touch the node's slots — it is just a dispatcher. The slot is taken by
 // Main thread just spawns, holding NO snubber slots:
 std::thread::spawn(move || {
     // The worker woke up and takes the probe admission for its own telemetry:
-    let guard = match click_node.probe_erased_auto(|| emergency_release_all_hardware()) {
+    let guard = match worker_node.probe_erased_auto(|| emergency_release_all_hardware()) {
         Ok(g) => g,
         Err(_) => {
             // Bulkhead full, breaker open, rate limited, memory pressure —
@@ -494,7 +494,7 @@ std::thread::spawn(move || {
         }
     };
 
-    // ... the click loop spins for minutes/hours ...
+    // ... the worker loop spins for minutes/hours ...
 
     guard.commit(); // release the admission probe
 });
@@ -505,7 +505,7 @@ std::thread::spawn(move || {
 ```rust
 use snubber::{ErasedGuard, ProbeSlot, SnubberNode};
 
-struct ClickDaemon {
+struct WorkerDaemon {
     // Nameable guard: lives in the struct field across awaits and loop
     // iterations. A generic `TrackedGuard<F>` cannot do this — every
     // closure is a different anonymous type.
@@ -515,7 +515,7 @@ struct ClickDaemon {
 fn spawn_worker(node: &SnubberNode) -> Result<(), snubber::EnterError> {
     // 1. Arm at spawn. Rollback = emergency hardware release.
     let guard = node.probe_erased_auto(|| hardware::release_all())?;
-    // 2. Run the loop (clicks, polls, waits — whatever the daemon does).
+    // 2. Run the loop (steps, polls, waits — whatever the daemon does).
     // 3. Settle EXACTLY once in the epilogue:
     //    clean stop  → guard.commit()   (disarm, no rollback)
     //    panic / `?` → Drop runs the rollback automatically
@@ -530,7 +530,7 @@ Rules:
 2. **External stop signals the worker; the worker settles itself.**
    The stop button sets a flag / signals an event; the thread observes
    it, breaks the loop, and calls `commit()` on its own stack (where the
-   `MouseHoldGuard` still owns the hardware).
+   `RelayGuard` still owns the hardware).
 3. **Validate BEFORE arming.** Run invariant checks first; on breach call
    `node.report(FaultKind::PoisonedPayload, epoch, task_id)` and start
    nothing — `total_started` stays untouched, no slot burned.
@@ -590,7 +590,7 @@ Moral, one line each:
 ```rust
 use snubber::{Directive, SnubberNode, TaskConduit};
 
-let node = SnubberNode::builder("click_worker").max_in_flight(1).build();
+let node = SnubberNode::builder("worker").max_in_flight(1).build();
 // ONE call binds all three: the thread, its guard, its leash.
 let (join, handle) = node.spawn_guarded(
     || hardware::release_all(), // rollback if the worker dies
@@ -604,7 +604,7 @@ let (join, handle) = node.spawn_guarded(
                 Directive::Pause => {
                     let _ = conduit.wait_for_resume();
                 }
-                _ => do_click(),
+                _ => do_step(),
             }
         }
         // Exit → guard.commit() automatically.
@@ -623,7 +623,7 @@ Default is `Normal` — every existing `enter*` call keeps its meaning:
 ```rust
 use snubber::{Priority, SnubberNode};
 
-let node = SnubberNode::builder("clicker").max_in_flight(1).build();
+let node = SnubberNode::builder("worker").max_in_flight(1).build();
 
 // Low-priority task holds the single slot on the Background lane:
 let bg = node.enter_with_priority(Priority::Background, 1, 1, || release_all())?;
@@ -657,7 +657,7 @@ slot is `Background` (`lane_in_flight == [n, 0, 0]`); `Critical` vs
 ```rust
 use snubber::{PreemptPolicy, SnubberNode};
 
-let node = SnubberNode::builder("clicker")
+let node = SnubberNode::builder("worker")
     .max_in_flight(1)
     .preempt_policy(PreemptPolicy::StrictSenior) // opt-in; default is BackgroundOnly
     .build();
@@ -1162,12 +1162,12 @@ replacement process reads it on tick 0 — process restores where it died, not d
 > packing leaves no gaps by construction:
 ```rust
 use snubber::StateDigest;
-fn pack_state(x: i32, y: i32, flags: u32, clicks: u64) -> StateDigest {
+fn pack_state(x: i32, y: i32, flags: u32, steps: u64) -> StateDigest {
     let mut b = [0u8; 64]; // zeroed first — no garbage, ever
     b[0..4].copy_from_slice(&x.to_le_bytes());
     b[4..8].copy_from_slice(&y.to_le_bytes());
     b[8..12].copy_from_slice(&flags.to_le_bytes());
-    b[12..20].copy_from_slice(&clicks.to_le_bytes());
+    b[12..20].copy_from_slice(&steps.to_le_bytes());
     // bytes 20..64 stay zero until the next field earns them
     StateDigest::new(b)
 }
@@ -1741,8 +1741,8 @@ use snubber::{AnomalyPolicy, print_health};
 
 let snap = node.snapshot_v1(); // cold 512 B snapshot, cached
 let policy = AnomalyPolicy::default(); // 15% bottleneck / 30% flood / min 100
-print_health("click_worker", &snap, &policy);
-// [SNUBBER PULSE] node="click_worker"
+print_health("worker", &snap, &policy);
+// [SNUBBER PULSE] node="worker"
 // CRITICAL: 0 breaches
 //   bulk_path  | calls: 124000 | shed_bulk: 0 (0%)   | OK
 //   spam_path  | calls: 124000 | shed_rate: 142 (0%) | OK
@@ -1765,7 +1765,7 @@ let frame = snap.encode();                      // 512 B, CRC covers the tape
 When a user reports *"it lags"*, ask for one line:
 
 ```text
-[DIAG 0x8FA3 click_worker bulkhead_starvation 92%]
+[DIAG 0x8FA3 worker bulkhead_starvation 92%]
 ```
 
 That line is `diagnostic_line(node, anomaly, &snap)` — a FNV-1a hash
@@ -1800,8 +1800,8 @@ so they are deltas). Pure `Copy` math — no wire change.
 use snubber::write_triage;
 
 let mut card = String::new();
-write_triage(&mut card, "click_worker", &snap)?;
-// [SNUBBER TRIAGE] node="click_worker" verdict=OK
+write_triage(&mut card, "worker", &snap)?;
+// [SNUBBER TRIAGE] node="worker" verdict=OK
 //   breaker  CLOSED
 //   admits   124000 (committed 123858 / 99%)
 //   faults   drops=0 panics=0 timeouts=0 died=0
@@ -1825,8 +1825,8 @@ in a stack buffer.
 use snubber::NodeSet;
 
 let mut set = NodeSet::new();
-set.register("click_worker", &click_node);
-set.register("hotkey_listener", &hotkey_node);
+set.register("worker", &worker_node);
+set.register("relay_listener", &relay_node);
 for anomaly in set.find_all_anomalies(&AnomalyPolicy::default()) {
     eprintln!("{}", snubber::diagnostic_line(anomaly.node, &anomaly, &snap));
 }

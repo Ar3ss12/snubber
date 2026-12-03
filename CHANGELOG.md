@@ -6,7 +6,8 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## 0.7.7 — unreleased
 
-No library change: `src/` is untouched since 0.7.6. What changed is what the
+No library change: no `src/` behavior moved since 0.7.6 — the only `src/` edit
+is a rustdoc example string (see Documentation). What changed is what the
 project can prove about itself: the bench suite got the rows that were
 missing, the storm harnesses got a declared report schema plus machine
 identity, and the doc gate got three new oracles — so a published number is
@@ -218,6 +219,25 @@ Nothing here is additive to the public API.
   `test_readme_does_not_advertise_what_the_crate_cannot_see` fails if the frame
   returns in any spelling: the heading, `platform monitor`, `blind spot`, or any
   of `OpenInputDesktop` / `SetWindowsHookEx` / `SendInput` / `mouse_event`.
+
+### Documentation
+
+- The user guide still carried the application the crate was first built for:
+  a click bot. §2.5 named a `click_node`, a `ClickDaemon` struct, a
+  `click_worker` node, a `do_click()` call and a `MouseHoldGuard` that held
+  the hardware; §4.6 packed a `clicks: u64` field; Layer 5 registered a
+  `click_worker` and a `hotkey_listener` in a `NodeSet` and quoted
+  `[DIAG 0x8FA3 click_worker …]`. The names are neutral now (`worker_node`,
+  `WorkerDaemon`, `worker`, `do_step()`, `RelayGuard`, `relay_listener`,
+  `steps: u64`) so the guide reads as a library manual and not as one
+  application's source. The CASES stay exactly where they were — the
+  millisecond physics of the `thread::spawn` race, the `last_fault` clone that
+  shows up in the profiler at 160 CPS, and the `TerminateProcess` storm
+  harness: they are the evidence that the library grew out of a real Windows
+  fight with clamped input, not out of a sterile example.
+- The same node-name string lived in the rustdoc examples (`src/diagnostics.rs`,
+  `src/node.rs`); it is `worker` there too, so the guide and the API docs
+  quote one line instead of two.
 
 ## 0.7.6 — 2026-10-30
 

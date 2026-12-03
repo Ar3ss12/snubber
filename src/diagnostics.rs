@@ -1184,7 +1184,7 @@ impl fmt::Write for StdBuf {
 }
 
 /// One-line diagnosis for bug reports, e.g.
-/// `[DIAG 0x8FA3 click_worker bulkhead_starvation 92%]`.
+/// `[DIAG 0x8FA3 worker bulkhead_starvation 92%]`.
 /// Pure + `String`-free core: renders into `fmt::Write`.
 pub fn write_diagnostic_line<W: fmt::Write>(
     w: &mut W,
@@ -1338,7 +1338,7 @@ impl<'a> NodeSet<'a> {
 ///
 /// ```rust,no_run
 /// use snubber::{AnomalyPolicy, SnubberNode, assert_no_anomalies};
-/// let node = SnubberNode::builder("click_worker").build();
+/// let node = SnubberNode::builder("worker").build();
 /// assert_no_anomalies!(&node);
 /// ```
 #[cfg(feature = "std")]

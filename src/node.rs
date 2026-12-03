@@ -3378,7 +3378,7 @@ impl SnubberNode {
     /// # Examples
     /// ```rust,no_run
     /// use snubber::{SnubberNode, TaskConduit};
-    /// let node = SnubberNode::builder("click_worker").max_in_flight(1).build();
+    /// let node = SnubberNode::builder("worker").max_in_flight(1).build();
     /// let (join, handle) = node.spawn_guarded(|| {}, 0u64, |conduit: TaskConduit<u64, ()>| {
     ///     conduit.update_state(|s| *s = 1);
     /// });
