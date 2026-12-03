@@ -122,6 +122,24 @@ Nothing here is additive to the public API.
 
 ### Fixed
 
+- Integration tests spawning compiled examples (`tests/checkpoint_loop.rs`,
+  `tests/supervisor_memory_loop.rs`, and
+  `tests/supervisor.rs::stdin_digest_chain_is_closed_tick0`) assumed
+  `current_exe().parent().parent()` is `target/<profile>`, which fails under
+  Cargo's newer `build-dir` layout (`target/<profile>/build/<pkg>/<hash>/out/`).
+  Shared `tests/common/mod.rs::example_bin` now builds the example with
+  `--message-format=json-render-diagnostics`, reads Cargo's `"executable"` path
+  directly (with an ancestor-profile fallback), and caches it per process.
+- `.github/workflows/ci.yml` (`Run Full Test Suite`) creates `target/` (`mkdir -p target`)
+  before `cargo test --locked 2>&1 | tee target/test-suite.log` so `tee` does
+  not fail with `os error 2` on a fresh workspace, which previously left
+  `target/test-suite.log` absent and skipped failure annotations.
+- `.github/workflows/stress.yml` skips push/PR runs on pure doc/asset changes
+  (`paths-ignore`) and moves the slow-queue `macos-latest` multi-lineage leg to
+  `schedule` / `workflow_dispatch` (keeping `ubuntu-latest` on every non-doc
+  push/PR); `scripts/stress_multi_lineage.py` now batches macOS `monitor()`
+  `ps` queries into one `batch_proc_stats` subprocess per 100 ms tick instead
+  of spawning up to 3 `ps` processes per lane per tick.
 - BENCHMARKS.md carried a CI storm table whose rows came from runs predating
   `report_schema: 2` — `0.91 s / 1,095 kills/s`, `5 / 11–14 µs` — and no oracle
   could re-derive any of it, because a runner's report is not a repository

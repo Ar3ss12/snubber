@@ -3,8 +3,16 @@ name: Stress
 on:
   push:
     branches: [ "main", "master" ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
   pull_request:
     branches: [ "main", "master" ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "assets/**"
   workflow_dispatch:
   # Weekly scheduled lane for the heavy multi-lineage process storms: they
   # hard-kill real processes with 200+ kills and are too slow for every
@@ -31,7 +39,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS hosted runners spend 10+ minutes in provisioning queues on per-push
+        # storms; run ubuntu-latest on every code push/PR and run macos-latest on
+        # schedule / workflow_dispatch alongside single-process-harness and windows.
+        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

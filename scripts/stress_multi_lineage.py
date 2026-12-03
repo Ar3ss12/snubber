@@ -311,6 +311,38 @@ def proc_fds(pid: int) -> int | None:
     return sum(1 for line in out.stdout.splitlines() if line.startswith("f"))
 
 
+def batch_proc_stats(pids: list[int]) -> dict[int, tuple[float, str, str]]:
+    """Query (rss_mb, lstart, image_basename) for many PIDs in one `ps` call (macOS)."""
+    if not pids:
+        return {}
+    pid_arg = ",".join(str(p) for p in pids)
+    try:
+        out = subprocess.run(
+            ["ps", "-ww", "-o", "pid=,rss=,lstart=,comm=", "-p", pid_arg],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if not out.stdout:
+        return {}
+    result: dict[int, tuple[float, str, str]] = {}
+    for raw in out.stdout.splitlines():
+        parts = raw.split(None, 7)
+        if len(parts) < 8:
+            continue
+        try:
+            pid = int(parts[0])
+            rss_mb = int(parts[1]) / 1024.0
+        except ValueError:
+            continue
+        lstart = " ".join(parts[2:7])
+        image = Path(parts[7].strip()).name
+        result[pid] = (rss_mb, lstart, image)
+    return result
+
+
 class Sample:
     def __init__(self) -> None:
         self.first: float | None = None
@@ -539,9 +571,28 @@ def monitor(
             last_fd_sample = now
         if now - last_sample >= 0.1:
             last_sample = now
+            worker_pids: list[int | None] = []
             for lane in lanes:
+                worker = read_pid(lane.dir / "target" / "supervised_worker.pid")
+                worker_pids.append(worker if worker and worker not in supervisors else None)
+
+            ps_stats: dict[int, tuple[float, str, str]] = {}
+            if not IS_LINUX:
+                query_pids = [
+                    lane.sup.pid
+                    for lane in lanes
+                    if lane.sup and lane.sup.poll() is None
+                ]
+                query_pids.extend(w for w in worker_pids if w is not None)
+                ps_stats = batch_proc_stats(query_pids)
+
+            for lane, worker in zip(lanes, worker_pids):
                 if lane.sup and lane.sup.poll() is None:
-                    rss = proc_rss_mb(lane.sup.pid)
+                    if IS_LINUX:
+                        rss = proc_rss_mb(lane.sup.pid)
+                    else:
+                        sup_info = ps_stats.get(lane.sup.pid)
+                        rss = sup_info[0] if sup_info is not None else None
                     fds = proc_fds(lane.sup.pid) if fd_due else None
                     # One poll, one verdict: a poll of a live supervisor that
                     # yields no readable metric is counted as dropped, so the
@@ -551,13 +602,17 @@ def monitor(
                     lane.sup_rss.note(rss)
                     if fd_due:
                         lane.sup_fds.note(fds)
-                worker = read_pid(lane.dir / "target" / "supervised_worker.pid")
-                if worker and worker not in supervisors:
+                if worker is not None:
                     # Same identity gate as the killer: a recycled pid must
                     # never pollute worker resource samples.
-                    ident = proc_identity(worker)
-                    if ident is not None and ident[1] == args.target:
-                        lane.worker_rss.note(proc_rss_mb(worker))
+                    if IS_LINUX:
+                        ident = proc_identity(worker)
+                        if ident is not None and ident[1] == args.target:
+                            lane.worker_rss.note(proc_rss_mb(worker))
+                    else:
+                        w_info = ps_stats.get(worker)
+                        if w_info is not None and w_info[2] == args.target:
+                            lane.worker_rss.note(w_info[0])
         if now - last_line >= 0.5:
             last_line = now
             total = sum(lane.killed for lane in lanes)
