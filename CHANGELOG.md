@@ -279,6 +279,18 @@ Nothing here is additive to the public API.
   node says `win32_driver`, and the supervisor's stdout noise fixture no
   longer claims a mouse button. `AGENTS.md` (local-only) follows the test
   rename.
+- The README now leads with the map and the examples instead of the internals.
+  `The five layers` and the 20-row `Examples` table sit right after `The delta`,
+  so a reader picks a shape before reading a contract; `What it guarantees`
+  is six short bullets (the `Advisory` half-window nuance, the
+  `ProbeSlot`/`HoldingSlot` type split and the per-layer essays moved to the
+  guide). The two opening examples no longer repeat one business case:
+  `Quick start` stays on the `server` preset, and `The delta` moved to a
+  physical relay pin under the single-flight `desktop` preset — the preset now
+  sits where the resource really is single. `### Bulkhead Scope` stays (the
+  `probe_erased_auto` doc links to it) but keeps only the scope law and points
+  at Layer 2.
+
 
 
 
