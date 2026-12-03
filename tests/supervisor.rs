@@ -92,7 +92,7 @@ fn drain_filters_println_noise_and_recovers_token() {
         // Spam arbitrary stdout println noise!
         w.write_all(b"Connecting to database...\n").unwrap();
         w.write_all(b"[INFO] GUI initialized in 12ms\n").unwrap();
-        w.write_all(b"User clicked button F6\n").unwrap();
+        w.write_all(b"User pressed F6\n").unwrap();
 
         // Emit framed token (opcode 42, NOT 1 which is OP_HEARTBEAT!)
         let armed = ProcessToken::simple(555, 42, 77);

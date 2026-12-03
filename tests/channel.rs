@@ -2,7 +2,7 @@
 use snubber::{gateway, GatewaySendError, SnubberNode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClickerCommand {
+enum GatewayCommand {
     Start,
     Stop,
     Toggle,
@@ -12,17 +12,17 @@ enum ClickerCommand {
 #[test]
 #[cfg_attr(miri, ignore)] // sleep-based throttle retry is incompatible with Miri timing
 fn four_senders_one_host_reject_new() {
-    let (gw, host) = gateway::<ClickerCommand>(8);
+    let (gw, host) = gateway::<GatewayCommand>(8);
     let node = SnubberNode::builder("gw/host")
         .max_in_flight(1)
         .trip_after_failures(0)
         .build();
     let doors = [gw.clone(), gw.clone(), gw.clone(), gw];
     let cmds = [
-        ClickerCommand::Start,
-        ClickerCommand::Toggle,
-        ClickerCommand::Stop,
-        ClickerCommand::Tick,
+        GatewayCommand::Start,
+        GatewayCommand::Toggle,
+        GatewayCommand::Stop,
+        GatewayCommand::Tick,
     ];
     let mut handles = Vec::new();
     for (i, door) in doors.into_iter().enumerate() {
@@ -33,7 +33,7 @@ fn four_senders_one_host_reject_new() {
                 let c = if n % 50 == 0 {
                     cmds[i]
                 } else {
-                    ClickerCommand::Tick
+                    GatewayCommand::Tick
                 };
                 // Throttle is pacing, not loss: sleep the advised wait and retry.
                 // On transient Full under concurrent race, count shed and retry with yield.

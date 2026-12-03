@@ -251,6 +251,17 @@ Nothing here is additive to the public API.
   string) and `tests/diagnostics.rs` (the `click_worker`, `click` and `hotkey`
   node names) — because a doc that names one thing while its test names
   another is exactly the drift the doc gate exists to catch.
+- The test suite carried the same vocabulary: `enum ClickerCommand` in
+  `tests/channel.rs`, a `cps` payload in `tests/guard.rs` and
+  `tests/policy.rs`, a `cps` local in `tests/worker_lifecycle.rs`, and
+  `tests/input_boundary.rs` with a `click_invariant`, a `field/click_loop`
+  node, a `hotkey_flap` test and a held `button`. They read `GatewayCommand`,
+  `rate`, `runs`, `interval_invariant`, `field/loop`, `burst_flap` and
+  `resource_held` now; the rustdoc example that named a `win32_mouse_driver`
+  node says `win32_driver`, and the supervisor's stdout noise fixture no
+  longer claims a mouse button. `AGENTS.md` (local-only) follows the test
+  rename.
+
 
 
 ## 0.7.6 — 2026-10-30

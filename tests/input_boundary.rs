@@ -9,7 +9,7 @@ const fn interval_ms(hr: u64, min: u64, sec: u64, ms: u64) -> u64 {
     (hr * 3_600_000) + (min * 60_000) + (sec * 1_000) + ms
 }
 
-fn click_invariant(interval: u64) -> Result<(), &'static str> {
+fn interval_invariant(interval: u64) -> Result<(), &'static str> {
     if interval == 0 {
         return Err("interval == 0 floods every frame");
     }
@@ -21,9 +21,9 @@ fn click_invariant(interval: u64) -> Result<(), &'static str> {
 
 #[test]
 fn zero_interval_never_reaches_core() {
-    let node = SnubberNode::builder("field/click_loop").build();
+    let node = SnubberNode::builder("field/loop").build();
     let interval = interval_ms(0, 0, 0, 0);
-    match node.enter_checked(1, 1, &interval, |p| click_invariant(*p), || {}) {
+    match node.enter_checked(1, 1, &interval, |p| interval_invariant(*p), || {}) {
         Err(EnterError::InvariantBreach(_)) => {}
         Err(other) => panic!("wrong rejection: {other:?}"),
         Ok(_) => panic!("LEAK: zero interval reached core"),
@@ -36,7 +36,7 @@ fn zero_interval_never_reaches_core() {
 fn hour_99999_cut_before_checked_sub() {
     let node = SnubberNode::builder("field/clock").build();
     let interval = interval_ms(99_999, 0, 0, 0);
-    match node.enter_checked(1, 2, &interval, |p| click_invariant(*p), || {}) {
+    match node.enter_checked(1, 2, &interval, |p| interval_invariant(*p), || {}) {
         Err(EnterError::InvariantBreach(_)) => {}
         Err(other) => panic!("wrong rejection: {other:?}"),
         Ok(_) => panic!("LEAK: invalid input reached unwrap"),
@@ -45,8 +45,8 @@ fn hour_99999_cut_before_checked_sub() {
 }
 
 #[test]
-fn hotkey_flap_front_passes_replay_cut() {
-    let node = SnubberNode::builder("field/hotkey").build();
+fn burst_flap_front_passes_replay_cut() {
+    let node = SnubberNode::builder("field/burst").build();
     let mut admitted = 0u32;
     for epoch in 1..=100u64 {
         if let Ok(g) = node.enter(epoch, 7, || {}) {
@@ -60,12 +60,12 @@ fn hotkey_flap_front_passes_replay_cut() {
 }
 
 #[test]
-fn hold_abort_releases_button_and_slot() {
+fn hold_abort_releases_resource_and_slot() {
     let node = SnubberNode::builder("field/hold").max_in_flight(1).build();
-    let button_down = Arc::new(AtomicBool::new(false));
+    let resource_held = Arc::new(AtomicBool::new(false));
     let releases = Arc::new(AtomicU64::new(0));
     {
-        let down = button_down.clone();
+        let down = resource_held.clone();
         let rel = releases.clone();
         let guard = node
             .enter(1, 9, move || {
@@ -73,10 +73,10 @@ fn hold_abort_releases_button_and_slot() {
                 rel.fetch_add(1, Ordering::SeqCst);
             })
             .expect("slot free");
-        button_down.store(true, Ordering::SeqCst);
+        resource_held.store(true, Ordering::SeqCst);
         drop(guard); // thread dies mid-hold, no commit
     }
-    assert!(!button_down.load(Ordering::SeqCst));
+    assert!(!resource_held.load(Ordering::SeqCst));
     assert_eq!(releases.load(Ordering::SeqCst), 1);
     node.enter(2, 9, || {})
         .map(|g| g.commit())

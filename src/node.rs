@@ -1926,7 +1926,7 @@ impl<F: FnOnce() + Send + 'static> crate::erased::ErasedSettle for ErasedTransac
 }
 
 impl SnubberNode {
-    /// Start a builder: `SnubberNode::builder("win32_mouse_driver")`.
+    /// Start a builder: `SnubberNode::builder("win32_driver")`.
     ///
     /// Accepts `&'static str` (zero-allocation
     /// [`NodeName::Static`](crate::NodeName)) or an owned runtime name:
@@ -4206,7 +4206,7 @@ impl SnubberNode {
     ///
     /// ```rust,no_run
     /// use snubber::SnubberNode;
-    /// let node = SnubberNode::console_node::<8>("win32_mouse_driver");
+    /// let node = SnubberNode::console_node::<8>("win32_driver");
     /// ```
     pub fn console_node<const MAX_ERRORS: usize>(name: impl Into<NodeName>) -> SnubberNode {
         Self::with_error_budget::<MAX_ERRORS>(name)

@@ -39,11 +39,11 @@ fn commit_disarms_the_rollback() {
         assert_eq!(ack.header(), header);
         assert!(!ack.is_terminal());
 
-        let live = guard.progress(Telemetry { cps: 120 });
+        let live = guard.progress(Telemetry { rate: 120 });
         match live {
             SnubberEvent::Progress { header: h, payload } => {
                 assert_eq!(h, header);
-                assert_eq!(payload.cps, 120);
+                assert_eq!(payload.rate, 120);
             }
             other => panic!("expected Progress, got {other:?}"),
         }
@@ -313,5 +313,5 @@ fn abort_runs_rollback_and_preserves_authentic_header() {
 /// Telemetry payload used by the commit test (Copy: zero-cost by construction).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Telemetry {
-    cps: u32,
+    rate: u32,
 }

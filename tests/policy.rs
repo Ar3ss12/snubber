@@ -206,9 +206,9 @@ fn silent_policy_moves_counters_without_noise() {
 
 #[test]
 fn boundary_example_rejects_poison_before_hardware() {
-    fn validate_cps(cps: f64) -> Result<(), &'static str> {
-        if !(cps > 0.0 && cps <= 150.0) {
-            return Err("cps out of range");
+    fn validate_rate(rate: f64) -> Result<(), &'static str> {
+        if !(rate > 0.0 && rate <= 150.0) {
+            return Err("rate out of range");
         }
         Ok(())
     }
@@ -223,7 +223,7 @@ fn boundary_example_rejects_poison_before_hardware() {
             ),
         )
         .build();
-    assert!(validate_cps(-5.0).is_err());
+    assert!(validate_rate(-5.0).is_err());
     node.report(FaultKind::PoisonedPayload, 1, 1);
     assert_eq!(node.stats().total_started, 0, "no guard armed for poison");
     assert_eq!(node.reported()[FaultKind::PoisonedPayload.index()], 1);
