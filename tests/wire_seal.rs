@@ -274,3 +274,129 @@ fn a_stream_of_auth_magics_on_a_plain_drain_terminates() {
     assert!(drain.auth_failures() > 0, "the wrong wire is counted");
     assert_eq!(drain.counters().arms, 0, "nothing armed");
 }
+
+/// The payload TAIL is the frame seal on EVERY wire — the sealed one,
+/// the authenticated one and the legacy (unsealed) one. The app owns
+/// `payload[..24]` and nothing else; the tail is never a zero-filled
+/// hole a reader could mistake for data.
+#[test]
+fn the_payload_tail_is_the_seal_on_every_wire() {
+    let key = AuthKey::new([7u8; 16]);
+    let token = ProcessToken::simple(4242, 9, 0xAB);
+
+    // The SEALED wire: the transmitted bytes ARE the seal.
+    let sealed = token.to_bytes();
+    let body: [u8; 40] = sealed[4..44].try_into().expect("40 B body");
+    let from_sealed = ProcessToken::from_body_bytes(&body);
+    assert_eq!(
+        from_sealed.payload[24..28],
+        token.seal().to_le_bytes(),
+        "the sealed wire carries the seal in the tail"
+    );
+
+    // The AUTHENTICATED wire: no seal field on the wire, so the decoder
+    // computes the same CRC32 over the same body bytes.
+    let auth = token.to_bytes_authenticated(&key);
+    let from_auth = ProcessToken::from_authenticated_bytes(&auth, &key).expect("the tag verifies");
+    assert_eq!(
+        from_auth.payload[24..28],
+        token.seal().to_le_bytes(),
+        "the authenticated wire carries the SAME seal in the tail"
+    );
+
+    // The LEGACY wire: no seal field at all — the decoder still fills
+    // the tail with the computed seal.
+    let mut legacy_body = body;
+    legacy_body[36..40].copy_from_slice(&[0u8; 4]);
+    let from_legacy = ProcessToken::from_body_bytes(&legacy_body);
+    assert_eq!(
+        from_legacy.payload[24..28],
+        token.seal().to_le_bytes(),
+        "a legacy frame still carries the computed seal"
+    );
+}
+
+/// The decode is WIRE-INDEPENDENT: the same transaction decodes to the
+/// same 40 B body on both wires, so the app neither can tell nor has to
+/// care which wire carried it.
+#[test]
+fn the_same_transaction_decodes_identically_on_both_wires() {
+    let key = AuthKey::new([9u8; 16]);
+    let token = ProcessToken::simple(77, 3, 0x5A);
+
+    let sealed = token.to_bytes();
+    let body: [u8; 40] = sealed[4..44].try_into().expect("40 B body");
+    let from_sealed = ProcessToken::from_body_bytes(&body);
+
+    let auth = token.to_bytes_authenticated(&key);
+    let from_auth = ProcessToken::from_authenticated_bytes(&auth, &key).expect("the tag verifies");
+
+    assert_eq!(from_sealed, from_auth, "one transaction, one decoding");
+    assert_eq!(
+        from_sealed.to_bytes(),
+        sealed,
+        "and it re-encodes to the very same sealed frame"
+    );
+}
+
+/// The tail is NEVER app data: the encoder overwrites it, and the
+/// decoder never hands app data back in it.
+#[test]
+fn the_payload_tail_is_never_app_data() {
+    let mut payload = [0u8; 28];
+    payload[..24].copy_from_slice(&[0xA5; 24]);
+    // App data written into the tail must NOT survive the wire.
+    payload[24..].copy_from_slice(&[0xFF; 4]);
+    let token = ProcessToken::new(11, 5, payload);
+
+    let wire = token.to_bytes();
+    let body: [u8; 40] = wire[4..44].try_into().expect("40 B body");
+    let back = ProcessToken::from_body_bytes(&body);
+
+    assert_eq!(
+        &back.payload[..24],
+        &[0xA5u8; 24],
+        "the app data round-trips"
+    );
+    assert_ne!(
+        &back.payload[24..],
+        &[0xFFu8; 4],
+        "the app data written into the tail is gone"
+    );
+    assert_eq!(
+        back.payload[24..28],
+        token.seal().to_le_bytes(),
+        "the tail is the seal"
+    );
+}
+
+/// The drain hands the armed token to the rollback handler with the
+/// same tail on every wire: the seal bytes, never app data and never a
+/// zero hole. This is what the emergency handler actually receives.
+#[test]
+fn the_armed_token_carries_the_seal_on_every_wire() {
+    let key = AuthKey::new([11u8; 16]);
+    let token = ProcessToken::simple(555, 9, 0x77);
+
+    let plain = PipeDrain::manual();
+    assert_eq!(plain.feed(&token.to_bytes()), 1, "the plain frame armed");
+    let armed_plain = plain.take_armed().expect("the plain frame armed");
+    assert_eq!(
+        armed_plain.payload[24..28],
+        token.seal().to_le_bytes(),
+        "the plain drain hands the seal over"
+    );
+
+    let keyed = PipeDrain::manual_with_key(key);
+    assert_eq!(
+        keyed.feed(&token.to_bytes_authenticated(&key)),
+        1,
+        "the signed frame armed"
+    );
+    let armed_keyed = keyed.take_armed().expect("the signed frame armed");
+    assert_eq!(
+        armed_keyed.payload[24..28],
+        token.seal().to_le_bytes(),
+        "the keyed drain hands the SAME seal over"
+    );
+}

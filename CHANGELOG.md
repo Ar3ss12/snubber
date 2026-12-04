@@ -300,18 +300,18 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   frame, a wrong key, the wrong wire in both directions, a torn frame, a
   poisoned state digest, and a log line carrying the magic.
 - `snubber::ProtocolWriter` — the PROTOCOL SINK: one sink, one wire.
-  It writes token frames and state digests to any §std::io::Write§
-  (§write_token§ / §write_digest§ / §flush§), and a sink built
-  §with_key§ can only ever emit the authenticated frame — a plain frame
-  cannot land in a keyed channel. §ProtocolWriter::stdout()§ /
-  §stdout_with_key(key)§ are the sinks of a supervised child: stdout
+  It writes token frames and state digests to any `std::io::Write`
+  (`write_token` / `write_digest` / `flush`), and a sink built
+  `with_key` can only ever emit the authenticated frame — a plain frame
+  cannot land in a keyed channel. `ProtocolWriter::stdout()` /
+  `stdout_with_key(key)` are the sinks of a supervised child: stdout
   carries FRAMES, the child's logs go to stderr.
 - `snubber::spawn_protocol_child(cmd, key)` — a private protocol
   channel in ONE call: the child's stdout is piped, the returned
-  §PipeDrain§ reads it, and with a key the drain demands the
-  authenticated wire. The crate cannot create OS pipes itself (§unsafe§
-  and platform-specific), so it wires the app's own §Command§ instead.
-- `AuthKey::hex()§ and `AuthKey::from_env(name)` — key
+  `PipeDrain` reads it, and with a key the drain demands the
+  authenticated wire. The crate cannot create OS pipes itself (`unsafe`
+  and platform-specific), so it wires the app's own `Command` instead.
+- `AuthKey::hex()` and `AuthKey::from_env(name)` — key
   provisioning through the ENVIRONMENT, never argv (argv is visible to
   every process on the machine). A missing or malformed value is refused,
   never repaired into a predictable key.
@@ -319,7 +319,7 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   the parent spawns the child on a private channel and hands the key over
   in the environment, the child writes a LOG LINE to stderr and one
   signed FRAME to stdout, and the parent proves the frame arrived
-  (§frames=1 arms=1 rescue=1§) before it kills the child and takes the
+  (`frames=1 arms=1 rescue=1`) before it kills the child and takes the
   rescue.
 - `snubber::REFUSED_SLOTS_MAX` (64) and `PoolLane::refused_overflow()` —
   the refused list is BOUNDED. The lane keeps the NEWEST 64 refused tokens
@@ -374,14 +374,14 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   turned a zero-capacity queue into a one-slot buffer, and on the sync
   side the same `0` made the horizon fire on EVERY admission. The sync
   gauge has its own knob now (`admission_horizon`), where `0` disables it.
-- The supervisor's own lifecycle lines (§[SUPERVISOR:…]§) now go to
+- The supervisor's own lifecycle lines (`[SUPERVISOR:…]`) now go to
   STDERR, not stdout. Stdout is the PROTOCOL CHANNEL: a crate that
   printed its own diagnostics into the middle of a frame stream would be
   the very hole the wire closes. The fault console already wrote to
   stderr; the supervisor did not, and a supervisor that is itself a
   supervised worker polluted its parent's channel. The oracle
-  §tests/protocol_channel.rs::the_crate_never_writes_to_stdout§ scans
-  §src/§ and fails the suite on the first bare §println!§.
+  `tests/protocol_channel.rs::the_crate_never_writes_to_stdout` scans
+  `src/` and fails the suite on the first bare `println!`.
 - The snapshot frame carries its OWN magic. `snubber::SNAPSHOT_MAGIC` is
   now `b"SNAP"`; it used to be `b"SNUB"` — the token wire magic. Two wire
   formats that share a magic can be mistaken for each other: a 512 B
@@ -394,6 +394,22 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
 
 ### Fixed
 
+- The payload TAIL meant two different things on two wires. The 28 B
+  payload is 24 B of app data plus a 4 B frame seal — but only the
+  SEALED wire carries that seal, so a token decoded from the
+  AUTHENTICATED wire arrived with a ZERO tail that a reader could
+  mistake for app data. Every decoder now fills the tail with the seal:
+  the sealed wire keeps the transmitted bytes, the authenticated wire
+  (which has a keyed tag instead of a seal field) and a legacy unsealed
+  frame get the same CRC32 computed over the same body bytes. The same
+  transaction therefore decodes IDENTICALLY on every wire, and
+  `payload[..24]` is the only app data on any of them. This changes what
+  `ProcessToken::from_body_bytes` returns in the tail — a behavior change, not an
+  API break. The seal is computed in ONE place now, so the encoder, the
+  verifier and the decoder cannot drift apart. Tripwires:
+  `tests/wire_seal.rs` (the tail on the sealed, the authenticated and the
+  legacy path; the wire-independent decode; the tail never carrying app
+  data; the armed token the emergency handler receives).
 - A MINTED ticket could be shed as a stale packet — a live request
   silently discarded. `enter_auto` (and every other auto-minted
   admission) minted its ticket OUTSIDE the node's lock and then let the

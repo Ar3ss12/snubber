@@ -40,9 +40,18 @@ pub const TOKEN_PAYLOAD_LEN: usize = 28;
 /// The payload TAIL is the frame seal (4 B), so the app owns 24 B, not
 /// 28 B. The encoder overwrites the tail: a token built with app data
 /// there loses it — the seal is not app data.
+///
+/// Every DECODER fills the tail with the seal as well, on every wire:
+/// the sealed wire carries it, the authenticated wire has no seal field
+/// (it has a keyed tag instead), so the decoder computes the same CRC32
+/// over the same body bytes. The tail is therefore NEVER app data and
+/// never a zero-filled hole a reader could mistake for data.
 pub const TOKEN_DATA_LEN: usize = 24;
 
 /// Offset of the frame seal inside the payload (== [`TOKEN_DATA_LEN`]).
+///
+/// The tail bytes are the CRC32 seal over task (8 B) + opcode (4 B) +
+/// app data (24 B) — on every wire, in every decoded token.
 pub const TOKEN_CRC_OFFSET: usize = TOKEN_DATA_LEN;
 
 /// Magic of the AUTHENTICATED token frame (`SNUK`).
@@ -103,8 +112,10 @@ pub struct ProcessToken {
     /// Action code (`OP_COMMIT` = settle-clean, else emergency opcode).
     pub opcode: u32,
     /// Fixed payload (file id, relay index — never a path). The tail
-    /// (`payload[TOKEN_CRC_OFFSET..]`) is the frame seal: the encoder
-    /// writes it, the scanner verifies it.
+    /// (`payload[TOKEN_CRC_OFFSET..]`) is ALWAYS the frame seal: the
+    /// encoder writes it, the scanner verifies it, and every decoder
+    /// fills it (computed where the wire carries no seal field). The
+    /// app owns `payload[..TOKEN_DATA_LEN]`.
     pub payload: [u8; TOKEN_PAYLOAD_LEN],
 }
 
@@ -204,6 +215,24 @@ fn body_carries_magic(body: &[u8]) -> bool {
         .any(|w| w == &TOKEN_MAGIC[..] || w == &TOKEN_MAGIC_AUTH[..])
 }
 
+/// The seal BYTES for a body: CRC32 over task (8 B) + opcode (4 B) +
+/// payload data (24 B), little-endian.
+///
+/// The ONE place the seal is computed from parts, so the encoder, the
+/// verifier and the decoder cannot drift apart. Every decoder stores
+/// THESE bytes in the payload tail: the sealed wire carries them, the
+/// authenticated wire derives them (it has a keyed tag instead of a
+/// seal field).
+#[inline]
+#[must_use]
+fn seal_bytes(task: u64, opcode: u32, payload: &[u8; TOKEN_PAYLOAD_LEN]) -> [u8; 4] {
+    let mut body = [0u8; SEAL_SPAN];
+    body[0..8].copy_from_slice(&task.to_le_bytes());
+    body[8..12].copy_from_slice(&opcode.to_le_bytes());
+    body[12..SEAL_SPAN].copy_from_slice(&payload[..TOKEN_DATA_LEN]);
+    crc32_ieee(&body[..SEAL_SPAN]).to_le_bytes()
+}
+
 impl ProcessToken {
     /// Build from parts (worker side, no alloc).
     #[inline]
@@ -257,11 +286,7 @@ impl ProcessToken {
     #[inline]
     #[must_use]
     pub fn seal(&self) -> u32 {
-        let mut body = [0u8; TOKEN_BODY_LEN];
-        body[0..8].copy_from_slice(&self.task.to_le_bytes());
-        body[8..12].copy_from_slice(&self.opcode.to_le_bytes());
-        body[12..SEAL_SPAN].copy_from_slice(&self.payload[..TOKEN_DATA_LEN]);
-        crc32_ieee(&body[..SEAL_SPAN])
+        u32::from_le_bytes(seal_bytes(self.task, self.opcode, &self.payload))
     }
 
     /// True when a 40 B body carries a matching seal.
@@ -343,6 +368,11 @@ impl ProcessToken {
     /// Parse an authenticated frame AND verify its tag.
     ///
     /// `None` when the tag does not match: the bytes are not a token.
+    ///
+    /// The payload TAIL carries the same frame seal as the sealed wire
+    /// (see [`TOKEN_CRC_OFFSET`]): this wire has no seal field — it
+    /// has a keyed tag — so the decoder computes the CRC32 over the same
+    /// body bytes.
     #[inline]
     #[must_use]
     pub fn from_authenticated_bytes(
@@ -358,9 +388,16 @@ impl ProcessToken {
         task.copy_from_slice(&raw[4..12]);
         opcode.copy_from_slice(&raw[12..16]);
         payload[..TOKEN_DATA_LEN].copy_from_slice(&raw[16..40]);
+        let task = u64::from_le_bytes(task);
+        let opcode = u32::from_le_bytes(opcode);
+        // The tail is the seal on EVERY wire: this one carries no seal
+        // field, so the decoder computes the same CRC32 over the same
+        // body bytes.
+        let seal = seal_bytes(task, opcode, &payload);
+        payload[TOKEN_CRC_OFFSET..].copy_from_slice(&seal);
         Some(Self {
-            task: u64::from_le_bytes(task),
-            opcode: u32::from_le_bytes(opcode),
+            task,
+            opcode,
             payload,
         })
     }
@@ -369,18 +406,27 @@ impl ProcessToken {
     ///
     /// Does NOT verify the seal: this is the raw parser. Use
     /// [`Self::from_body_bytes_verified`] when the bytes come off a wire.
+    ///
+    /// The payload TAIL is always the frame seal (see
+    /// [`TOKEN_CRC_OFFSET`]): a sealed frame carries it on the wire, a LEGACY
+    /// frame (no seal field) gets the computed one. The app owns
+    /// `payload[..TOKEN_DATA_LEN]` on every path.
     #[inline]
     #[must_use]
-    pub fn from_body_bytes(raw: &[u8; 40]) -> Self {
+    pub fn from_body_bytes(raw: &[u8; TOKEN_BODY_LEN]) -> Self {
         let mut task = [0u8; 8];
         let mut opcode = [0u8; 4];
-        let mut payload = [0u8; 28];
+        let mut payload = [0u8; TOKEN_PAYLOAD_LEN];
         task.copy_from_slice(&raw[0..8]);
         opcode.copy_from_slice(&raw[8..12]);
         payload.copy_from_slice(&raw[12..40]);
+        let task = u64::from_le_bytes(task);
+        let opcode = u32::from_le_bytes(opcode);
+        let seal = seal_bytes(task, opcode, &payload);
+        payload[TOKEN_CRC_OFFSET..].copy_from_slice(&seal);
         Self {
-            task: u64::from_le_bytes(task),
-            opcode: u32::from_le_bytes(opcode),
+            task,
+            opcode,
             payload,
         }
     }
@@ -397,8 +443,9 @@ impl ProcessToken {
         Some(Self::from_body_bytes(raw))
     }
 
-    /// Parse the 40 body bytes of a token (the `SNUB` magic and the seal
-    /// live outside the body — see [`Self::to_bytes`] and
+    /// Parse the 40 body bytes of a token (the `SNUB` magic lives
+    /// OUTSIDE the body; the seal sits at the body tail — see
+    /// [`Self::to_bytes`] and
     /// [`Self::from_body_bytes`]).
     #[inline]
     #[must_use]

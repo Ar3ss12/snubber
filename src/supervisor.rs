@@ -1841,6 +1841,10 @@ fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
 
 /// Emergency opcode handler `fn(opcode, payload)` — runs in the
 /// SUPERVISOR, fast + idempotent + lock-free (same as any rollback).
+///
+/// The payload is 28 B: the first 24 B are the app data, the 4 B tail
+/// (`payload[24..28]`) is the frame seal (CRC32 over task + opcode + app
+/// data) on EVERY wire. The tail is never app data.
 pub type TokenRollback = fn(u32, [u8; TOKEN_PAYLOAD_LEN]);
 
 /// External RSS sampler: child pid -> resident KiB (the APP's platform call).

@@ -132,6 +132,7 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 | 18 | [Impedance calibration](examples/18_impedance_calibration.rs) | `ProfileHarness` derives the envelope from samples |
 | 19 | [Worker pool](examples/19_worker_pool.rs) | N lineages per pool, `--mixed` and `--lease-ms` storms |
 | 20 | [Rollback budget](examples/20_rollback_budget.rs) | A wedged rollback body named from outside the lock |
+| 21 | [Private protocol channel](examples/21_private_protocol_channel.rs) | stdout carries frames, stderr carries logs |
 
 ---
 
@@ -196,8 +197,9 @@ watch, handle watch and the flight tape; `alloc` upgrades those layers in place
 rather than adding one. The `std`
 side owns OS threads, pipes and process trees — `SnubberNode`, the async engine,
 supervisor, pool, gateway, conduit, conflate and harness. Format ceilings (3
-priority lanes, 4 profile stages, 16 ISR slots, 28 B token payload, 512 B
-snapshot, 250 ms EOF grace) are published constants, not tunables.
+priority lanes, 4 profile stages, 16 ISR slots, 28 B token payload = 24 B app
+data + 4 B frame seal, 512 B snapshot, 250 ms EOF grace) are published
+constants, not tunables.
 
 `PipeDrain` is `std` because it owns EOF state and counters, so on a `std`
 transport push bytes from a UART/DMA task and declare EOF yourself; on

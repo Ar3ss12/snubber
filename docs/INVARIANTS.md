@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following twenty-eight invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–28 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle and the park handshake):
+The state machine of `snubber` guarantees that the following twenty-nine invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–29 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake and the token payload):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -623,20 +623,20 @@ to the pipe is a frame author.
 - The crate never writes to STDOUT. Its own diagnostics — the fault
   console and the supervisor's lifecycle lines — go to stderr, so the
   crate cannot put a line of prose into the middle of a frame stream.
-  The oracle scans §src/§ and fails on the first bare §println!§.
-- One sink, one wire: a §ProtocolWriter§ speaks the sealed wire or the
+  The oracle scans `src/` and fails on the first bare `println!`.
+- One sink, one wire: a `ProtocolWriter` speaks the sealed wire or the
   authenticated wire, never both, so a producer cannot half-sign a
   stream and hand the supervisor a channel that verifies nothing.
 - The key travels in the ENVIRONMENT, never in argv: argv is visible to
   every process on the machine. A missing or malformed value is refused
-  (§AuthKey::from_env§ returns §None§), never repaired into a
+  (`AuthKey::from_env` returns `None`), never repaired into a
   predictable key.
 - Separation stops INJECTION; the keyed tag stops FORGERY. A private
   channel without a key still accepts a frame from anyone who can write
   into it; a keyed frame without a private channel still lands in a pipe
   full of logs. The two are complements, not alternatives.
 
-Verification: §cargo test --test protocol_channel§ (the two ends agree,
+Verification: `cargo test --test protocol_channel` (the two ends agree,
 the two ends cannot disagree silently, the child's log line never
 reaches the channel, the crate never writes to stdout).
 
@@ -863,6 +863,29 @@ withdraws its announcement; the breaker position read from the book;
 and the fault settle booking a fault and NOT a commit).
 
 
+### Invariant 29: The payload tail is the frame seal on every wire
+
+The token payload is 28 B: 24 B of app data plus a 4 B frame seal in the
+tail. The tail is NEVER app data and never a zero-filled hole: every
+decoder fills it with the seal — the sealed wire with the transmitted
+bytes, the authenticated wire (which carries a keyed tag instead of a
+seal field) and a legacy unsealed frame with the CRC32 computed over the
+same body bytes. The same transaction therefore decodes identically on
+every wire, and `payload[..TOKEN_DATA_LEN]` is the only app data on any of them.
+
+- The seal covers task (8 B) + opcode (4 B) + app data (24 B) and is
+  computed in ONE place, so the encoder, the verifier and the decoder
+  cannot drift apart.
+- The encoder overwrites the tail: app data written there never reaches
+  the wire.
+- The emergency handler receives the same tail on every wire — the seal
+  bytes, never app data and never a zero hole.
+
+Verification: `tests/wire_seal.rs` (the tail on the sealed, the authenticated
+and the legacy path; the wire-independent decode; the tail never carrying
+app data; the armed token the emergency handler receives).
+
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:
@@ -1073,7 +1096,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the sixteen invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the twenty-nine invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

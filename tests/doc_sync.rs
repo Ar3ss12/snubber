@@ -3030,3 +3030,102 @@ fn wait_block_end(lines: &[&str], header: usize) -> usize {
     }
     lines.len().saturating_sub(1)
 }
+
+/// The docs must never carry a QUOTATION MARKER instead of a backtick.
+///
+/// A whole section of the User Guide was written with `§` where a backtick
+/// belonged (`§write_token§`, `§§§rust`): on GitHub it renders as
+/// noise, and a code fence that never opens swallows the rest of the
+/// page. The section sign is ALSO a legal section marker in these files
+/// (`§4.6c`), so the rule is precise: a section sign is legal only in front
+/// of a DIGIT. A code quote is never a section number.
+#[test]
+fn test_the_docs_never_use_a_section_sign_as_a_backtick() {
+    for doc in [
+        "docs/USER_GUIDE.md",
+        "docs/INVARIANTS.md",
+        "CHANGELOG.md",
+        "README.md",
+    ] {
+        let text = read_doc(doc);
+        for (idx, line) in text.lines().enumerate() {
+            let mut rest = line;
+            while let Some(pos) = rest.find('§') {
+                let after = &rest[pos + '§'.len_utf8()..];
+                assert!(
+                    after.starts_with(|c: char| c.is_ascii_digit()),
+                    "TRIPWIRE FIRED: {doc} line {} uses a section sign where a backtick
+                     belongs — the text renders as noise on GitHub. Write `code` (or a
+                     fenced block), not §code§. The sign is only legal as a
+                     section reference (§4.6c), so it must be followed by a digit.",
+                    idx + 1
+                );
+                rest = &rest[pos + '§'.len_utf8()..];
+            }
+        }
+    }
+}
+
+/// The snapshot version claims in the docs must match the code.
+///
+/// `SNAPSHOT_VERSION` is 8; three places in the User Guide still said "v6"
+/// (the heartbeat, the execution envelope and the quick reference). A
+/// version claim is a WIRE-format claim: a reader who trusts "v6" goes
+/// looking for a frame that does not exist.
+#[test]
+fn test_the_snapshot_version_claims_match_the_code() {
+    let version = snubber::SNAPSHOT_VERSION;
+    let guide = read_doc("docs/USER_GUIDE.md");
+    for stale in ["frame is now v6", "frame stays v6", "frame is v6"] {
+        assert!(
+            !guide.contains(stale),
+            "TRIPWIRE FIRED: docs/USER_GUIDE.md still claims '{stale}' — the snapshot
+             is v{version}. A stale version claim sends the reader after a frame
+             that does not exist."
+        );
+    }
+    assert!(
+        guide.contains(&format!("Snapshot v{version}")),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md does not name the snapshot version
+         (v{version}) at all — the version claim must be one number, everywhere."
+    );
+}
+
+/// The User Guide examples must match the API they call.
+///
+/// The multi-node example still used the pre-0.8 `register(name, node)` and passed
+/// `Anomaly::node` by value into a `&NodeLabel` parameter, so it did not compile
+/// — and the guide is not a doctest source, so nothing caught it. The
+/// example is pinned against the real signatures in the source.
+#[test]
+fn test_the_user_guide_examples_match_the_api() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+    let src = read_doc("src/diagnostics.rs");
+    assert!(
+        src.contains("pub fn diagnostic_line(node: &NodeLabel"),
+        "TRIPWIRE FIRED: the diagnostic_line signature moved — re-pin the User Guide."
+    );
+    assert!(
+        src.contains("pub fn register_as(&mut self, label: NodeLabel"),
+        "TRIPWIRE FIRED: the register_as signature moved — re-pin the User Guide."
+    );
+    assert!(
+        !guide.contains("diagnostic_line(anomaly.node"),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md passes Anomaly::node by value into a
+         &NodeLabel parameter — the example does not compile."
+    );
+    assert!(
+        guide.contains("diagnostic_line(&anomaly.node"),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md lost the &NodeLabel borrow in the
+         diagnostic_line example."
+    );
+    assert!(
+        !guide.contains("set.register(\""),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md still calls the pre-0.8 register(name,
+         node) — the example does not compile. Use register_as(label, node)."
+    );
+    assert!(
+        guide.contains("register_as("),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md lost the register_as example."
+    );
+}

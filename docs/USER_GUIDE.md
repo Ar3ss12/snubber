@@ -150,10 +150,8 @@ takes it explicitly — it can be stricter than the builder, but it can no
 more manufacture age than the node form.
 
 The verdict names ONE transaction: the OLDEST live body, with that body's
-own age. A node with `max_in_flight > 1` can run several rollback bodies
-at once, and the view never mixes them — the age you read belongs to the
-body the verdict names. A body that settles releases its record, so the
-next body never inherits a dead body's age.
+own age. A body that settles releases its record, so the next body never
+inherits a dead body's age.
 
 **What to do instead of re-locking the foreign mutex.** Queue the
 compensating action (a lock-free send, an atomic flag) and let the thread
@@ -324,7 +322,7 @@ Contract: the watcher MUST NOT kill the worker thread or drop its
 guard from outside (poisoned mutexes, leaked allocator state). On a
 missed pulse it drives iron to safe state past the thread and reports
 via `node.note_pulse_stall(lag_ms)` — the lag lands in `SnapshotV1`
-(pulse fields since v3; the frame is now v6) and fires
+(pulse fields since v3; the frame is now v8) and fires
 `AnomalyKind::PulseStall`, so the post-mortem dump answers lag with
 `[DIAG 0x… <node> pulse_stall <lag>%]`. The worker settles itself at
 its next `check_timeout`.
@@ -1325,6 +1323,14 @@ authenticated wire an 8 B keyed tag — the bytes add up: 4 + 36 + 4 = 44
 and 4 + 36 + 8 = 48. (`TOKEN_BODY_AUTH_LEN` is 44 because it counts the
 bytes that FOLLOW the magic: 36 B of body + the 8 B tag.)
 
+Whatever the wire, a DECODED token carries the same 28 B payload: 24 B of
+app data plus the 4 B frame seal in the tail. The authenticated wire has
+no seal field — it has a keyed tag — so the decoder computes the same
+CRC32 over the same body bytes. The tail is therefore never app data and
+never a zero-filled hole a reader could mistake for data, and the same
+transaction decodes IDENTICALLY on both wires: `payload[..TOKEN_DATA_LEN]` is the
+only app data on either.
+
 `snubber::auth` holds the primitive: `AuthKey` (128 bits) and SipHash-2-4 under it
 (`sip_hash_2_4`, `SipHasher` for a streamed payload, `ct_eq` for the
 constant-time comparison). The crate never MINTS a key: std has no CSPRNG
@@ -1396,14 +1402,14 @@ to stderr) when you can; sign the frames when you cannot.
 The trust boundary of the wire is the CHANNEL. If the protocol shares a
 pipe with log output, then a log line is a frame attempt and a third
 party with access to the pipe is a frame author. The crate cannot create
-OS pipes for the app (§#![forbid(unsafe_code)]§, zero-dep: passing a handle is
+OS pipes for the app (`#![forbid(unsafe_code)]`, zero-dep: passing a handle is
 unsafe and platform-specific), so it gives the app the INSTRUMENTS and
 the app owns the wiring.
 
 **The rule, three lines:**
 
 1. the child's STDOUT carries FRAMES and nothing else;
-2. the child's LOGS go to STDERR (§eprintln!§);
+2. the child's LOGS go to STDERR (`eprintln!`);
 3. the KEY travels in the ENVIRONMENT, never in argv — argv is visible to
    every process on the machine.
 
@@ -1411,16 +1417,16 @@ the app owns the wiring.
 
 | Instrument | What it does |
 |---|---|
-| §snubber::spawn_protocol_child(cmd, key)§ | spawns the child with stdout PIPED and returns §(Child, PipeDrain)§; with a key the drain DEMANDS the authenticated wire |
-| §snubber::ProtocolWriter§ | the protocol sink: ONE wire per sink, so a plain frame can never land in a keyed channel — §write_token§, §write_digest§, §flush§ |
-| §ProtocolWriter::stdout()§ / §stdout_with_key(key)§ | the sink of a supervised child |
-| §snubber::AuthKey::from_env(name)§ | the child reads the key from the environment; §None§ for a missing or malformed value |
-| §snubber::AuthKey::hex()§ | the parent writes the key into the environment (32 hex digits) |
-| §snubber::PipeDrain::spawn_with_key(reader, key)§ | the reader side, when the app spawns the child itself |
+| `snubber::spawn_protocol_child(cmd, key)` | spawns the child with stdout PIPED and returns `(Child, PipeDrain)`; with a key the drain DEMANDS the authenticated wire |
+| `snubber::ProtocolWriter` | the protocol sink: ONE wire per sink, so a plain frame can never land in a keyed channel — `write_token`, `write_digest`, `flush` |
+| `ProtocolWriter::stdout()` / `stdout_with_key(key)` | the sink of a supervised child |
+| `snubber::AuthKey::from_env(name)` | the child reads the key from the environment; `None` for a missing or malformed value |
+| `snubber::AuthKey::hex()` | the parent writes the key into the environment (32 hex digits) |
+| `snubber::PipeDrain::spawn_with_key(reader, key)` | the reader side, when the app spawns the child itself |
 
 **Parent side:**
 
-§§§rust
+```rust
 use snubber::{spawn_protocol_child, AuthKey};
 
 // The key comes from the app's own store (the OS CSPRNG minted it).
@@ -1432,11 +1438,11 @@ cmd.env("SNUBBER_KEY", std::str::from_utf8(&key.hex())?);
 // ONE call: stdout becomes the protocol pipe, the drain reads it.
 let (mut child, drain) = spawn_protocol_child(&mut cmd, Some(key))?;
 // drain.counters().arms, drain.expired(lease_ms), drain.take_armed_all() ...
-§§§
+```
 
 **Child side:**
 
-§§§rust
+```rust
 use snubber::{AuthKey, ProcessToken, ProtocolWriter};
 
 let key = AuthKey::from_env("SNUBBER_KEY").ok_or("no key")?;
@@ -1444,29 +1450,29 @@ eprintln!("[worker] a log line — this belongs on stderr");   // LOGS -> stderr
 let mut protocol = ProtocolWriter::stdout_with_key(key);      // FRAMES -> stdout
 protocol.write_token(ProcessToken::simple(task_id, opcode, tag))?;
 protocol.flush()?;
-§§§
+```
 
-**The key does not leave the child.** §AuthKey::from_env§ READS the
+**The key does not leave the child.** `AuthKey::from_env` READS the
 variable; the variable itself STAYS in the child's environment — and every
 process the child spawns inherits it. A worker that launches an external
-tool (a script, §ffmpeg§, an OS utility) hands that tool the key unless it
+tool (a script, `ffmpeg`, an OS utility) hands that tool the key unless it
 says otherwise:
 
-§§§rust
+```rust
 // The child must NOT leak the key into a third-party process.
 cmd.env_remove("SNUBBER_KEY");   // or .env_clear() for a clean environment
-§§§
+```
 
-§env_remove§ on the child's own §Command§ is the clean way: it changes
+`env_remove` on the child's own `Command` is the clean way: it changes
 what the CHILD sees, not the process-wide environment (mutating
-§std::env§ is §unsafe§ in Rust 2024 and racy in a threaded worker).
+`std::env` is `unsafe` in Rust 2024 and racy in a threaded worker).
 
 **What the crate guarantees:** its own output never touches stdout. The
-supervisor's lifecycle lines (§[SUPERVISOR:…]§) go to stderr, and the
+supervisor's lifecycle lines (`[SUPERVISOR:…]`) go to stderr, and the
 fault console already did. A crate that printed its own diagnostics into
 the middle of a frame stream would be the very hole the wire closes —
-the oracle §tests/protocol_channel.rs::the_crate_never_writes_to_stdout§
-scans §src/§ and fails the suite on the first bare §println!§.
+the oracle `tests/protocol_channel.rs::the_crate_never_writes_to_stdout`
+scans `src/` and fails the suite on the first bare `println!`.
 
 **What it does NOT buy:** separation stops INJECTION; the keyed tag stops
 FORGERY. The channel is private only as far as the OS allows — a
@@ -1474,15 +1480,15 @@ compromised child owns the write end, and a third party with access to
 the pipe can still write garbage into it (the scanner drops and counts
 that). Do both: a private channel AND a keyed frame.
 
-**Runnable:** §examples/21_private_protocol_channel.rs§ — the parent
+**Runnable:** `examples/21_private_protocol_channel.rs` — the parent
 spawns the child on a private channel, the child writes a log line and
 one signed frame, the parent proves the frame arrived, kills the child
 and takes the rescue:
 
-§§§powershell
+```powershell
 cargo run --example 21_private_protocol_channel
 # [PROTOCOL] frames=1 arms=1 rescue=1 task=Some(7) seal_failures=0 auth_failures=0
-§§§
+```
 
 ### Out-of-Process Hard Termination Harness (10,000 OS Kills):
 The architecture has been verified against **10,000 real Windows `TerminateProcess` executions** without a single pipe deadlock or lost token. Every reap is classified: **true ambush** (an armed token was still pending at death), **clean escape** (at least one commit was observed) or **stillborn** (no commit and no armed token, typically a kill during process startup). The three counters sum to `reaped` on every run.
@@ -2069,7 +2075,7 @@ let (_event, profile, verdict) = guard.commit_enveloped(payload_bytes);
   gets `TimeVerdict::Inside`. The payload half is exact for any guard.
 * Floor misses tick `SnubberStats::envelope_underflows`, ceiling misses tick
   `envelope_overflows`. Neither feeds the breaker, neither changes
-  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B frame stays v6).
+  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B frame stays v8).
 * An underflow is the silent-skip signal: work returned faster or smaller
   than promised, so the cache was stale or the loop never ran.
 * `pad_to_floor(wall_us)` / `pad_payload_to_floor(bytes)` raise a value to
@@ -2177,7 +2183,7 @@ When a user reports *"it lags"*, ask for one line:
 [DIAG 0x8FA3 worker bulkhead_starvation 92%]
 ```
 
-That line is `diagnostic_line(node, anomaly, &snap)` — a FNV-1a hash
+That line is `diagnostic_line(&node, anomaly, &snap)` — a FNV-1a hash
 over the counters plus the verdict. No screenshots, no guessing.
 
 ### Snapshot diff: what changed since the last sample
@@ -2231,13 +2237,13 @@ in a stack buffer.
 ### Multi-node set (explicit, never a `static`)
 
 ```rust
-use snubber::NodeSet;
+use snubber::{AnomalyPolicy, NodeLabel, NodeSet};
 
 let mut set = NodeSet::new();
-set.register("worker", &worker_node);
-set.register("relay_listener", &relay_node);
+set.register_as(NodeLabel::new("worker"), &worker_node);
+set.register_as(NodeLabel::new("relay_listener"), &relay_node);
 for anomaly in set.find_all_anomalies(&AnomalyPolicy::default()) {
-    eprintln!("{}", snubber::diagnostic_line(anomaly.node, &anomaly, &snap));
+    eprintln!("{}", snubber::diagnostic_line(&anomaly.node, &anomaly, &snap));
 }
 ```
 
@@ -2449,11 +2455,12 @@ cheap unit-test hook.
 
 Published constants, compile-asserted in the source, not tunables:
 3 priority lanes (`Priority::COUNT`), 4 inline profile stages
-(`PROFILE_STAGES`), 16 ISR ring slots (`ISR_RING_CAP`), 28 B token
-payload / 40 B body (`TOKEN_PAYLOAD_LEN` / `TOKEN_BODY_LEN`), 512 B
-snapshot frame (`SNAPSHOT_LEN`), 250 ms default pool EOF grace
-(`DEFAULT_EOF_GRACE_MS`). Changing any of them is a wire-format version
-bump, not a patch.
+(`PROFILE_STAGES`), 16 ISR ring slots (`ISR_RING_CAP`), a 28 B token
+payload — 24 B of app data (`TOKEN_DATA_LEN`) plus the 4 B frame
+seal (`TOKEN_CRC_OFFSET`) — in a 40 B body (`TOKEN_PAYLOAD_LEN` /
+`TOKEN_BODY_LEN`), a 512 B snapshot frame (`SNAPSHOT_LEN`), and a
+250 ms default pool EOF grace (`DEFAULT_EOF_GRACE_MS`). Changing any of
+them is a wire-format version bump, not a patch.
 
 ## Multiplatform POSIX / Linux & Embedded Integration
 
@@ -2539,7 +2546,7 @@ never disagree with the chapter map above.
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
 | `IdlePark::park` (`SpinPark`/firmware `wfi`/`wfe`) | 1.5 / core | structural: 0% CPU by design | 0%-CPU park: `Condvar` on `std`, `wfi`/`wfe` impl on firmware (`wfe` needs `SEVONPEND=1` at boot) |
 | `WdtSink::feed` / `NoWdt` | 1.5 / core | structural: no-op on std | Stroke HW WDT on firmware (same `kick()` feeds it) |
-| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (pulse fields since v3; frame is v6) + `AnomalyKind::PulseStall` |
+| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (pulse fields since v3; frame is v8) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard); admissions refuse lock-free above soft |
 | `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware; `hard < soft` clamps up |
 | `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window (the 0.7 single-verdict trap); `Advisory { projected_growth_kb }` names a steep partial window without latching; `Warming` / `Stable` / `Sawtooth` name the rest |
@@ -2618,7 +2625,7 @@ never disagree with the chapter map above.
 | `DEFAULT_EOF_GRACE_MS` (250 ms) | 4 / std | published const, compile-asserted | Default terminal EOF grace; `run_supervised_guard_with_grace` and the pool builder override it per call/site |
 | `Supervisor::run_supervised_guard_with_lease_argv(..)` / `..._with_memory_argv(..)` | 4 / std | explicit `&[String]` argv | Argv twins of the lease/RSS watchdogs for tests, embedded launchers and shells that parsed their own command line (index 0 is the program name) |
 | `DrainCounters { frames, arms, commits }` | 4 / std | `Copy`, updated per parsed frame | Drain-side frame census: `commits > 0` means the worker settled at least once; `arms > commits` means it was armed more often than it settled (`OP_SNAPSHOT` frames are diagnostics, never counted as arms) |
-| `TokenRollback` (`fn(u32, [u8; TOKEN_PAYLOAD_LEN])`) | 4 / std | bare fn pointer | Emergency handler invoked in the supervisor when a dead child leaves an armed token; fast, idempotent, lock-free |
+| `TokenRollback` (`fn(u32, [u8; TOKEN_PAYLOAD_LEN])`) | 4 / std | bare fn pointer | Emergency handler invoked in the supervisor when a dead child leaves an armed token; fast, idempotent, lock-free; the payload's first 24 B are app data, the 4 B tail is the frame seal — never app data |
 | `ProfiledEnterFuture` | 3 / std (opt-in) | 1 `Box` + clock reads | Future returned by `enter_async_auto_profiled`: same waker parking; profile arms on the admitting poll |
 | `backpressure_of(&EnterError)` | 2 / std | pure | `Some(Backpressure)` (retry-after + queue depth) for capacity refusals, `None` when retrying cannot help |
 | `Backpressure::jittered(pct, salt)` + `jitter_ms(base, pct, salt)` | 2 / core | pure integer math (SplitMix64 finalizer), no RNG, no clock | Spreads retries inside a symmetric ±`pct`% band; same salt → same delay, `salt == 0` → low edge |
@@ -2626,7 +2633,7 @@ never disagree with the chapter map above.
 | `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone`; host unique | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle; the host runs the consumer loop |
 | `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue EVERY transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
 | `REFUSED_SLOTS_MAX` (64) | 4 / std | const, published ceiling | The refused-token list of ONE lane: the newest 64 are kept, the rest are dropped and counted (`PoolLane::refused_overflow()`) — a child that floods the pipe cannot eat the supervisor's memory |
-| `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body); the encoder writes the seal, the scanner verifies it |
+| `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body); the encoder writes the seal, the scanner verifies it, and every decoder fills the tail with it — so the tail means the same on every wire |
 | `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB` / `SNAP`) | Two wire formats, TWO magics: the 44-byte token frame and the 512-byte snapshot header must never be mistaken for each other. The token magic is a SYNC WORD — the seal is the CRC in the frame tail |
 | `LANE_SHIFT` (48) / `TASK_LOCAL_MASK` | 4 / core | published consts | Task-id packing: `lane << LANE_SHIFT \| (local & TASK_LOCAL_MASK)`; use `namespace_task` / `task_lane` / `task_local` |
 | `STATE_LEN` (64) | 4 / core | const, compile-asserted | Size of `StateDigest`; streamed as three `OP_STATE` frames (24 + 24 + 16) |
