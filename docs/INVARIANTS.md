@@ -28,10 +28,10 @@ $$\lim_{t \to \infty} \text{in\_flight} = 0 \quad (\text{quiescent state})$$
 
 No orphaned slot or leaked permit can permanently reduce node capacity.
 
-The erased path names its slot decision in the type. `probe_erased`,
-`probe_erased_auto` and `enter_supervised_erased` return
+The erased path names its slot decision in the type. `arm_probe`,
+`arm_probe_auto` and `arm_supervised_probe` return
 `ErasedGuard<ProbeSlot>` (released at entry);
-`enter_erased_holding` / `enter_erased_holding_auto` return
+`enter_erased` / `enter_erased_auto` return
 `ErasedGuard<HoldingSlot>` (booked until `commit()` / `abort()` /
 `Drop`). `SlotKind` is sealed, so no third kind can claim either lifetime,
 and one `arm_erased::<K>` reads `K::HOLDS_SLOT` — the returned type and the

@@ -1514,6 +1514,46 @@ fn test_declared_api_breaks_are_in_the_changelog() {
     }
 }
 
+/// The 0.8 rename is a ONE-WAY door: the removed names must not crawl
+/// back into the living docs. A guide that teaches `probe_erased_auto`
+/// again teaches the exact trap the release removed -- a probe guard that
+/// LOOKS like a lease, so `max_in_flight(1)` silently stops bounding live
+/// erased workers. The CHANGELOG is exempt: it is the HISTORY, and it
+/// must keep naming what the old API was called.
+#[test]
+fn test_removed_erased_names_do_not_come_back_to_the_living_docs() {
+    for doc in ["docs/USER_GUIDE.md", "docs/INVARIANTS.md", "README.md"] {
+        let text = read_doc(doc);
+        for name in [
+            "probe_erased",
+            "enter_erased_holding",
+            "enter_supervised_erased",
+        ] {
+            assert!(
+                !text.contains(name),
+                "TRIPWIRE FIRED: {doc} names `{name}` again -- that API is GONE \
+                 since 0.8. The probe path is `arm_probe` / `arm_probe_auto` / \
+                 `arm_supervised_probe`; the holding path is `enter_erased` / \
+                 `enter_erased_auto`. A doc that names the old one teaches the \
+                 old law."
+            );
+        }
+    }
+    // The living docs must name the NEW API, or the rename simply hid it.
+    let guide = read_doc("docs/USER_GUIDE.md");
+    for name in [
+        "arm_probe_auto",
+        "enter_erased_auto",
+        "arm_supervised_probe",
+    ] {
+        assert!(
+            guide.contains(name),
+            "TRIPWIRE FIRED: docs/USER_GUIDE.md no longer names `{name}` -- the \
+             renamed API must be the one a reader finds"
+        );
+    }
+}
+
 /// Any `manual_with_clock` snippet in the public docs must declare the
 /// `ClockFn` shape (`fn() -> u64`) in the same fence. `ClockFn` is a fn
 /// pointer, not a `u64`; a snippet that shows only the call makes a reader

@@ -1169,7 +1169,7 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 const OP_HARDWARE_RELEASE: u32 = 1;
 
 // Worker side: one line links token arming, stdout pipe emit, and rollback
-let guard = node.enter_supervised_erased(
+let guard = node.arm_supervised_probe(
     ProcessToken::simple(0, OP_HARDWARE_RELEASE, tag),
     move || { hardware::release_relay(relay_id); }
 )?;
