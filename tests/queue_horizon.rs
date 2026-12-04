@@ -2,9 +2,10 @@
 //! telemetry-only. The horizon fires on an admission that still SUCCEEDS,
 //! so it must never execute `policy.action` — no breaker trip, no alert
 //! latch, no custom command. The async `RejectNew` queue-full refusal is a
-//! genuine rejection and keeps the full policy. `queue_capacity(0)` has
-//! asymmetric semantics: sync = horizon fires on every admission, async =
-//! waker queue floored at 1.
+//! genuine rejection and keeps the full policy. The two ceilings are
+//! SEPARATE knobs now: `queue_capacity` is the async waiter-queue ceiling
+//! (`0` = the queue is disabled: nobody may park) and `admission_horizon`
+//! is the sync gauge (`0` = disabled). One number, one law.
 
 use core::task::{Context, Poll, Waker};
 use snubber::{
@@ -45,29 +46,33 @@ fn fake_waker(id: usize) -> Waker {
     Waker::from(Arc::new(FakeWake(id)))
 }
 
-/// `queue_capacity(0)` makes the horizon comparison `queued >= queue_limit`
-/// true on every admission while a guard is live. That is the documented
-/// meaning of zero: the gauge reports every admission, nothing is refused.
+/// The gauge is its OWN knob now (`admission_horizon`): at 1 it fires as
+/// soon as one admission is live. The gauge still REFUSES nobody — no
+/// policy action may run on its behalf.
 #[test]
-fn horizon_over_zero_limit_never_trips_the_breaker() {
+fn a_horizon_hit_never_trips_the_breaker() {
     let node = SnubberNode::builder("horizon/trip")
         .max_in_flight(4)
-        .queue_capacity(0)
+        .admission_horizon(1)
         .policy(FaultKind::BufferOverflow, trip_buffer_overflow())
         .build();
-    for epoch in [1u64, 2, 3] {
-        let g = node
-            .enter(epoch, epoch, || {})
-            .expect("horizon is a gauge, not a refusal");
-        g.commit();
-    }
+    let first = node.enter(1, 1, || {}).expect("admitted");
+    let second = node
+        .enter(2, 2, || {})
+        .expect("horizon is a gauge, not a refusal");
+    let third = node
+        .enter(3, 3, || {})
+        .expect("horizon is a gauge, not a refusal");
+    first.commit();
+    second.commit();
+    third.commit();
     let s = node.stats();
     assert_eq!(s.breaker_trips, 0, "a successful admission must not trip");
     assert_eq!(s.breaker_state, BreakerState::Closed);
     assert_eq!(
         s.reported[FaultKind::BufferOverflow.index()],
-        3,
-        "gauge still exported once per admission"
+        2,
+        "the gauge exported once per admission above the horizon"
     );
     assert_eq!(s.bulkhead_rejections, 0, "no shed column for telemetry");
     assert_eq!(
@@ -81,37 +86,61 @@ fn horizon_over_zero_limit_never_trips_the_breaker() {
 fn horizon_rollback_and_alert_policy_does_not_latch_the_alert() {
     let node = SnubberNode::builder("horizon/alert")
         .max_in_flight(4)
-        .queue_capacity(0)
+        .admission_horizon(1)
         .policy(FaultKind::BufferOverflow, rollback_buffer_overflow())
         .build();
-    for epoch in [1u64, 2] {
-        let g = node.enter(epoch, epoch, || {}).expect("admitted");
-        g.commit();
-    }
+    let first = node.enter(1, 1, || {}).expect("admitted");
+    let second = node.enter(2, 2, || {}).expect("admitted");
+    first.commit();
+    second.commit();
+    assert_eq!(node.stats().reported[FaultKind::BufferOverflow.index()], 1);
     assert!(
         !node.take_alert(),
         "RollbackAndAlert on BufferOverflow must not latch the UI alert for a successful admission"
     );
-    assert_eq!(node.stats().reported[FaultKind::BufferOverflow.index()], 2);
 }
 
 #[test]
 fn horizon_still_exports_the_metric_sample() {
     let node = SnubberNode::builder("horizon/metric")
         .max_in_flight(4)
-        .queue_capacity(0)
+        .admission_horizon(1)
         .build();
-    for epoch in [1u64, 2] {
-        let g = node.enter(epoch, epoch, || {}).expect("admitted");
-        g.commit();
-    }
+    let first = node.enter(1, 1, || {}).expect("admitted");
+    let second = node.enter(2, 2, || {}).expect("admitted");
+    first.commit();
+    second.commit();
     let count: u64 = node
         .metric_samples()
         .iter()
         .filter(|r| r.kind == FaultKind::BufferOverflow.index())
         .map(|r| r.count)
         .sum();
-    assert_eq!(count, 2, "buffer_overflow_total visible in metric_samples");
+    assert_eq!(count, 1, "buffer_overflow_total visible in metric_samples");
+}
+
+/// A DISABLED gauge (the default when the queue capacity is 0) books
+/// nothing: the horizon is a signal, not a per-admission alarm.
+#[test]
+fn a_disabled_horizon_books_nothing() {
+    let node = SnubberNode::builder("horizon/off")
+        .max_in_flight(4)
+        .queue_capacity(0)
+        .build();
+    assert_eq!(
+        node.admission_horizon(),
+        0,
+        "the gauge follows the queue capacity"
+    );
+    let first = node.enter(1, 1, || {}).expect("admitted");
+    let second = node.enter(2, 2, || {}).expect("admitted");
+    first.commit();
+    second.commit();
+    assert_eq!(
+        node.stats().reported[FaultKind::BufferOverflow.index()],
+        0,
+        "a disabled gauge books nothing"
+    );
 }
 
 /// Contrast: the async `RejectNew` queue-full refusal IS a rejection, so the
@@ -142,16 +171,14 @@ fn async_queue_full_refusal_keeps_full_policy() {
     assert_eq!(s.bulkhead_rejections, 1, "refusal books the shed column");
 }
 
-/// Async `queue_capacity(0)` is a documented asymmetry: the waker-queue
-/// capacity is floored at 1 (`q_cap = queue_limit.max(1)`), so exactly ONE
-/// waiter may park and a second parked attempt is refused immediately with
-/// `QueueFull` (RejectNew). Sync semantics differ: there `0` means the
-/// horizon fires on every admission — see
-/// `horizon_over_zero_limit_never_trips_the_breaker`. This test pins the
-/// current behavior; the full field split is deferred (PLAN_AUDIT2 F-07,
-/// P3).
+/// `queue_capacity(0)` means the ASYNC WAITER QUEUE IS DISABLED: nobody
+/// may park, so the FIRST caller that finds the bulkhead full is refused
+/// NOW. The old `max(1)` floor turned a zero-capacity queue into a
+/// one-slot buffer — one knob, two laws. The sync gauge has its own knob
+/// (`admission_horizon`), so the two ceilings never share a number by
+/// accident.
 #[test]
-fn async_zero_capacity_allows_exactly_one_waiter_then_queue_full() {
+fn async_zero_capacity_refuses_immediately() {
     let node = SnubberNode::builder("horizon/async-zero")
         .max_in_flight(1)
         .queue_capacity(0)
@@ -162,16 +189,11 @@ fn async_zero_capacity_allows_exactly_one_waiter_then_queue_full() {
     let w = fake_waker(1);
     let mut cx = Context::from_waker(&w);
     let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
-    assert!(
-        f1.as_mut().poll(&mut cx).is_pending(),
-        "waiter 1 parks (capacity floored to 1)"
-    );
-
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
-    match f2.as_mut().poll(&mut cx) {
+    match f1.as_mut().poll(&mut cx) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
-        _ => panic!("expected QueueFull for the second waiter"),
+        _ => panic!("a disabled queue must refuse"),
     }
+    assert_eq!(node.queue_depth(), 0, "nobody parked");
 
     let s = node.stats();
     assert_eq!(s.bulkhead_rejections, 1, "refusal books the shed column");

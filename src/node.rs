@@ -529,6 +529,9 @@ pub struct SnubberNodeBuilder {
     name: NodeName,
     max_in_flight: usize,
     queue_limit: usize,
+    /// The SYNC admission horizon. `None` = follow the queue capacity
+    /// (the historical coupling); `Some(n)` = an explicit gauge.
+    admission_horizon: Option<usize>,
     overflow: OverflowPolicy,
     trip_after_failures: u32,
     failure_window: u32,
@@ -565,6 +568,7 @@ impl SnubberNodeBuilder {
             name: name.into(),
             max_in_flight: 16,
             queue_limit: 32,
+            admission_horizon: None,
             overflow: OverflowPolicy::RejectNew,
             trip_after_failures: 3,
             failure_window: 0,
@@ -625,9 +629,34 @@ impl SnubberNodeBuilder {
 
     /// Alias of [`SnubberNodeBuilder::queue_limit`] (the waker-queue
     /// ceiling); kept for discoverability, sets the same field.
+    ///
+    /// `0` means the ASYNC waiter queue is DISABLED: nobody may park, so
+    /// an async caller that finds the bulkhead full is refused NOW with
+    /// `EnterError::QueueFull`. The sync admission horizon has its own
+    /// knob ([`SnubberNodeBuilder::admission_horizon`]) — the two
+    /// ceilings never share a number by accident.
     #[must_use]
     pub fn queue_capacity(mut self, n: usize) -> Self {
         self.queue_limit = n;
+        self
+    }
+
+    /// The SYNC admission horizon: the backpressure GAUGE.
+    ///
+    /// A synchronous node has no waiter queue — its "queue" is the set
+    /// of live admissions. When `n` admissions are live the node records
+    /// ONE `BufferOverflow` telemetry event (`buffer_overflow_total`); the
+    /// admission itself still proceeds and NO policy action
+    /// (`TripBreaker`, `RollbackAndAlert`, custom) runs on the gauge's
+    /// behalf.
+    ///
+    /// `0` DISABLES the gauge (no event, ever). The default follows the
+    /// queue capacity, so an unchanged builder behaves exactly as before;
+    /// set it explicitly when the gauge and the async waiter queue must
+    /// differ.
+    #[must_use]
+    pub fn admission_horizon(mut self, n: usize) -> Self {
+        self.admission_horizon = Some(n);
         self
     }
 
@@ -1074,6 +1103,7 @@ impl SnubberNodeBuilder {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
                     queue_limit: self.queue_limit,
+                    admission_horizon: self.admission_horizon.unwrap_or(self.queue_limit),
                     overflow: self.overflow,
                     trip_after_failures: self.trip_after_failures,
                     failure_window: self.failure_window,
@@ -1132,20 +1162,78 @@ impl SnubberNodeBuilder {
     }
 }
 
+/// The shared handshake between ONE parked future and the node.
+///
+/// Two independent verdicts on ONE identity (`Arc` pointer equality with
+/// the node's `ParkedWaiter.state`):
+///
+/// * `granted` — the node RESERVED a slot for this future. The slot
+///   stays counted in `in_flight` until the future redeems it (its
+///   admission succeeds) or gives it back (the future is dropped, or its
+///   admission is refused). A granted future is a RESERVATION, not a
+///   hint: a fresh arrival can no longer barge in front of it.
+/// * `evicted` — the node retired this future (the waiter queue
+///   overflowed): its next poll resolves to an honest `QueueFull`
+///   instead of hanging as a zombie.
+pub(crate) struct WaiterState {
+    granted: AtomicBool,
+    evicted: AtomicBool,
+}
+
+impl WaiterState {
+    /// A fresh, undecided handshake.
+    pub(crate) fn new() -> Self {
+        Self {
+            granted: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+        }
+    }
+
+    /// `true` when the node reserved a slot for this future.
+    pub(crate) fn is_granted(&self) -> bool {
+        self.granted.load(Ordering::Acquire)
+    }
+
+    /// `true` when the node retired this future (queue overflow).
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
+    }
+
+    /// The node reserved a slot for this future.
+    fn grant(&self) {
+        self.granted.store(true, Ordering::Release);
+    }
+
+    /// The reservation was consumed (admitted) or returned (dropped).
+    fn revoke(&self) {
+        self.granted.store(false, Ordering::Release);
+    }
+
+    /// The node retired this future.
+    fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+}
+
 /// One parked `enter_async` admission: the task's waker plus the future's
-/// eviction flag. The flag gives every parked future a unique identity
+/// handshake state. The state gives every parked future a unique identity
 /// (`Arc` pointer equality): `EvictOldest` marks it and wakes the task so
 /// it re-polls into an honest `QueueFull` error instead of hanging as a
 /// zombie, and a dropped future deregisters exactly its own entry.
 struct ParkedWaiter {
     waker: core::task::Waker,
-    evicted: Arc<AtomicBool>,
+    state: Arc<WaiterState>,
 }
 
 struct NodeInner {
     name: NodeName,
     max_in_flight: usize,
     queue_limit: usize,
+    /// The SYNC admission horizon (the backpressure gauge). `0` =
+    /// disabled. Its own field: the async waiter-queue ceiling and the
+    /// sync gauge are different laws and never share a number by
+    /// accident.
+    admission_horizon: usize,
     overflow: OverflowPolicy,
     trip_after_failures: u32,
     failure_window: u32,
@@ -2344,9 +2432,28 @@ impl SnubberNode {
 
     /// Hard ceiling for [`queue_depth`](Self::queue_depth)
     /// (`queue_limit` / `queue_capacity` builder knob).
+    ///
+    /// `0` means the async waiter queue is DISABLED: nobody may park, so
+    /// an async caller that finds the bulkhead full is refused NOW with
+    /// `EnterError::QueueFull`.
     #[must_use]
     pub fn queue_capacity(&self) -> usize {
         self.lock().queue_limit
+    }
+
+    /// The SYNC admission horizon (the backpressure gauge).
+    ///
+    /// When live admissions reach this number the node records ONE
+    /// `BufferOverflow` telemetry event — the admission still proceeds and
+    /// no policy action runs. `0` disables the gauge.
+    ///
+    /// The default follows the queue capacity, so an unchanged builder
+    /// behaves exactly as before; set it explicitly
+    /// ([`SnubberNodeBuilder::admission_horizon`]) when the gauge and the
+    /// async waiter queue must differ.
+    #[must_use]
+    pub fn admission_horizon(&self) -> usize {
+        self.lock().admission_horizon
     }
 
     /// Admit checking payload budget first. If `payload_size > payload_budget_bytes`,
@@ -4340,7 +4447,7 @@ impl SnubberNode {
         // or raise the alert flag on an admission that goes through.
         // `record_telemetry_locked` books the `reported[BufferOverflow]`
         // metric + console line and skips every policy command.
-        if inner.queued >= inner.queue_limit {
+        if inner.admission_horizon > 0 && inner.queued >= inner.admission_horizon {
             let mut outcome = Self::record_telemetry_locked(&mut inner, FaultKind::BufferOverflow);
             drop(inner);
             let record = FaultRecord {
@@ -4506,16 +4613,20 @@ impl SnubberNode {
                 inner.breaker = BreakerState::Closed;
                 inner.stats.breaker_state = BreakerState::Closed;
             }
-            match held_lane {
+            let waker = match held_lane {
                 Some(lane) => {
                     release_slot_inner(&mut inner, lane);
-                    inner.waiters.pop_front()
+                    hand_off_slot(&mut inner)
                 }
                 None => None,
-            }
+            };
+            // The node lock is released BEFORE the wake (PHASE B): the
+            // waker is foreign code.
+            drop(inner);
+            waker
         };
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
     }
 
@@ -4536,16 +4647,20 @@ impl SnubberNode {
                 inner.breaker = BreakerState::Open;
                 inner.stats.breaker_state = BreakerState::Open;
             }
-            match held_lane {
+            let waker = match held_lane {
                 Some(lane) => {
                     release_slot_inner(&mut inner, lane);
-                    inner.waiters.pop_front()
+                    hand_off_slot(&mut inner)
                 }
                 None => None,
-            }
+            };
+            // The node lock is released BEFORE the wake (PHASE B): the
+            // waker is foreign code.
+            drop(inner);
+            waker
         };
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
     }
 
@@ -4607,8 +4722,8 @@ impl SnubberNode {
             loc,
             rollback,
             waker,
-            evicted_out,
-            prior_flag,
+            parked_out,
+            prior_state,
             enqueued_at_ms,
         } = a;
         // Pass-through transit: ready dummy NOW, never park a Waker.
@@ -4761,8 +4876,16 @@ impl SnubberNode {
             return core::task::Poll::Ready(Err(EnterError::StaleEpoch));
         }
 
+        // A GRANTED waiter owns a slot: the node reserved it when a
+        // settle freed one (see `hand_off_slot`). It skips the bulkhead
+        // check and does NOT claim a second slot at admission — the
+        // permit it holds IS the slot. This is what makes the queue
+        // FAIR: a fresh arrival can no longer barge in front of a task
+        // that already queued.
+        let granted = prior_state.is_some_and(|state| state.is_granted());
+
         // 3. Bulkhead: if full, park the waker and return Pending WITHOUT consuming rollback!
-        if inner.in_flight >= inner.max_in_flight {
+        if !granted && inner.in_flight >= inner.max_in_flight {
             if inner.breaker == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -4771,17 +4894,17 @@ impl SnubberNode {
             // by its `evicted` flag. Two futures polled by one task share a
             // waker, so a `will_wake` scan would cross-match and orphan the
             // sibling's entry (flag minted for B overwrote A's waiter).
-            if let Some(prev) = prior_flag {
+            if let Some(prev) = prior_state {
                 if let Some(slot) = inner
                     .waiters
                     .iter_mut()
-                    .find(|w| Arc::ptr_eq(&w.evicted, prev))
+                    .find(|w| Arc::ptr_eq(&w.state, prev))
                 {
                     // Swap the waker but drop the replaced one AFTER the
                     // lock: dropping a `Waker` runs executor code, which may
                     // take its own locks or panic.
                     let old = core::mem::replace(&mut slot.waker, waker);
-                    *evicted_out = Some(Arc::clone(prev));
+                    *parked_out = Some(Arc::clone(prev));
                     // TTL origin stays at the FIRST park: `enqueued_at_ms`
                     // was stamped when this entry was pushed. Re-stamping
                     // here would let a spurious re-poll loop starve the
@@ -4795,64 +4918,70 @@ impl SnubberNode {
                 // that future is `QueueFull`: re-parking here would burn a
                 // fresh slot and could evict a bystander. A settle pop
                 // leaves the flag clear — that re-park is honest.
-                if prev.load(Ordering::Acquire) {
+                if prev.is_evicted() {
                     drop(inner);
                     return core::task::Poll::Ready(Err(EnterError::QueueFull));
                 }
             }
 
-            let q_cap = inner.queue_limit.max(1);
+            // The waiter-queue ceiling. `0` means the queue is DISABLED:
+            // nobody may park, so an async caller that finds the bulkhead
+            // full is refused NOW. The old `max(1)` floor silently turned
+            // a zero-capacity queue into a one-slot buffer — one knob, two
+            // laws. The sync admission horizon has its own knob
+            // (`admission_horizon`), so the two never share a number by
+            // accident.
+            let q_cap = inner.queue_limit;
+            let queue_closed = q_cap == 0;
             let mut evicted_waker: Option<core::task::Waker> = None;
-            if inner.waiters.len() >= q_cap {
-                match inner.overflow {
-                    OverflowPolicy::RejectNew => {
-                        let record = FaultRecord {
-                            kind: FaultKind::BufferOverflow,
-                            node: inner.name.clone(),
-                            file: loc.file(),
-                            line: loc.line(),
-                            header,
-                            detail: Some(FaultDetail::Static("wait queue full")),
-                            stage: 0,
-                            stage_label: None,
-                            queue_wait_ms: wait_ms,
-                            elapsed_ms: 0,
-                            retry_count: 0,
-                        };
-                        let mut outcome =
-                            Self::record_locked(&mut inner, FaultKind::BufferOverflow, 3);
-                        drop(inner);
-                        self.publish_fault(&mut outcome, &record);
-                        Self::emit(outcome, record);
-                        return core::task::Poll::Ready(Err(EnterError::QueueFull));
+            // `EvictOldest` needs a waiter to evict; a DISABLED queue has
+            // none, so it refuses exactly like `RejectNew` does.
+            let evict_oldest = !queue_closed
+                && inner.waiters.len() >= q_cap
+                && matches!(inner.overflow, OverflowPolicy::EvictOldest);
+            if queue_closed || inner.waiters.len() >= q_cap {
+                if evict_oldest {
+                    // Evict the oldest waiter WOKEN, never silently: mark
+                    // its future so the woken task's re-poll resolves to
+                    // an honest `QueueFull` instead of hanging as a
+                    // zombie. Wake happens OUTSIDE the lock (PHASE B).
+                    if let Some(old) = inner.waiters.pop_front() {
+                        old.state.evict();
+                        evicted_waker = Some(old.waker);
                     }
-                    OverflowPolicy::EvictOldest => {
-                        // Evict the oldest waiter WOKEN, never silently: mark
-                        // its future so the woken task's re-poll resolves to
-                        // an honest `QueueFull` instead of hanging as a
-                        // zombie. Wake happens OUTSIDE the lock (PHASE B).
-                        if let Some(old) = inner.waiters.pop_front() {
-                            old.evicted.store(true, Ordering::Release);
-                            evicted_waker = Some(old.waker);
-                        }
-                        // `stats.evicted` is bumped by `record_locked` below
-                        // (bump kind 4, parity with the sync arm) — do not
-                        // double-count here.
-                    }
+                    // `stats.evicted` is bumped by `record_locked` below
+                    // (bump kind 4, parity with the sync arm) — do not
+                    // double-count here.
+                } else {
+                    let record = FaultRecord {
+                        kind: FaultKind::BufferOverflow,
+                        node: inner.name.clone(),
+                        file: loc.file(),
+                        line: loc.line(),
+                        header,
+                        detail: Some(FaultDetail::Static("wait queue full")),
+                        stage: 0,
+                        stage_label: None,
+                        queue_wait_ms: wait_ms,
+                        elapsed_ms: 0,
+                        retry_count: 0,
+                    };
+                    let mut outcome = Self::record_locked(&mut inner, FaultKind::BufferOverflow, 3);
+                    drop(inner);
+                    self.publish_fault(&mut outcome, &record);
+                    Self::emit(outcome, record);
+                    return core::task::Poll::Ready(Err(EnterError::QueueFull));
                 }
             }
-            // The eviction flag is minted here, under the lock. Hoisting it
-            // above `self.lock()` would allocate on every admitted poll to
-            // save one allocation on the cold "bulkhead full" path, so this
-            // is the single unavoidable park allocation. It never runs on
-            // the admitted steady path.
-            let flag = Arc::new(AtomicBool::new(false));
-            *evicted_out = Some(Arc::clone(&flag));
+            // The handshake state is minted here, under the lock. Hoisting
+            // it above `self.lock()` would allocate on every admitted poll
+            // to save one allocation on the cold "bulkhead full" path, so
+            // this is the single unavoidable park allocation. It never runs
+            // on the admitted steady path.
+            let state = Arc::new(WaiterState::new());
+            *parked_out = Some(Arc::clone(&state));
             *enqueued_at_ms = Some(now);
-            inner.waiters.push_back(ParkedWaiter {
-                waker,
-                evicted: flag,
-            });
+            inner.waiters.push_back(ParkedWaiter { waker, state });
             // Telemetry parity with the sync EvictOldest arm: the eviction
             // goes through `record_locked` + the per-kind policy, so a
             // user's `.policy(EvictedOldest, ..)` fires on the async path
@@ -4946,7 +5075,17 @@ impl SnubberNode {
             Self::emit(outcome, record);
             return core::task::Poll::Ready(Err(EnterError::StaleEpoch));
         }
-        inner.in_flight = inner.in_flight.saturating_add(1);
+        if granted {
+            // The permit is ALREADY counted in `in_flight`: the slot moved
+            // from the settling guard to this waiter. Consume the
+            // reservation (the slot now belongs to the guard) instead of
+            // claiming a second one.
+            if let Some(state) = prior_state {
+                state.revoke();
+            }
+        } else {
+            inner.in_flight = inner.in_flight.saturating_add(1);
+        }
         inner.queued = inner.queued.saturating_add(1);
         inner.lane_in_flight[1] = inner.lane_in_flight[1].saturating_add(1);
         inner.stats.total_started = inner.stats.total_started.saturating_add(1);
@@ -5017,30 +5156,53 @@ impl SnubberNode {
     /// Cancellation also HANDS OFF: a settle pops one winner and wakes it
     /// outside the lock; if that task is dropped before polling, its queue
     /// entry is already gone and nobody would wake the next waiter on a
-    /// quiescent node. Waking one waiter whenever a slot is genuinely free
-    /// closes that hole (a loser simply re-parks).
-    pub(crate) fn deregister_waiter(&self, evicted: &Arc<AtomicBool>) {
+    /// quiescent node. Handing the slot to the next waiter whenever a slot
+    /// is genuinely free closes that hole — as a RESERVATION, so the next
+    /// waiter cannot be barged in front of either.
+    ///
+    /// A future that was GRANTED a slot and goes away without using it
+    /// gives the permit BACK here: a cancelled task must not hold a slot
+    /// hostage, and the baton passes to the next waiter.
+    pub(crate) fn deregister_waiter(&self, state: &Arc<WaiterState>) {
         let (removed, handoff) = {
             let mut inner = self.lock();
-            // A flag identifies exactly one queue entry (re-parks update in
-            // place), so locating and removing it drops nothing else. The
-            // removed `ParkedWaiter` — and its `Waker` — is returned and
-            // dropped after the lock is released.
-            let removed = inner
-                .waiters
-                .iter()
-                .position(|w| Arc::ptr_eq(&w.evicted, evicted))
-                .and_then(|idx| inner.waiters.remove(idx));
-            let handoff = if inner.in_flight < inner.max_in_flight {
-                inner.waiters.pop_front()
+            let (removed, handoff) = if state.is_granted() {
+                // This future OWNS a reserved slot and goes away without
+                // using it: GIVE THE PERMIT BACK and hand it to the next
+                // waiter. The baton never stops — a cancelled task must
+                // not hold a slot hostage.
+                state.revoke();
+                inner.in_flight = inner.in_flight.saturating_sub(1);
+                let handoff = hand_off_slot(&mut inner);
+                (None, handoff)
             } else {
-                None
+                // A state identifies exactly one queue entry (re-parks
+                // update in place), so locating and removing it drops
+                // nothing else. The removed `ParkedWaiter` — and its
+                // `Waker` — is returned and dropped after the lock is
+                // released.
+                let removed = inner
+                    .waiters
+                    .iter()
+                    .position(|w| Arc::ptr_eq(&w.state, state))
+                    .and_then(|idx| inner.waiters.remove(idx));
+                // A genuinely free slot goes to the next waiter — as a
+                // RESERVATION, so a fresh arrival cannot barge in front
+                // of it either.
+                let handoff = if inner.in_flight < inner.max_in_flight {
+                    hand_off_slot(&mut inner)
+                } else {
+                    None
+                };
+                (removed, handoff)
             };
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
             (removed, handoff)
         };
         drop(removed);
         if let Some(w) = handoff {
-            w.waker.wake();
+            w.wake();
         }
     }
 
@@ -5440,8 +5602,8 @@ pub(crate) struct AsyncAttempt<'a, F: FnOnce()> {
     pub loc: &'static core::panic::Location<'static>,
     pub rollback: &'a mut Option<F>,
     pub waker: &'a core::task::Waker,
-    pub evicted_out: &'a mut Option<Arc<AtomicBool>>,
-    pub prior_flag: Option<&'a Arc<AtomicBool>>,
+    pub parked_out: &'a mut Option<Arc<WaiterState>>,
+    pub prior_state: Option<&'a Arc<WaiterState>>,
     pub enqueued_at_ms: &'a mut Option<u64>,
 }
 
@@ -5569,6 +5731,31 @@ fn release_slot_inner(inner: &mut NodeInner, lane: usize) {
         inner.preempt_requested = false;
     }
     hard_clamp_slots(inner);
+}
+
+/// Hand the node's free slot to the NEXT queued waiter.
+///
+/// The permit MOVES with the waiter: the waiter is marked granted, the
+/// slot stays counted in `in_flight`, and the waiter redeems it on its
+/// next poll. A fresh arrival can no longer barge in front of a task
+/// that already queued — the wake is a RESERVATION, not a hint.
+///
+/// Without a free slot (the bulkhead is still full) the wake stays a
+/// hint: the waiter re-parks, exactly as before.
+///
+/// Returns the waker to wake OUTSIDE the lock (PHASE B).
+fn hand_off_slot(inner: &mut NodeInner) -> Option<core::task::Waker> {
+    // NO FREE SLOT: do not pop anybody. A wake without a slot would be
+    // a HINT, and a hinted waiter re-parks at the BACK of the queue —
+    // that scrambles the very order the queue promises. The queue stays
+    // untouched; the next settle that really frees a slot hands it over.
+    if inner.in_flight >= inner.max_in_flight {
+        return None;
+    }
+    let waiter = inner.waiters.pop_front()?;
+    waiter.state.grant();
+    inner.in_flight = inner.in_flight.saturating_add(1);
+    Some(waiter.waker)
 }
 /// Owned fallout of [`SnubberNode::record_locked`]: everything the caller
 /// reports WITHOUT holding the node lock (hooks, console, self-heal).
@@ -6465,10 +6652,13 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let waker = {
             let mut inner = lock_ledger(&self.node);
             release_slot_inner(&mut inner, lane);
-            inner.waiters.pop_front()
+            let waker = hand_off_slot(&mut inner);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            waker
         };
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
         lane
     }
@@ -6508,10 +6698,13 @@ impl<F: FnOnce()> TrackedGuard<F> {
                 inner.stats.breaker_state = BreakerState::Closed;
             }
             release_slot_inner(&mut inner, lane);
-            inner.waiters.pop_front()
+            let waker = hand_off_slot(&mut inner);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            waker
         };
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
         event
     }
@@ -6628,12 +6821,16 @@ impl<F: FnOnce()> TrackedGuard<F> {
             retry_count: self.retry_count,
         };
         let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::Timeout, 0);
-        let waker = inner.waiters.pop_front();
+        // The freed slot travels WITH the woken waiter (a RESERVATION),
+        // exactly as on the commit path. A hint here would let a fresh
+        // arrival barge in front of a task that has been queued since the
+        // start (F34).
+        let waker = hand_off_slot(&mut inner);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&self.node, self.rollback_stall_site(elapsed_ms));
@@ -6698,10 +6895,15 @@ impl<F: FnOnce()> TrackedGuard<F> {
                 inner.half_open_probe = false;
                 inner.stats.breaker_state = BreakerState::Open;
             }
-            inner.waiters.pop_front()
+            // The freed slot travels WITH the woken waiter (a RESERVATION),
+            // exactly as on the commit path (F34).
+            let waker = hand_off_slot(&mut inner);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            waker
         };
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&node, self.rollback_stall_site(elapsed_ms));
@@ -6751,12 +6953,12 @@ impl<F: FnOnce()> TrackedGuard<F> {
             inner.stats.breaker_state = BreakerState::Open;
         }
         let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::ImplicitDrop, 0);
-        let waker = inner.waiters.pop_front();
+        let waker = hand_off_slot(&mut inner);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);
         if let Some(w) = waker {
-            w.waker.wake();
+            w.wake();
         }
     }
 }

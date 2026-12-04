@@ -71,7 +71,11 @@ fn no_nested_locks_across_node_and_conduit() {
 #[test]
 fn wakes_happen_after_drop_in_node() {
     let node = src("src/node.rs");
-    let wake_verbs = ["notify_all", "w.wake()"];
+    // BOTH spellings count: a wake written as `w.waker.wake()` must not
+    // slip past this audit by renaming the binding — the timeout and abort
+    // settle paths used exactly that spelling once, and their wakes were
+    // invisible to the gate.
+    let wake_verbs = ["notify_all", "w.wake()", "waker.wake()"];
     let lines: Vec<&str> = node.lines().collect();
 
     // Function boundaries: any line that OPENS a function item. Comments
@@ -262,5 +266,38 @@ fn rollback_gate_detects_a_synthetic_held_lock() {
     assert!(
         rollback_sites_under_a_lock(good).is_empty(),
         "the rollback scanner flags a released lock — the audit would be all noise"
+    );
+}
+
+/// The permit handoff is the ONLY way a settle may free a waiter.
+///
+/// A raw `waiters.pop_front()` wakes a waiter as a HINT: the slot is
+/// free for whoever polls first, so a fresh arrival can barge in front
+/// of a task that has been queued since the start (F34). The handoff
+/// (`hand_off_slot`) moves the permit WITH the waiter instead.
+///
+/// Exactly two raw pops may exist: the one inside `hand_off_slot` and
+/// the `EvictOldest` arm (which retires a waiter WITHOUT a slot -- that
+/// waiter must not be granted anything).
+#[test]
+fn only_the_handoff_and_the_eviction_arm_may_pop_a_waiter() {
+    let node = src("src/node.rs");
+    let total = node.matches("waiters.pop_front()").count();
+    assert_eq!(
+        total, 2,
+        "waiter-pop audit drifted: expected exactly 2 raw `waiters.pop_front()` sites (the handoff helper and the EvictOldest arm), found {total}. A new raw pop wakes a waiter as a HINT -- the freed slot is then up for grabs and a queued task can be barged in front of (F34). Use `hand_off_slot` to pass the permit."
+    );
+    let start = node
+        .find("fn hand_off_slot(")
+        .expect("hand_off_slot is gone: a settle would wake a waiter as a hint");
+    let end = node[start..]
+        .find("\n}\n")
+        .map(|i| start + i)
+        .unwrap_or(node.len());
+    let body = &node[start..end];
+    assert_eq!(
+        body.matches("waiters.pop_front()").count(),
+        1,
+        "the handoff helper must pop exactly ONE waiter (the next in line)"
     );
 }

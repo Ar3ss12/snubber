@@ -478,6 +478,14 @@ jobs:
           # A frame that verifies when it must not is the whole failure
           # mode, so it must run under Miri.
           cargo miri test --locked --test wire_auth
+          # The ASYNC ADMISSION path is hand-written atomics: the permit
+          # handoff, the waiter state machine and the queue order decide
+          # who owns a slot. A lost permit or an inverted queue passes
+          # every other gate, so it must run under Miri.
+          cargo miri test --locked --test async_fairness
+          # The admission horizon is a separate knob from the async queue
+          # ceiling: two limits that used to be one must both be proven.
+          cargo miri test --locked --test queue_horizon
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap

@@ -472,22 +472,47 @@ fn admitted_on_spurious_repoll_leaves_no_ghost_waiter() {
     let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
     assert!(f2.as_mut().poll(&mut cx).is_pending(), "f2 parks");
 
-    // Settles the held guard: pops the front waiter (f1) and frees the slot.
+    // Settles the held guard: the freed slot is handed to the FIRST
+    // waiter (f1) as a RESERVATION.
     held.abort("ghost test abort");
 
-    // Spec-legal spurious re-poll of f2: it is admitted while its own
-    // queue entry is still parked.
-    let guard = match f2.as_mut().poll(&mut cx) {
+    // A spec-legal spurious re-poll of a LATER waiter may NOT take the
+    // slot: it belongs to f1, which was first in line. Under the old
+    // "the wake is a hint" law f2 was admitted HERE — and that WAS
+    // the inversion this crate used to ship (a newcomer takes the place
+    // of a task that queued first).
+    assert!(
+        f2.as_mut().poll(&mut cx).is_pending(),
+        "f2 must not barge in front of the waiter that holds the reservation"
+    );
+    assert_eq!(node.waiter_len(), 1, "only f2 is really parked");
+
+    // f1 redeems its reservation on the re-poll.
+    let guard = match f1.as_mut().poll(&mut cx) {
         Poll::Ready(Ok(g)) => g,
-        _ => panic!("f2 must be admitted on the re-poll"),
+        _ => panic!("f1 must be admitted on the re-poll"),
     };
     // The future object dies here while the guard lives on. A Drop gated
-    // on "currently parked" used to leave f2's entry as a ghost that
+    // on "currently parked" used to leave the entry as a ghost that
     // consumed queue capacity forever.
-    drop(f2);
+    drop(f1);
+    assert_eq!(
+        node.waiter_len(),
+        1,
+        "the admitted future left no ghost waiter (only f2 occupies the queue)"
+    );
 
-    // Two more parkers: with the ghost present the second one was falsely
-    // rejected with QueueFull although no real waiter occupied the queue.
+    // The baton: f1's settle hands the slot to f2.
+    guard.commit();
+    let guard2 = match f2.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(g)) => g,
+        _ => panic!("f2 must be admitted once the baton reaches it"),
+    };
+    assert_eq!(node.waiter_len(), 0, "f2 left no ghost either");
+
+    // Two more parkers: with a ghost present one of them would be
+    // falsely rejected with QueueFull although no real waiter occupied
+    // the queue.
     let mut f3 = Box::pin(node.enter_async(4, 4, || {}));
     assert!(f3.as_mut().poll(&mut cx).is_pending());
     let mut f4 = Box::pin(node.enter_async(5, 5, || {}));
@@ -497,9 +522,8 @@ fn admitted_on_spurious_repoll_leaves_no_ghost_waiter() {
         Poll::Ready(Err(e)) => panic!("ghost waiter consumed queue capacity: {e:?}"),
     }
 
-    guard.commit();
+    guard2.commit();
 }
-
 // Cancellation handoff (`async_engine/entry.rs:13-16`): a settle pops ONE
 // winner and wakes it after unlocking. If that task is dropped before it is
 // re-polled, its queue entry is already gone — without a handoff the next

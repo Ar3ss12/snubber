@@ -234,16 +234,19 @@ fn buffer_overflow_record_never_books_a_conservation_column() {
     assert_eq!(s.shed_total(), 0);
     assert_eq!(export_count(&named, FaultKind::BufferOverflow), 5);
 
-    // Automatic horizon: `queue_capacity(0)` makes `queued >= queue_limit`
-    // always true, yet the admission still SUCCEEDS.
+    // Automatic horizon: the gauge is its OWN knob now
+    // (`admission_horizon`). At 1 the gauge fires as soon as one
+    // admission is live — yet the admission still SUCCEEDS.
     let horizon = SnubberNode::builder("overflow/horizon")
-        .queue_capacity(0)
+        .admission_horizon(1)
         .build();
-    let g = horizon.enter(1, 1, || {}).expect("admit above the horizon");
+    let live = horizon.enter(1, 1, || {}).expect("admit below the horizon");
+    let g = horizon.enter(2, 2, || {}).expect("admit above the horizon");
     g.commit();
+    live.commit();
     let s = horizon.stats();
-    assert_eq!(s.total_started, 1);
-    assert_eq!(s.committed, 1);
+    assert_eq!(s.total_started, 2);
+    assert_eq!(s.committed, 2);
     assert_eq!(
         s.reported[FaultKind::BufferOverflow.index()],
         1,

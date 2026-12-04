@@ -693,6 +693,30 @@ Verification: `cargo test --test wire_seal` (garbage with the magic, two
 magics in the noise, the wrong wire, and a stream of nothing but magics:
 it terminates and counts).
 
+### Invariant 22: A Queued Task Keeps Its Place
+
+The async admission queue is a QUEUE, not a hint. A wake that leaves the
+freed slot visible to fresh arrivals inverts the order: under load the new
+tasks take the slot and the old ones wait (or are refused) — the queue
+becomes a suggestion.
+
+- A settle hands the freed slot to ONE parked waiter as a RESERVATION: the
+  slot moves WITH the waiter (it stays counted in `in_flight`) and the
+  waiter redeems it on its next poll. A fresh arrival cannot take a
+  reserved slot, so the queue is served in the order the tasks arrived.
+- A granted waiter is never refused with `QueueFull`: the bulkhead check
+  is skipped for it — the permit it holds IS the slot. Every other check
+  (breaker, epoch, rate, TTL) still runs.
+- A granted waiter that is CANCELLED \(dropped\) or REFUSED gives the slot\r?\n  back, and the node hands it to the next waiter\. The baton never stops\r?\n  and a cancelled task never holds a slot hostage\.\r?\n- A wake ALWAYS carries a slot: a settle that cannot free one wakes NOBODY\.\r?\n  A wake without a slot would be a hint, and the hinted waiter would\r?\n  re-park at the BACK of the queue — scrambling the order the queue\r?\n  promises\. The handoff is grant-or-nothing\.
+- The two ceilings are separate numbers: `queue_capacity` is the ASYNC
+  waiter-queue ceiling (`0` disables the queue: nobody may park) and
+  `admission_horizon` is the SYNC gauge (`0` disables it). One number, one
+  law.
+
+Verification: `cargo test --test async_fairness` (the steal window, the
+FIFO order, the cancelled grant, the disabled queue, the horizon split),
+`cargo test --test queue_horizon` (the gauge stays telemetry-only).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

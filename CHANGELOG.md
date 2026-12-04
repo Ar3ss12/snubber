@@ -219,6 +219,12 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   and COUNTS every one it dropped: a broken child that floods the pipe with
   foreign tokens must not be able to eat the supervisor's memory, and a
   flood must be visible, never silent.
+- `SnubberNodeBuilder::admission_horizon(n)` and `SnubberNode::admission_horizon()` —
+  the SYNC backpressure GAUGE gets its OWN knob. The async waiter-queue
+  ceiling (`queue_capacity`) and the sync gauge used to be ONE number with
+  two laws; now they are two numbers, each with one law. `0` disables the
+  gauge; the default follows the queue capacity, so an unchanged builder
+  behaves exactly as before.
 - `PoolLane::allow_rollback_opcodes(list)` and
   `PoolLane::unauthorized_opcodes()` — the lane's OWN opcode vocabulary.
   The namespace says whose hardware a token names; the opcode says what
@@ -240,6 +246,20 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
 
 ### Changed
 
+- The async admission queue is FAIR: the freed slot is a RESERVATION, not a
+  hint. A settle hands the slot to ONE parked waiter and the slot MOVES
+  with it (it stays counted in `in_flight`; the waiter redeems it on its
+  next poll), so a fresh arrival can no longer barge in front of a task
+  that already queued. A waiter that is cancelled (dropped) or whose
+  admission is refused GIVES THE SLOT BACK, and the node hands it to the
+  next waiter — the baton never stops. Consequences: the queue is served
+  in order, a queued task is never refused with `QueueFull` after it was\r?\n  woken, and a woken task no longer burns its `task_ttl` on re-parks\r?\n  caused by a scoop\. A settle that cannot free a slot wakes NOBODY: a\r?\n  wake without a slot would be a hint, and the hinted waiter would re-park\r?\n  at the BACK of the queue, scrambling the order the queue promises\.
+- `queue_capacity(0)` means ONE thing now: the ASYNC WAITER QUEUE IS
+  DISABLED (nobody may park; a caller that finds the bulkhead full is
+  refused immediately with `QueueFull`). The old `max(1)` floor silently
+  turned a zero-capacity queue into a one-slot buffer, and on the sync
+  side the same `0` made the horizon fire on EVERY admission. The sync
+  gauge has its own knob now (`admission_horizon`), where `0` disables it.
 - The supervisor's own lifecycle lines (§[SUPERVISOR:…]§) now go to
   STDERR, not stdout. Stdout is the PROTOCOL CHANNEL: a crate that
   printed its own diagnostics into the middle of a frame stream would be

@@ -2,18 +2,27 @@
 //!
 //! When `max_in_flight` is full the future does NOT spin retries — it
 //! parks its [`core::task::Waker`] in the node queue and sleeps at 0% CPU.
-//! Any `commit/abort/drop` pops ONE waiter and wakes it OUTSIDE the lock
-//! (PHASE B — foreign wake, never under the mutex).
+//! Any `commit/abort/drop` hands the freed slot to ONE waiter OUTSIDE the
+//! lock (PHASE B — foreign wake, never under the mutex).
+//!
+//! THE HANDOFF IS A RESERVATION, NOT A HINT: the slot moves WITH the
+//! waiter (it is marked granted and stays counted in `in_flight`), so a
+//! fresh arrival cannot barge in front of a task that already queued, and
+//! a queued task is never refused with `QueueFull` after it was woken.
+//! A granted future redeems the slot on its next poll; a future that is
+//! dropped (cancelled) or refused GIVES THE PERMIT BACK, and the node
+//! hands it to the next waiter. The baton never stops.
 //!
 //! Eviction and cancellation are honest: `OverflowPolicy::EvictOldest`
 //! marks the evicted future's flag and WAKES it, so its next poll
 //! resolves to `Err(EnterError::QueueFull)` instead of hanging forever;
 //! dropping a parked future deregisters exactly its own queue entry.
 //!
-//! Cancellation handoff: a settle pops ONE winner and wakes it after
-//! unlocking. If that task is dropped in the gap, `Drop for EnterFuture`
-//! observes a free slot in `deregister_waiter` and wakes the next waiter,
-//! so a quiescent node cannot strand the queue (no "next settle" needed).
+//! Cancellation handoff: a settle hands the slot to ONE winner and wakes
+//! it after unlocking. If that task is dropped in the gap, `Drop for
+//! EnterFuture` returns the reserved slot in `deregister_waiter` and hands
+//! it to the next waiter, so a quiescent node cannot strand the queue (no
+//! "next settle" needed).
 //! `EnterFuture::poll` retires its own queue entry on every terminal
 //! `Ready`, so an early refusal (memory/TTL/breaker/stale/queue-full/rate)
 //! never leaves a ghost entry squatting `queue_limit`.
@@ -24,10 +33,9 @@
 //! admission reserves the slot and only consumes the rollback on success —
 //! no lost wakeup, no burnt `FnOnce`.
 
-use crate::node::{self, EnterError, NanoClock, SnubberNode, TrackedGuard};
+use crate::node::{self, EnterError, NanoClock, SnubberNode, TrackedGuard, WaiterState};
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
@@ -45,11 +53,16 @@ pub struct EnterFuture<F: FnOnce()> {
     /// really queued.
     enqueued_at_ms: Option<u64>,
     /// Identity of this future's parked queue entry (`Arc` pointer
-    /// equality with the node's `ParkedWaiter.evicted`). `None` until the
+    /// equality with the node's `ParkedWaiter.state`). `None` until the
     /// future actually parks — the ready admission path stays alloc-free.
-    /// `Drop` and every re-park deregister through this flag, so one
+    /// `Drop` and every re-park deregister through this state, so one
     /// future owns at most one queue entry at any moment.
-    evicted: Option<Arc<AtomicBool>>,
+    ///
+    /// The same state carries the node's RESERVATION: when a settle
+    /// frees a slot, the node marks this future granted and the slot
+    /// WAITS for it. A granted future redeems the slot on its next poll,
+    /// and no fresh arrival can take it in the meantime.
+    parked: Option<Arc<WaiterState>>,
 }
 
 impl<F: FnOnce()> EnterFuture<F> {
@@ -67,7 +80,7 @@ impl<F: FnOnce()> EnterFuture<F> {
             rollback: Some(rollback),
             loc,
             enqueued_at_ms: None,
-            evicted: None,
+            parked: None,
         }
     }
 }
@@ -79,8 +92,8 @@ impl<F: FnOnce()> Drop for EnterFuture<F> {
         // `parked`-gated drop would leak a ghost waiter that consumes
         // queue capacity forever. `deregister_waiter` is identity-matched
         // and idempotent — the normal wake -> pop path pays a no-op scan.
-        if let Some(flag) = &self.evicted {
-            self.node.deregister_waiter(flag);
+        if let Some(state) = &self.parked {
+            self.node.deregister_waiter(state);
         }
     }
 }
@@ -90,50 +103,48 @@ impl<F: FnOnce() + Unpin> Future for EnterFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this
-            .evicted
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
-        {
+        if this.parked.as_ref().is_some_and(|state| state.is_evicted()) {
             // The evictor already popped our entry; the flag is the verdict,
             // not a live slot. Clear it so Drop does not wake an extra waiter.
-            this.evicted = None;
+            this.parked = None;
             return Poll::Ready(Err(EnterError::QueueFull));
         }
-        let mut evicted_slot: Option<Arc<AtomicBool>> = None;
+        let mut parked_slot: Option<Arc<WaiterState>> = None;
         let attempt = this.node.enter_async_attempt(crate::node::AsyncAttempt {
             epoch: this.epoch,
             task_id: this.task_id,
             loc: this.loc,
             rollback: &mut this.rollback,
             waker: cx.waker(),
-            evicted_out: &mut evicted_slot,
-            prior_flag: this.evicted.as_ref(),
+            parked_out: &mut parked_slot,
+            prior_state: this.parked.as_ref(),
             enqueued_at_ms: &mut this.enqueued_at_ms,
         });
         if attempt.is_pending() {
-            let new_flag = evicted_slot.take();
-            if let Some(new) = &new_flag {
+            let new_state = parked_slot.take();
+            if let Some(new) = &new_state {
                 // An executor whose waker differs per poll never matches
                 // `will_wake`, so each full re-park pushes a second queue
                 // entry. Retire our previous entry: one future owns
                 // exactly one waiter slot at any moment.
-                if let Some(old) = &this.evicted {
+                if let Some(old) = &this.parked {
                     if !Arc::ptr_eq(old, new) {
                         this.node.deregister_waiter(old);
                     }
                 }
             }
-            this.evicted = new_flag;
+            this.parked = new_state;
             return attempt;
         }
         match &attempt {
             // Ready, but a spurious re-poll may have admitted us while our
             // own queue entry is still parked: retire whatever entry this
             // future still owns (identity-matched, no-op when the settle
-            // path already popped it).
+            // path already popped it). A RESERVATION that was not consumed
+            // (the admission was refused) goes back to the node HERE: the
+            // permit never leaks and the baton passes to the next waiter.
             Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => {
-                if let Some(old) = this.evicted.take() {
+                if let Some(old) = this.parked.take() {
                     this.node.deregister_waiter(&old);
                 }
             }

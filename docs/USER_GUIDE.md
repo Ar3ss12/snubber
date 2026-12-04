@@ -778,13 +778,22 @@ do_async_io().await?;
 guard.commit();
 ```
 
-Wake-window semantics: when a guard settles, ONE parked waiter is woken and
-its `poll` re-runs the full admission check from scratch — the wake is a
-hint, not a reservation. Between the slot freeing and the woken task's
-re-poll, a concurrent admission may take the slot; the waiter then resolves
-to an honest `Err(QueueFull)` instead of hanging, and the caller retries.
-The queue also evicts its OLDEST parked waiter (telemetry parity with the
-sync `EvictOldest` path) so a queue never hides a wedged consumer.
+Reservation semantics: when a guard settles, the freed slot is handed to ONE
+parked waiter as a RESERVATION — it moves WITH the waiter, so the slot stays
+counted and no concurrent admission can take it in the window between the
+wake and the woken task's re-poll. The waiter redeems the slot on its next
+poll; its admission check still runs from scratch (breaker, epoch, rate),
+but the bulkhead is already satisfied.
+
+A waiter that is DROPPED before it polls (cancelled) or whose admission is
+refused GIVES THE SLOT BACK, and the node hands it to the next waiter: the
+baton never stops, and a cancelled task never holds a slot hostage.
+
+A settle that CANNOT free a slot wakes NOBODY\. A wake without a slot would be\r?\na hint, and a hinted waiter re-parks at the BACK of the queue — that\r?\nscrambles the very order the queue promises\. The queue stays untouched until\r?\na settle really frees a slot, so the order is absolute\.\r?\n\r?\nConsequences: the queue is FIFO-fair \(a fresh arrival cannot barge in front\r?\nof a task that has been waiting\), and a queued task is never refused with
+`Err(QueueFull)` after it was woken — that refusal now belongs to a task
+that never queued, because the queue really is full. The queue also evicts
+its OLDEST parked waiter (telemetry parity with the sync `EvictOldest` path)
+so a queue never hides a wedged consumer.
 
 ### 2. Async Settle Across `.await` (`settle_async`)
 `TrackedGuard` holds **NO mutex across `.await` points**. The lock is taken only for the
@@ -842,10 +851,10 @@ let node = SnubberNode::builder("task_pipeline")
     .build();
 ```
 
-* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a settle-wake that loses the free slot to a newer admission and re-parks, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park — a woken-but-scooped waiter only gets the remainder of its lease.
-* **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking.
+* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle no longer *loses* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks.
+* **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking. `queue_capacity(0)` DISABLES the queue: nobody may park, so a caller that finds the bulkhead full is refused immediately (`QueueFull`).
 * **`queue_depth()` / `queue_capacity()`**: Live waiter-queue gauge (`waiters.len()`) and its ceiling. Synchronous nodes have no waiter queue; their pre-admission wait is reported by `TrackedGuard::queue_wait_ms()`.
-* **Sync queue horizon (telemetry-only)**: on a synchronous node `queue_capacity` sets the admission-horizon ceiling. When live admissions (`queued` — an admissions counter, not a buffer) reach it, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. `queue_capacity(0)` is legal and means the gauge fires on every admission while any guard is live — nothing is ever refused by the horizon itself. On the async side `0` is floored to 1: exactly one waiter may park and the next is refused with `QueueFull` (the waker-queue capacity is `queue_capacity.max(1)`), so zero never means "no waiters allowed" there.
+* **Sync queue horizon (telemetry-only)**: the admission horizon is its OWN knob — `admission_horizon(n)` (`0` disables it; the default follows the queue capacity, so an unchanged builder behaves exactly as before). When live admissions (`queued` — an admissions counter, not a buffer) reach the horizon, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. The two ceilings are separate numbers on purpose: `queue_capacity` governs the ASYNC waiter queue, `admission_horizon` the SYNC gauge. One number, one law.
 * **`payload_budget`**: Rejects oversized inputs before memory allocation (`Err(EnterError::PayloadBudgetExceeded)`).
 
 ### 6. Memory Limits (external sampler, zero measurement inside)
@@ -2459,7 +2468,8 @@ never disagree with the chapter map above.
 | `contended_node_scoped_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | Full transactional cycle under contention (entry + work + auto-commit) |
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |
-| `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency |
+| `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency; the freed slot is a RESERVATION that moves with the woken waiter, so the queue is FIFO-fair and a queued task is never refused after it was woken |
+| `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The SYNC backpressure GAUGE, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs); `0` disables the gauge. The async waiter queue has its own ceiling (`queue_capacity`), so the two never share a number by accident |
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |
 | `PipeDrain` + `ProcessToken` | 4 / std | 44-byte stream | Hardware rollback across process death (`kill -9`) |
