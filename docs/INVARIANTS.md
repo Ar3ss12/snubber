@@ -454,6 +454,24 @@ library may kill a caller thread), so the guarantee is detect-and-report:
   failure would skip a free slot for good — the body would count as
   untracked and the view would under-report. Miri is the only oracle that
   sees this class of defect; the live-body registry runs under it.
+- The registry's READ path is a seqlock, and a seqlock reader needs a
+  READ BARRIER between the data loads and the second sequence load. An
+  `Acquire` LOAD is a ONE-WAY barrier: it stops later operations from
+  moving up, but it does NOT stop the relaxed data loads from moving DOWN
+  past it — a compiler or a weak core may run them after the check, and a
+  slot recycled in that window hands back a MIX of two bodies (the old
+  `task_id` with the new `started_ms`). The reader therefore places
+  `fence(Ordering::Acquire)` (a `dmb ishld` on ARM64) before the second
+  load; with the barrier in place that load may stay Relaxed. The writer
+  side mirrors it: a STRONG `compare_exchange` with `AcqRel`, relaxed data
+  writes, and a Release store that publishes the LIVE phase.
+- The slot is released by the RAII guard, never by a line after the body:
+  `RollbackStamp::drop` calls `close()`, which frees the slot while the
+  unwind is still running, so a body that PANICS cannot freeze a slot in
+  `SLOT_LIVE` (it would go on naming a settled transaction forever).
+  Tripwires: `a_panicking_body_releases_its_slot`,
+  `the_registry_covers_every_body_the_bulkhead_can_hold`
+  (`tests/rollback_phase.rs`).
 - Honest limit — the guarantee is a name, not a cure: nothing here
   prevents the wedge. `tests/rollback_guardrails.rs`
   (`wedged_rollback_wedges_the_node_forever`) proves a child process can

@@ -170,6 +170,13 @@ breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
   would skip a free slot for good — the registry would shrink, bodies
   would count as untracked and the view would under-report. Miri caught it
   on the first run of the new suite; native runs never showed it.
+- The registry's reader is a seqlock, and it now carries the READ BARRIER
+  a seqlock needs: an `Acquire` load is a one-way barrier, so the relaxed
+  data loads could be reordered after the second sequence load and a slot
+  recycled in that window could hand back a mix of two bodies (the old
+  `task_id` with the new `started_ms`). The reader places
+  `fence(Ordering::Acquire)` before the second load. Found by review —
+  neither Miri nor an x86 run can show this one.
 - Integration tests spawning compiled examples (`tests/checkpoint_loop.rs`,
   `tests/supervisor_memory_loop.rs`, and
   `tests/supervisor.rs::stdin_digest_chain_is_closed_tick0`) assumed

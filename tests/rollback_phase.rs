@@ -339,6 +339,42 @@ fn many_concurrent_bodies_never_mix_their_identities() {
     assert_eq!(calm.untracked, 0, "nothing was dropped from the registry");
 }
 
+/// A body that PANICS must not freeze its registry slot.
+///
+/// The release lives in the RAII guard, not in a line after the body:
+/// `RollbackStamp::drop` calls `close()`, which frees the slot while the
+/// unwind is still running. A slot frozen in `SLOT_LIVE` would keep
+/// naming a settled transaction forever.
+#[test]
+fn a_panicking_body_releases_its_slot() {
+    let node = SnubberNode::builder("phase/panic-releases")
+        .max_in_flight(1)
+        .rollback_budget_ms(BUDGET_MS)
+        .build();
+
+    let guard = node
+        .enter(1, 1, || panic!("the rollback body panics"))
+        .expect("slot free");
+    // The crate swallows a panicking body under `std`; either way the
+    // unwind passes the stamp, so the slot comes home.
+    guard.abort("downstream failed");
+
+    let phase = node.rollback_phase();
+    assert!(
+        !phase.active,
+        "the slot came home with the unwind: {phase:?}"
+    );
+    assert!(
+        node.rollback_bodies().is_empty(),
+        "no body is left registered: {:?}",
+        node.rollback_bodies()
+    );
+    assert!(
+        node.bulkhead_has_room(),
+        "the bulkhead slot was released too"
+    );
+}
+
 /// The registry covers every body the BULKHEAD can hold: a node built
 /// for sixteen in-flight transactions names all sixteen of them, so no
 /// stuck body is invisible to the observer and `untracked` stays zero.

@@ -1900,7 +1900,17 @@ fn read_body(slot: &RollbackBodySlot) -> Option<LiveBody> {
         let epoch = slot.epoch.load(Ordering::Relaxed);
         let task_id = slot.task_id.load(Ordering::Relaxed);
         let start_ms = slot.start_ms.load(Ordering::Relaxed);
-        let second = slot.state.load(Ordering::Acquire);
+        // The seqlock READ BARRIER. An `Acquire` load is a ONE-WAY
+        // barrier: it stops later operations from moving UP, but it does
+        // NOT stop the relaxed data loads above from moving DOWN past
+        // it. A compiler (or a weak core) may therefore run them AFTER
+        // `second` — and a slot recycled in that window would hand back
+        // a MIX of two bodies (the old task_id with the new started_ms),
+        // which is the very defect this registry exists to remove.
+        // `fence(Acquire)` is the read barrier (`dmb ishld` on ARM64);
+        // with it in place the second load may stay Relaxed.
+        core::sync::atomic::fence(Ordering::Acquire);
+        let second = slot.state.load(Ordering::Relaxed);
         if first != second {
             continue; // recycled under the reader
         }
