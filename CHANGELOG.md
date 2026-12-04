@@ -82,9 +82,9 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   read it as Closed. Everything else (a wire epoch, a rate limit,
   `EvictOldest`, a full bulkhead, an open breaker) falls through to the
   locked pipeline, which owns the refusal and its telemetry; the fast
-  path books no fault. The SUCCESS settle is lock-free too: it releases
-  the slot, books the committed column and resets the failure streak with
-  three atomic RMWs, and takes the node mutex only to hand the freed slot
+  path books no fault. The SUCCESS settle is lock-free too: it resets the
+  failure streak, books the committed column and releases the slot with
+  atomic RMWs, and takes the node mutex only to hand the freed slot
   to a parked waiter or to close an armed window. The FAULT settles stay
   under the mutex. The sharding law stands: the ceiling is still PER NODE.
   Tripwires: `tests/lock_free_admission.rs` (conservation and the
@@ -410,6 +410,17 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   `tests/wire_seal.rs` (the tail on the sealed, the authenticated and the
   legacy path; the wire-independent decode; the tail never carrying app
   data; the armed token the emergency handler receives).
+- The success settle could ERASE a failure that came AFTER it. The
+  lock-free settle released the slot FIRST and reset the failure streak
+  AFTER, so a failure that slipped into the freed slot in that window
+  was wiped by the late `store(0)` — and the breaker never tripped. The
+  streak reset now PRECEDES the slot release (the locked arm has always
+  done that), so a failure that lands after the reset survives it: the
+  reset is a `Release` store and the failure is an `AcqRel` RMW, so the two
+  are ordered. Tripwires: `tests/lock_free_settle.rs` (source gates for the
+  order in both lock-free arms, for the preempt clear in the lock-free
+  path, and for the waiter re-reading the occupancy under the mutex
+  before it parks).
 - A MINTED ticket could be shed as a stale packet — a live request
   silently discarded. `enter_auto` (and every other auto-minted
   admission) minted its ticket OUTSIDE the node's lock and then let the

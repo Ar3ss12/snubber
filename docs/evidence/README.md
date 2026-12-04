@@ -15,7 +15,8 @@ stays as the record of the tree that produced it.
 | `2026-10-30_pool_stress_report.json` | `cargo test --release --test supervisor_pool_stress -- --ignored --nocapture` | `reaped`/`ambush` 32/32, `tokens_seen`, `final_generation`, `wall_ms` |
 | `2026-10-30_pool_lease_stress_report.json` | `cargo test --release --test supervisor_pool_stress_lease -- --ignored --nocapture` | `stillborn` 24/24, `lease_kills` 24, `monitor_checks` 102,471 |
 | `2026-10-30_pool_mixed_stress_report.json` | `cargo test --release --test supervisor_pool_stress_mixed -- --ignored --nocapture` | `ambush`/`escape`/`stillborn`/`deadlocks` = 8/8/8/8, `deadlock: true` |
-| `2026-12-04_bench_snapshot_settle.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | every `**<num> ns/us**` row cited by BENCHMARKS.md; the tree that carries the lock-free settle (F39) |
+| `2026-12-04_bench_snapshot_settle_order.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | every `**<num> ns/us**` row cited by BENCHMARKS.md; the tree that carries the lock-free settle (F39) with the ORDERED books (F42 -- the streak reset precedes the slot release) |
+| `2026-12-04_bench_snapshot_settle.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | superseded by `2026-12-04_bench_snapshot_settle_order.md`; kept as the record of the tree that carries the lock-free settle (F39) before the books were ordered (F42) |
 | `2026-12-04_bench_snapshot.md` | `cargo bench --locked --bench admission_bench` (all groups, second of two full runs), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | superseded by `2026-12-04_bench_snapshot_settle.md`; kept as the record of the tree that carries the lock-free admission (F38) — measured on a host with a background load, so its LEVEL is not comparable with the idle-host artifact |
 | `2026-10-30_bench_snapshot.md` | `cargo bench --locked --bench admission_bench` (all groups, second of two full runs), table assembled by `bash scripts/bench.sh` | superseded by `2026-12-04_bench_snapshot.md`; kept as the record of the tree before the lock-free admission |
 | `2026-10-30_multi_lineage_{armedhold,freerun,saturation}_report.json` + `_run.log` | the same three commands with the `storm_*` paths | superseded by the 2026-10-31 set; kept as the record of the 44 / 39 / 84-gate battery that had no per-lane `armed_hold matches flag` shape gate |
@@ -116,7 +117,7 @@ with lane 0's number and never says so.
   column out of it.
 - `test_bench_numbers_match_evidence_artifact` and
   `test_bench_rows_quote_their_own_measurement` — the bench rows against
-  `2026-12-04_bench_snapshot_settle.md`. The snapshot path is one constant,
+  `2026-12-04_bench_snapshot_settle_order.md`. The snapshot path is one constant,
   `BENCH_ARTIFACT`, and BENCHMARKS.md must link the file that constant names.
 
 Both directions matter: refresh the artifact by re-running the storm, then

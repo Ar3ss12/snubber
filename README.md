@@ -234,7 +234,7 @@ Cost shapes; measured figures live in exactly one place.
 |---|---|
 | guard arm + `commit` | stack move + owned-field drop, zero heap allocation |
 | node admission (bulkhead + breaker) | lock-free: one compare-exchange on the packed admission word, no mutex; no clock read unless a lease or token bucket is armed |
-| successful settle (`commit`) | lock-free: the slot release, the committed column and the failure-streak reset are three atomic RMWs; the node mutex is taken only to hand the freed slot to a parked waiter |
+| successful settle (`commit`) | lock-free: the failure-streak reset, the committed column and the slot release are atomic RMWs on the one admission book; the node mutex is taken only to hand the freed slot to a parked waiter |
 | async wait | `core::task::Waker` parking, 0% CPU |
 | child-death rescue | one 44 B frame over the pipe, classified at EOF |
 | health snapshot | 512 B, zero allocation, CRC32 |

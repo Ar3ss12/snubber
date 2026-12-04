@@ -1350,14 +1350,21 @@ impl AdmissionBook {
         }
     }
 
-    /// Book a SUCCESS settle: the committed column + the streak reset.
+    /// Book a SUCCESS settle: the streak reset + the committed column.
     ///
     /// Lock-free by construction (F39): two atomic RMWs, no mutex, no
     /// allocation, no `format!`. The streak reset is a `store`, not an
     /// RMW -- a success wipes the streak, whatever it was.
+    ///
+    /// F42: the streak reset goes FIRST, before the slot comes back. The
+    /// success that freed the slot happened BEFORE any failure that lands
+    /// after it, so a late `store(0)` would erase that failure and the
+    /// breaker would never trip. The reset is a `Release` store and the
+    /// failure is an `AcqRel` RMW, so the two are ordered: a failure
+    /// that lands after the reset survives it.
     fn book_commit(&self) {
-        self.committed.fetch_add(1, Ordering::Relaxed);
         self.streak.store(0, Ordering::Release);
+        self.committed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The committed column (success settles).
@@ -5306,13 +5313,18 @@ impl SnubberNode {
             waker
         } else {
             // LOCK-FREE SETTLE (F39): the erased success settle too.
+            //
+            // F42: the streak reset goes BEFORE the release -- the locked
+            // arm above has always done that, and a failure that lands
+            // after the slot came back must not be erased by a late
+            // `store(0)`.
+            book.book_commit();
             if let Some(lane) = held_lane {
                 book.release(lane);
                 if book.in_flight() == 0 {
                     book.set_preempt_requested(false);
                 }
             }
-            book.book_commit();
             if book.waiters_pending_fenced() > 0 {
                 let mut inner = self.lock();
                 let waker = hand_off_slot(&mut inner);
@@ -7548,11 +7560,17 @@ impl<F: FnOnce()> TrackedGuard<F> {
             drop(inner);
             waker
         } else {
-            // LOCK-FREE SETTLE (F39): release the slot, book the outcome, clear
-            // the preempt request if the node drained. Three atomic RMWs,
-            // no mutex, no allocation.
-            book.release(lane);
+            // LOCK-FREE SETTLE (F39): reset the streak, book the outcome,
+            // release the slot, clear the preempt request if the node
+            // drained. No mutex, no allocation.
+            //
+            // F42: the streak reset goes FIRST. The success that freed the
+            // slot happened BEFORE any failure that slips into it, so a
+            // late `store(0)` would erase that failure and the breaker
+            // would never trip. The locked arm has always reset before
+            // the release; this arm now matches it.
             book.book_commit();
+            book.release(lane);
             if book.in_flight() == 0 {
                 book.set_preempt_requested(false);
             }

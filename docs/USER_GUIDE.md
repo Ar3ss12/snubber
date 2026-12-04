@@ -779,13 +779,15 @@ with ONE compare-exchange on a packed admission word — the live slot
 count and the breaker position share one `AtomicU64` — and the fast path
 never touches the mutex at all.
 
-**The SUCCESS settle is lock-free too.** A committed guard releases its
-slot, books the `committed` column and resets the failure streak in the
-SAME atomic book: three atomic RMWs, no mutex, no allocation. The node
-mutex is reached only when a parked waiter has to be handed the freed
-slot (the hand-off is a QUEUE operation, and the queue is
-mutex-protected) or when the node has an armed windowed-batch breaker (a
-window has to CLOSE a batch).
+**The SUCCESS settle is lock-free too.** A committed guard resets the
+failure streak, books the `committed` column and releases its slot in the
+SAME atomic book: no mutex, no allocation. The streak reset comes
+FIRST on purpose — the success that freed the slot happened before any
+failure that slips into it, so a late reset would erase that failure and
+the breaker would never trip. The node mutex is reached only when a
+parked waiter has to be handed the freed slot (the hand-off is a QUEUE
+operation, and the queue is mutex-protected) or when the node has an
+armed windowed-batch breaker (a window has to CLOSE a batch).
 
 **The fault settle still books under the lock.** An abort, a timeout and
 an implicit drop publish a `FaultRecord` — it owns a `String`, and an

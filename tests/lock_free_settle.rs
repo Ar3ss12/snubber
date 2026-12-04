@@ -560,3 +560,145 @@ fn the_success_settle_books_before_it_considers_the_mutex() {
         "the sync and the erased success settle must both exist"
     );
 }
+
+/// SOURCE GATE: the success settle resets the failure streak BEFORE it
+/// releases the slot (F42).
+///
+/// A success wipes the streak. If the reset lands AFTER the slot comes
+/// back, a failure that slips into the freed slot in that window is
+/// erased by the late `store(0)` -- and the breaker never trips. The locked
+/// arm has always reset before the release; the lock-free arm must match it.
+#[test]
+fn the_streak_reset_precedes_the_slot_release() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+
+    // The reset itself: inside `book_commit` the streak is wiped BEFORE the
+    // committed column is booked.
+    let fn_at = source
+        .find("fn book_commit(&self)")
+        .expect("book_commit is gone -- the success settle no longer books the outcome");
+    let body = &source[fn_at..(fn_at + 600).min(source.len())];
+    let reset = body
+        .find("streak.store(0")
+        .expect("book_commit no longer resets the failure streak");
+    let column = body
+        .find("committed.fetch_add")
+        .expect("book_commit no longer books the committed column");
+    assert!(
+        reset < column,
+        "TRIPWIRE FIRED: the streak reset must come FIRST in book_commit -- a
+         success wipes the streak, and that wipe is what a late failure must
+         survive"
+    );
+
+    // And the CALL SITE: both lock-free arms must book the outcome BEFORE
+    // the slot comes back.
+    let marker = "LOCK-FREE SETTLE (F39)";
+    let mut blocks = 0usize;
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find(marker) {
+        blocks += 1;
+        let tail = &rest[at..];
+        let cut = tail
+            .find("lock_ledger")
+            .into_iter()
+            .chain(tail.find("self.lock()"))
+            .min()
+            .unwrap_or(tail.len());
+        let head = &tail[..cut];
+        let commit = head
+            .find("book.book_commit()")
+            .expect("the lock-free settle must book the outcome in the book");
+        let release = head
+            .find("book.release(lane)")
+            .expect("the lock-free settle must release the slot in the book");
+        assert!(
+            commit < release,
+            "TRIPWIRE FIRED: the success settle must reset the failure streak BEFORE
+             it releases the slot -- a failure that slips into the freed slot
+             would be erased by a late store(0), and the breaker would never
+             trip"
+        );
+        rest = &rest[at + marker.len()..];
+    }
+    assert_eq!(
+        blocks, 2,
+        "the sync and the erased success settle must both exist"
+    );
+}
+
+/// SOURCE GATE: the lock-free success settle clears the cooperative
+/// preempt request when the node drains.
+///
+/// The request is RAISED under the mutex (a Critical admission that found
+/// Background victims) and CLEARED by the settle of the victim it names. If
+/// the clear only lived under the mutex, a lock-free success settle would
+/// leave the request standing for a victim that is already gone, and the
+/// next Critical admission would inherit a stale flag.
+#[test]
+fn the_lock_free_settle_clears_the_preempt_request() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let marker = "LOCK-FREE SETTLE (F39)";
+    let mut blocks = 0usize;
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find(marker) {
+        blocks += 1;
+        let tail = &rest[at..];
+        let cut = tail
+            .find("lock_ledger")
+            .into_iter()
+            .chain(tail.find("self.lock()"))
+            .min()
+            .unwrap_or(tail.len());
+        let head = &tail[..cut];
+        assert!(
+            head.contains("set_preempt_requested(false)"),
+            "TRIPWIRE FIRED: the lock-free settle must clear the preempt request
+             when the node drains -- a request that outlives its victim is a
+             stale flag, and the next Critical admission inherits it"
+        );
+        assert!(
+            head.contains("book.in_flight() == 0"),
+            "TRIPWIRE FIRED: the preempt request may only be cleared when the node
+             DRAINED -- it lives while the occupancy it was raised for lives"
+        );
+        rest = &rest[at + marker.len()..];
+    }
+    assert_eq!(
+        blocks, 2,
+        "the sync and the erased success settle must both exist"
+    );
+}
+
+/// SOURCE GATE: the waiter re-reads the occupancy UNDER the mutex before
+/// it parks (F39b).
+///
+/// The settle can reach the mutex FIRST, find the waiter queue empty and
+/// leave the slot free. The waiter that then enters the mutex must
+/// re-check: a free slot means it admits ITSELF. Without that re-read the
+/// waiter would park on an empty node with no commit() ahead to wake it --
+/// a lost wakeup.
+#[test]
+fn the_waiter_re_checks_the_occupancy_under_the_mutex() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    const ARM_LINE: &str = "let armed = ParkAnnounce::arm(Arc::clone(&inner.admission));";
+    let arm_at = source
+        .find(ARM_LINE)
+        .expect("the park announce is gone -- the waiter no longer announces itself");
+    let after = &source[arm_at + ARM_LINE.len()..];
+    let reread = after
+        .find("inner.admission.in_flight() >= inner.max_in_flight")
+        .expect(
+            "TRIPWIRE FIRED: the waiter must re-read the occupancy under the mutex
+             before it parks -- a waiter that parks without the re-read can
+             sleep on a node whose slot is already free",
+        );
+    let park = after
+        .find("announce = Some(armed)")
+        .expect("the park decision is gone");
+    assert!(
+        reread < park,
+        "TRIPWIRE FIRED: the occupancy re-read must come BEFORE the park decision
+         -- the re-read is what turns a freed slot into a self-admission"
+    );
+}
