@@ -913,6 +913,43 @@ impl StateDigest {
         crate::drain::crc32_ieee(&self.bytes)
     }
 
+    /// Read a little-endian `u32` at `offset` — `None` when the field
+    /// does not fit in the 64 B.
+    ///
+    /// The digest is OPAQUE: the crate never interprets its fields, and
+    /// the layout is the app's. These readers are the SAFE path: a field
+    /// that does not fit yields `None` instead of a wrapped value or a
+    /// panic, so an app that reads a length, an offset or a path out of
+    /// the digest can bound-check every one of them.
+    #[must_use]
+    pub fn get_u32(&self, offset: usize) -> Option<u32> {
+        let bytes = self.bytes.get(offset..offset.checked_add(4)?)?;
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(bytes);
+        Some(u32::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u64` at `offset` — `None` when the field
+    /// does not fit in the 64 B.
+    #[must_use]
+    pub fn get_u64(&self, offset: usize) -> Option<u64> {
+        let bytes = self.bytes.get(offset..offset.checked_add(8)?)?;
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(bytes);
+        Some(u64::from_le_bytes(buf))
+    }
+
+    /// Read `len` bytes at `offset` — `None` when the range does not
+    /// fit in the 64 B.
+    ///
+    /// A path, a file offset or a checkpoint id out of the digest comes
+    /// through here: the range is checked, so a truncated digest cannot
+    /// hand the app a slice that runs past the end.
+    #[must_use]
+    pub fn get_bytes(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.bytes.get(offset..offset.checked_add(len)?)
+    }
+
     /// Split into three `OP_STATE` wire frames (seq in `task`).
     /// Body layout per frame: `payload[0..take]` = the chunk
     /// (24/24/16 digest bytes); frame 2 embeds the full-digest CRC32 at

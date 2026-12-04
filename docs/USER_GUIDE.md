@@ -1077,6 +1077,57 @@ handle.resume(); // Proceed == resume (there is no Directive::Resume)
 
 The supervisor owns the child process; the drain classifies its wire frames.
 
+### Threat model (read this before you trust the wire)
+
+The crate has two jobs and they are not the same job: **fault tolerance**
+(the worker crashed, the machine lost power — nobody is attacking) and
+**security** (somebody is writing into your channel). Only Layer 4 ever
+crosses into the second, and the boundary is worth stating out loud.
+
+**Who the adversary is.** The adversary is a WRITER into the channel: a
+third process, a plugin, a log line that carried the magic, a file
+somebody else can write. It is NOT the producer — a producer that holds
+the key can sign anything, and a compromised producer is already inside.
+
+**Two threat models, two answers.**
+
+| | (A) the worker is YOUR trusted code | (B) the child itself is compromised |
+|---|---|---|
+| what happens | it crashes, hangs, is `kill -9`ed, OOMs; it processes hostile INPUT | RCE in a parser, a malicious plugin, an FFI bug |
+| what it needs | fault tolerance: the rescue must work | the parent must not execute what it was not told to execute |
+| what the crate gives | CRC seals, the armed-token table, the private channel, the rescue | the namespace check, the opcode allowlist, and an OPAQUE digest |
+
+Under (A) you need NO cryptography on the hot path: a CRC32 seal catches
+the flipped bit, the torn pipe and the bad disk. Under (B) no CRC and no
+separate pipe help — the child is inside the boundary already, and only
+the parent's rules can help.
+
+**What each mechanism actually buys — and what it does not.**
+
+| Mechanism | Catches | Does NOT catch |
+|---|---|---|
+| CRC32 seal (`StateDigest`, `SnapshotV1`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is PUBLIC, so anyone recomputes it |
+| keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a COMPROMISED producer (it knows the key); a key stored next to the data it protects |
+| private channel (stdout = frames, stderr = logs) | an injection through your own logs | a reader of the pipe; a compromised child (it owns the write end) |
+| lane namespace (a token names its lane) | a child that rolls back ANOTHER lineage's hardware | a child that names its OWN lane with a foreign opcode |
+| lane opcode allowlist | a child that arms an opcode the lane was never authorized to run | a child that arms an authorized opcode on its own resource |
+
+**The parent's duties under (B).** The crate executes NOTHING on the
+child's behalf — it hands tokens back and the app's rollback body runs.
+Three rules make that safe, and all three are yours to enforce:
+
+1. **only the lane's own tokens are executed** — the namespace check
+   (`PoolLane` refuses a token naming another lane);
+2. **only the lane's authorized opcodes are executed** — declare the
+   lane's vocabulary with `PoolLane::allow_rollback_opcodes`; an opcode
+   outside it is refused, counted and kept;
+3. **the digest is OPAQUE** — the crate never interprets its fields, never
+   reads a generation out of it (the generation is the supervisor's OWN
+   clock) and never writes a file from it. YOUR app owns that layout, so
+   YOUR app bound-checks it: read it with `StateDigest::get_u32` /
+   `get_u64` / `get_bytes`, which return `None` for a field that does
+   not fit instead of a wrapped value.
+
 When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::process::abort()`, SIGKILL, or hung Win32 drivers), **no destructors (`Drop`) execute in that process**. Rescue must come from an out-of-process supervisor.
 
 `snubber` provides a turnkey process supervisor with 44-byte framed pipe intercom:
@@ -1706,6 +1757,15 @@ kept (`lane.take_refused_tokens()`), and the reap stays an
 claim must equal the lane index, so a legacy un-namespaced id (which
 claims lane 0) belongs to lane 0 — a multi-lane app MUST namespace its
 ids, and a lane that refuses a token says so instead of executing it.
+
+**And only the opcodes the lane was told about.** The namespace says
+WHOSE hardware; the opcode says WHAT the parent would do with it. Give
+the lane its vocabulary with `lane.allow_rollback_opcodes(Some(&[OP_HARDWARE_RELEASE]))`
+before the child is attached: an armed token whose opcode is outside that
+list is refused, counted (`lane.unauthorized_opcodes()`) and kept — the
+parent never runs a command the lane was not authorized to run. The
+default is permissive (the crate does not guess the app's vocabulary);
+`Some(&[])` means "this lane rolls back nothing".
 
 A thread blocked in `child.wait()` sees only its own lane, so one app-side
 monitor calls `pool.expired_lanes(lease_ms) -> Vec<(lane, idle_ms)>` on a
@@ -2389,6 +2449,8 @@ never disagree with the chapter map above.
 | `spawn_protocol_child(cmd, key)` | 4 / std | one pipe + one drain | Spawn the child with stdout PIPED: that pipe is the PROTOCOL CHANNEL and the returned drain reads it; with a key the drain demands the authenticated wire. The child's logs go to stderr — stdout carries frames and nothing else |
 | `ProtocolWriter` (+ `stdout` / `stdout_with_key`) | 4 / std | one sink, one wire | The protocol sink of a child: `write_token` / `write_digest` / `flush`. One wire per sink, so a plain frame can never land in a keyed channel |
 | `AuthKey::from_env(name)` / `AuthKey::hex()` | 4 / core (`from_env`: std) | 32 hex digits | Key provisioning through the ENVIRONMENT, never argv — argv is visible to every process on the machine; a missing or malformed value is refused, never repaired |
+| `PoolLane::allow_rollback_opcodes(list)` / `unauthorized_opcodes()` | 4 / std | one `Arc<[u32]>` read outside the lane lock | The lane's OWN vocabulary: a token whose opcode is not in the list is REFUSED, counted and kept — the parent never runs a command the lane was not authorized to run. `None` = every opcode (the default), `Some(&[])` = none |
+| `StateDigest::get_u32 / get_u64 / get_bytes` | 4 / core | `Option`, no allocation | Bound-checked readers for the OPAQUE digest: a field that does not fit yields `None`, never a wrapped value — the app owns the layout, so the app checks the bounds |
 | `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
 | `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |

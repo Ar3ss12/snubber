@@ -4,7 +4,7 @@
 //! scratch slot and `take_armed`'s exactly-once contract stay meaningful —
 //! they now describe one worker instead of a merged crowd.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::memory::MemoryVerdict;
@@ -101,9 +101,24 @@ struct LaneState {
     /// namespace. Kept, never executed — the app can read them
     /// (`take_refused_tokens`) instead of losing them silently.
     refused_tokens: Vec<ProcessToken>,
-    /// How many armed tokens this lane refused (see
-    /// `refused_tokens`).
+    /// How many armed tokens this lane refused because they name
+    /// ANOTHER lane's namespace (see `refused_tokens`).
     foreign_tokens: u64,
+    /// The opcodes this lane is ALLOWED to roll back at death.
+    ///
+    /// `None` = every opcode (the default: the crate does not guess the
+    /// app's vocabulary). `Some(list)` = the lane's OWN vocabulary: an
+    /// armed token whose opcode is not in the list is REFUSED, not
+    /// executed — the parent never runs a command the lane was not
+    /// authorized to run.
+    ///
+    /// An `Arc` so the list can be READ outside the lane lock (the reap
+    /// must not hold the lane lock across the EOF grace) without
+    /// cloning a `Vec` under it.
+    rollback_opcodes: Option<Arc<[u32]>>,
+    /// How many armed tokens this lane refused because their opcode was
+    /// not in `rollback_opcodes`.
+    unauthorized_opcodes: u64,
     ambush: u64,
     escape: u64,
     stillborn: u64,
@@ -141,6 +156,8 @@ impl PoolLane {
                 rescued_tokens: Vec::new(),
                 refused_tokens: Vec::new(),
                 foreign_tokens: 0,
+                rollback_opcodes: None,
+                unauthorized_opcodes: 0,
                 ambush: 0,
                 escape: 0,
                 stillborn: 0,
@@ -183,6 +200,42 @@ impl PoolLane {
     pub fn take_refused_tokens(&self) -> Vec<ProcessToken> {
         let mut state = self.state();
         core::mem::take(&mut state.refused_tokens)
+    }
+
+    /// Declare the opcodes this lane is ALLOWED to roll back at death.
+    ///
+    /// The parent must never execute a command the lane was not
+    /// authorized to run: a child that dies holding an emergency token
+    /// names an OPCODE and a PAYLOAD, and the opcode is the app's
+    /// vocabulary — `OP_HARDWARE_RELEASE` in one app is
+    /// `OP_VALVE_CLOSE` in another. Give the lane its own list and a
+    /// token outside it is REFUSED: counted
+    /// ([`PoolLane::unauthorized_opcodes`]), kept
+    /// ([`PoolLane::take_refused_tokens`]) and never executed.
+    ///
+    /// `None` (the default) allows every opcode: the crate does not
+    /// guess the app's vocabulary. `Some(&[])` allows NONE — a lane
+    /// that may not roll back anything.
+    ///
+    /// Call it before the child is attached.
+    pub fn allow_rollback_opcodes(&self, allowed: Option<&[u32]>) {
+        // Allocate OUTSIDE the lock: the lane lock is short and the hot
+        // contract forbids allocation under it.
+        let arc = allowed.map(<Arc<[u32]>>::from);
+        let mut state = self.state();
+        state.rollback_opcodes = arc;
+    }
+
+    /// How many armed tokens this lane refused because their opcode was
+    /// not in the lane's allowed vocabulary.
+    ///
+    /// Non-zero means the child armed a transaction this lane may not
+    /// roll back — a broken child, a wrong vocabulary, or a child that
+    /// was told to arm something else. It is telemetry, not a failure:
+    /// the refused token never armed anything this lane owns.
+    #[must_use]
+    pub fn unauthorized_opcodes(&self) -> u64 {
+        self.state().unauthorized_opcodes
     }
 
     /// How many armed tokens this lane refused as foreign.
@@ -376,18 +429,38 @@ impl PoolLane {
         // lane 0 — a multi-lane app must namespace its task ids
         // (`namespace_task`), and a lane that refuses a token says so
         // instead of executing it.
+        // The lane's OWN vocabulary: read the allowlist OUTSIDE the
+        // lane lock (the reap must not hold it across the EOF grace).
+        // An `Arc` clone is a refcount bump — no allocation under the
+        // lock, and the check itself runs with no lock at all.
+        let allowed_opcodes = {
+            let state = self.state();
+            state.rollback_opcodes.clone()
+        };
         let own = u16::try_from(self.index).unwrap_or(u16::MAX);
         let mut refused = Vec::new();
+        let mut foreign = 0u64;
+        let mut unauthorized = 0u64;
         tokens.retain(|token| {
             let claimed = task_lane(token.task);
-            if claimed == own {
-                true
-            } else {
+            if claimed != own {
                 refused.push(*token);
-                false
+                foreign += 1;
+                return false;
             }
+            // The opcode says WHAT the parent would do with the token.
+            // A lane that was not authorized for this opcode does not
+            // execute it: the vocabulary is the app's, and the crate
+            // refuses to guess it.
+            if let Some(list) = allowed_opcodes.as_ref() {
+                if !list.contains(&token.opcode) {
+                    refused.push(*token);
+                    unauthorized += 1;
+                    return false;
+                }
+            }
+            true
         });
-        let foreign = refused.len() as u64;
         let token = if tokens.is_empty() {
             None
         } else {
@@ -396,7 +469,7 @@ impl PoolLane {
         let state_digest = drain.take_state();
         let class = if deadlock {
             ReapClass::Deadlocked
-        } else if token.is_some() || foreign > 0 {
+        } else if token.is_some() || foreign > 0 || unauthorized > 0 {
             // An armed frame was left at death even when every token was
             // REFUSED as foreign: the lane still holds hardware it could
             // not release, so this is NOT a clean escape. The refused
@@ -411,6 +484,7 @@ impl PoolLane {
         let mut state = self.state();
         state.rescued_tokens = tokens;
         state.foreign_tokens = state.foreign_tokens.saturating_add(foreign);
+        state.unauthorized_opcodes = state.unauthorized_opcodes.saturating_add(unauthorized);
         state.refused_tokens.extend(refused);
         let decision = state.tracker.note_death(exit_code, now_ms);
         state.reaps = state.reaps.saturating_add(1);

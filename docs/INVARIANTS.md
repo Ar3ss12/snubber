@@ -635,6 +635,32 @@ Verification: §cargo test --test protocol_channel§ (the two ends agree,
 the two ends cannot disagree silently, the child's log line never
 reaches the channel, the crate never writes to stdout).
 
+### Invariant 20: The Parent Executes Only What the Lane Was Told to Execute
+
+The crate never runs the child's command: it hands tokens back and the
+app's rollback body runs. That is the right split — but it means the
+APP owns the authorization, and the crate must not make it implicit.
+
+- A token is executed by the lane it NAMES (Invariant 18: the claim
+  must equal the lane index).
+- A token is executed only if its OPCODE is in the lane's declared
+  vocabulary (`PoolLane::allow_rollback_opcodes`): the namespace says
+  whose hardware, the opcode says what the parent would DO with it. An
+  opcode outside the list is refused, counted
+  (`PoolLane::unauthorized_opcodes`) and kept — never executed.
+- A refused token leaves the reap an `Ambush`: the hardware is still
+  held, so the death is not a clean escape.
+- The digest stays OPAQUE: the crate never interprets its fields, never
+  reads a generation out of it (the generation is the supervisor's own
+  clock) and never writes a file from it. The app owns the layout, so
+  the app bound-checks it — `StateDigest::get_u32` / `get_u64` /
+  `get_bytes` return `None` for a field that does not fit.
+
+Verification: `cargo test --test supervisor_pool` (an unauthorized
+opcode is refused, an authorized one still rescues, a lane without a
+declaration keeps its authority), `cargo test --test state_handoff`
+(the readers bound-check every field).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

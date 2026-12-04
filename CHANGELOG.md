@@ -213,6 +213,19 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   signed FRAME to stdout, and the parent proves the frame arrived
   (§frames=1 arms=1 rescue=1§) before it kills the child and takes the
   rescue.
+- `PoolLane::allow_rollback_opcodes(list)` and
+  `PoolLane::unauthorized_opcodes()` — the lane's OWN opcode vocabulary.
+  The namespace says whose hardware a token names; the opcode says what
+  the parent would DO with it. A token whose opcode is outside the
+  declared list is REFUSED, counted and kept — the parent never runs a
+  command the lane was not authorized to run. `None` (the default)
+  allows every opcode: the crate does not guess the app's vocabulary.
+  `Some(&[])` allows none.
+- `StateDigest::get_u32(offset)` / `get_u64(offset)` /
+  `get_bytes(offset, len)` — bound-checked readers for the OPAQUE
+  digest: a field that does not fit yields `None`, never a wrapped value
+  and never a panic. The app owns the digest layout, so the app owns the
+  bounds.
 - `tests/protocol_channel.rs` — eight cases: the two ends agree,
   the two ends CANNOT disagree silently (a plain writer cannot reach a
   keyed drain and the other way round), one sink speaks exactly one
@@ -259,6 +272,15 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   same primitive MACs a state file on disk (`app.snub`, `SNBK`): the app
   signs the bytes it writes and verifies them before it loads them, with
   the key kept OUTSIDE the file.
+- The crate never said out loud WHO it defends against. The limits
+  were scattered — a seal here, a "what a key does not buy" there — and a
+  reader could reasonably believe a CRC32 protects against somebody with
+  write access. The User Guide now opens Layer 4 with an explicit THREAT
+  MODEL: the adversary is a WRITER into the channel (not the producer);
+  CRC32 catches the flipped bit, the torn pipe and the bad disk, not a
+  hacker with write access; and under a COMPROMISED-CHILD model only the
+  parent's rules help — the lane namespace, the lane opcode allowlist and
+  the opaque, bound-checked digest.
 - The pipe protocol could be FORGED by ordinary output. The framing magic
   `SNUB` is a public literal and the 44 B frame carried NO checksum, so the
   literal bytes `SNUB` inside a worker's stdout (a log line, a dump)

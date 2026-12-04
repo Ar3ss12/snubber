@@ -4,6 +4,32 @@ use snubber::STATE_LEN;
 fn len_is_cache_line() {
     assert_eq!(STATE_LEN, 64);
 }
+/// The digest is OPAQUE: the crate never interprets its fields. These
+/// readers are the safe path — a field that does not fit yields None
+/// instead of a wrapped value, so an app that reads a length, an offset
+/// or a path out of the digest can bound-check every one of them.
+#[test]
+fn the_digest_readers_bound_check_every_field() {
+    use snubber::StateDigest;
+
+    let mut bytes = [0u8; 64];
+    bytes[0..4].copy_from_slice(&7u32.to_le_bytes());
+    bytes[8..16].copy_from_slice(&9u64.to_le_bytes());
+    let digest = StateDigest::new(bytes);
+
+    assert_eq!(digest.get_u32(0), Some(7));
+    assert_eq!(digest.get_u64(8), Some(9));
+    assert_eq!(digest.get_bytes(0, 4), Some(&bytes[0..4]));
+
+    // Out of range: None, never a wrapped value and never a panic.
+    assert_eq!(digest.get_u32(61), None, "a u32 must fit in 64 B");
+    assert_eq!(digest.get_u32(64), None);
+    assert_eq!(digest.get_u64(57), None, "a u64 must fit in 64 B");
+    assert_eq!(digest.get_u64(usize::MAX), None, "no overflow panic");
+    assert_eq!(digest.get_bytes(60, 5), None);
+    assert_eq!(digest.get_bytes(usize::MAX, 1), None, "no overflow panic");
+}
+
 #[test]
 fn digest_42_survives() {
     use snubber::{StateDigest, OP_STATE};

@@ -928,6 +928,77 @@ fn an_un_namespaced_task_id_belongs_to_lane_zero() {
     assert_eq!(lane_one.foreign_tokens(), 1);
 }
 
+/// AUTHORIZATION, second half: the lane also declares WHICH opcodes it
+/// may roll back. A child that arms an opcode this lane was never
+/// authorized for does not get its command executed — the token is
+/// refused, counted and kept.
+#[test]
+fn a_token_with_an_unauthorized_opcode_is_refused() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+    let own = namespace_task(1, 5);
+
+    // The lane may roll back opcode 9 — and nothing else.
+    lane.allow_rollback_opcodes(Some(&[9]));
+    let drain = drain_of(&[ProcessToken::simple(own, 77, 1)]);
+    lane.attach(6_001, drain).expect("attach lane 1");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+
+    assert!(
+        reap.token.is_none(),
+        "an opcode the lane was not authorized for is not executed"
+    );
+    assert_eq!(
+        reap.class,
+        ReapClass::Ambush,
+        "the hardware is still held, so this is not a clean escape"
+    );
+    assert_eq!(lane.unauthorized_opcodes(), 1, "the refusal is counted");
+    assert_eq!(lane.foreign_tokens(), 0, "the namespace was fine");
+    let refused = lane.take_refused_tokens();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].opcode, 77, "the bytes are kept aside");
+}
+
+/// An opcode INSIDE the lane's vocabulary is executed as before: the
+/// allowlist narrows the lane's authority, it does not break it.
+#[test]
+fn an_authorized_opcode_is_still_rescued() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+    let own = namespace_task(1, 5);
+
+    lane.allow_rollback_opcodes(Some(&[9]));
+    let drain = drain_of(&[ProcessToken::simple(own, 9, 1)]);
+    lane.attach(6_002, drain).expect("attach lane 1");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+
+    assert_eq!(reap.class, ReapClass::Ambush);
+    assert_eq!(reap.token.map(|token| token.task), Some(own));
+    assert_eq!(lane.unauthorized_opcodes(), 0);
+    assert!(lane.take_refused_tokens().is_empty());
+}
+
+/// The DEFAULT is permissive: the crate does not guess the app's opcode
+/// vocabulary, so a lane that declares nothing keeps the old behaviour.
+#[test]
+fn a_lane_without_an_allowlist_keeps_its_authority() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+    let own = namespace_task(1, 5);
+
+    let drain = drain_of(&[ProcessToken::simple(own, 77, 1)]);
+    lane.attach(6_003, drain).expect("attach lane 1");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+
+    assert_eq!(
+        reap.token.map(|token| token.task),
+        Some(own),
+        "no declaration, no restriction"
+    );
+    assert_eq!(lane.unauthorized_opcodes(), 0);
+}
+
 /// A mixed pipe: the lane keeps its own token and refuses the foreign
 /// one. The rescue table holds ONLY the lane's own bytes.
 #[test]

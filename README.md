@@ -146,10 +146,11 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
   `TerminateProcess`) the parent reads the pipe to EOF and classifies every
   reap — true ambush, clean escape or stillborn.
 * **A frame is a frame only if its producer is known.** The token frame
-  carries a CRC32 seal, and when the channel is shared the 48-byte
-  authenticated frame carries a keyed tag instead; a pool lane executes only
-  the tokens that name its own resource. A private protocol channel is one
-  call: stdout carries frames, stderr carries logs.
+  carries a CRC32 seal — it catches a flipped bit, a torn pipe and a bad
+  disk, not a hacker with write access; when the channel is shared the
+  48-byte authenticated frame carries a keyed tag instead. A private
+  protocol channel is one call: stdout carries frames, stderr carries
+  logs.
 * **Refusals carry telemetry.** Bulkhead, breaker and three priority lanes
   answer with `retry_after_ms` and queue depth; shedding is counted, never a
   fake success, and under the default policies capacity pressure never trips
@@ -179,6 +180,9 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
   one pipe frame, there is no two-phase commit. Not a lock implementation —
   `SafeLockExt` wraps locks in guard ergonomics, it does not replace `Mutex`. Not
   a thread scheduler — pool lanes restart children, they do not place threads.
+  Not an isolation boundary — a compromised child is already inside it; the
+  crate refuses to execute what a lane was not authorized for, it does not
+  contain the damage.
 
 ---
 
