@@ -789,7 +789,13 @@ A waiter that is DROPPED before it polls (cancelled) or whose admission is
 refused GIVES THE SLOT BACK, and the node hands it to the next waiter: the
 baton never stops, and a cancelled task never holds a slot hostage.
 
-A settle that CANNOT free a slot wakes NOBODY\. A wake without a slot would be\r?\na hint, and a hinted waiter re-parks at the BACK of the queue — that\r?\nscrambles the very order the queue promises\. The queue stays untouched until\r?\na settle really frees a slot, so the order is absolute\.\r?\n\r?\nConsequences: the queue is FIFO-fair \(a fresh arrival cannot barge in front\r?\nof a task that has been waiting\), and a queued task is never refused with
+A settle that CANNOT free a slot wakes NOBODY. A wake without a slot would be
+a hint, and a hinted waiter re-parks at the BACK of the queue — that
+scrambles the very order the queue promises. The queue stays untouched until
+a settle really frees a slot, so the order is absolute.
+
+Consequences: the queue is FIFO-fair (a fresh arrival cannot barge in front
+of a task that has been waiting), and a queued task is never refused with
 `Err(QueueFull)` after it was woken — that refusal now belongs to a task
 that never queued, because the queue really is full. The queue also evicts
 its OLDEST parked waiter (telemetry parity with the sync `EvictOldest` path)

@@ -253,7 +253,14 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   that already queued. A waiter that is cancelled (dropped) or whose
   admission is refused GIVES THE SLOT BACK, and the node hands it to the
   next waiter — the baton never stops. Consequences: the queue is served
-  in order, a queued task is never refused with `QueueFull` after it was\r?\n  woken, and a woken task no longer burns its `task_ttl` on re-parks\r?\n  caused by a scoop\. A settle that cannot free a slot wakes NOBODY: a\r?\n  wake without a slot would be a hint, and the hinted waiter would re-park\r?\n  at the BACK of the queue, scrambling the order the queue promises\.
+  in order, a queued task is never refused with `QueueFull` after it was
+  woken, and a woken task no longer burns its `task_ttl` on re-parks
+  caused by a scoop. A settle that cannot free a slot wakes NOBODY: a
+  wake without a slot would be a hint, and the hinted waiter would re-park
+  at the BACK of the queue, scrambling the order the queue promises. A
+  refusal between the wake and the poll (breaker open, memory pressure,
+  an expired lease) returns the reservation as well — the permit never
+  leaks, and the baton keeps moving.
 - `queue_capacity(0)` means ONE thing now: the ASYNC WAITER QUEUE IS
   DISABLED (nobody may park; a caller that finds the bulkhead full is
   refused immediately with `QueueFull`). The old `max(1)` floor silently

@@ -707,7 +707,15 @@ becomes a suggestion.
 - A granted waiter is never refused with `QueueFull`: the bulkhead check
   is skipped for it — the permit it holds IS the slot. Every other check
   (breaker, epoch, rate, TTL) still runs.
-- A granted waiter that is CANCELLED \(dropped\) or REFUSED gives the slot\r?\n  back, and the node hands it to the next waiter\. The baton never stops\r?\n  and a cancelled task never holds a slot hostage\.\r?\n- A wake ALWAYS carries a slot: a settle that cannot free one wakes NOBODY\.\r?\n  A wake without a slot would be a hint, and the hinted waiter would\r?\n  re-park at the BACK of the queue — scrambling the order the queue\r?\n  promises\. The handoff is grant-or-nothing\.
+- A granted waiter that is CANCELLED (dropped) or REFUSED gives the slot
+  back, and the node hands it to the next waiter. The baton never stops
+  and a cancelled task never holds a slot hostage. A REFUSAL between the
+  wake and the poll (breaker open, memory pressure, an expired lease)
+  returns the reservation too: the permit never leaks.
+- A wake ALWAYS carries a slot: a settle that cannot free one wakes NOBODY.
+  A wake without a slot would be a hint, and the hinted waiter would
+  re-park at the BACK of the queue — scrambling the order the queue
+  promises. The handoff is grant-or-nothing.
 - The two ceilings are separate numbers: `queue_capacity` is the ASYNC
   waiter-queue ceiling (`0` disables the queue: nobody may park) and
   `admission_horizon` is the SYNC gauge (`0` disables it). One number, one

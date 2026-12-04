@@ -401,3 +401,177 @@ fn an_abort_settles_into_a_reservation_not_a_hint() {
         "the slot came home with the last settle"
     );
 }
+
+/// A GRANTED waiter that is REFUSED at poll time gives the reservation
+/// BACK, and the baton passes to the next waiter.
+///
+/// The refusal paths (breaker open, memory pressure, an expired lease)
+/// all resolve to a terminal `Ready(Err(..))` WITHOUT touching the
+/// reservation -- so the future's own teardown returns the permit. If a
+/// refusal path ever consumed the reservation first, the slot would
+/// LEAK: the bulkhead would stay full forever with nobody holding it.
+/// The window between the wake and the poll is exactly where that bug
+/// would live, so the test drives it.
+#[test]
+fn a_granted_waiter_refused_by_the_breaker_gives_the_slot_back() {
+    use snubber::FaultKind;
+
+    let node = SnubberNode::builder("fair/breaker")
+        .max_in_flight(1)
+        .queue_capacity(4)
+        .build();
+    let guard = node.enter(1, 1, || {}).expect("slot 1");
+
+    let (b_wakes, b_waker) = CountingWake::new();
+    let mut cx_b = Context::from_waker(&b_waker);
+    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
+
+    let (c_wakes, c_waker) = CountingWake::new();
+    let mut cx_c = Context::from_waker(&c_waker);
+    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
+
+    guard.commit();
+    assert_eq!(b_wakes.count(), 1, "B holds the reservation");
+
+    // Between the wake and B's poll the breaker OPENS.
+    node.report(FaultKind::Panic, 0, 0);
+
+    match b.as_mut().poll(&mut cx_b) {
+        Poll::Ready(Err(EnterError::BreakerOpen)) => {}
+        Poll::Ready(Err(err)) => panic!("B must be refused with BreakerOpen, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("B must not be admitted while the breaker is open"),
+        Poll::Pending => panic!("B holds the reservation: it must not re-park"),
+    }
+
+    // The refused reservation came back -- and the baton passed to C.
+    assert_eq!(c_wakes.count(), 1, "the baton passed to C");
+    assert!(
+        !node.bulkhead_has_room(),
+        "the slot is RESERVED for C now: a returned permit is not a lost one"
+    );
+
+    // C is refused too, and its permit comes home for good.
+    match c.as_mut().poll(&mut cx_c) {
+        Poll::Ready(Err(EnterError::BreakerOpen)) => {}
+        Poll::Ready(Err(err)) => panic!("C must be refused with BreakerOpen, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("C must not be admitted while the breaker is open"),
+        Poll::Pending => panic!("C must not re-park"),
+    }
+    assert!(
+        node.bulkhead_has_room(),
+        "the slot came home: no reservation leaked"
+    );
+}
+
+/// The same window, the other refusal: MEMORY PRESSURE arrives after the
+/// wake. The refusal happens before the node lock is even taken, so the
+/// reservation must survive it untouched and be returned afterwards.
+#[test]
+fn a_granted_waiter_refused_by_memory_pressure_gives_the_slot_back() {
+    let node = SnubberNode::builder("fair/memory")
+        .max_in_flight(1)
+        .queue_capacity(4)
+        .memory_limits(8, 64)
+        .build();
+    let guard = node.enter(1, 1, || {}).expect("slot 1");
+
+    let (b_wakes, b_waker) = CountingWake::new();
+    let mut cx_b = Context::from_waker(&b_waker);
+    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
+
+    let (c_wakes, c_waker) = CountingWake::new();
+    let mut cx_c = Context::from_waker(&c_waker);
+    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
+
+    guard.commit();
+    assert_eq!(b_wakes.count(), 1, "B holds the reservation");
+
+    // Pressure arrives between the wake and the poll.
+    node.note_memory_kb(128);
+    assert!(
+        node.stats().memory_pressure,
+        "128 KiB over the 64 KiB hard limit"
+    );
+
+    match b.as_mut().poll(&mut cx_b) {
+        Poll::Ready(Err(EnterError::MemoryPressure)) => {}
+        Poll::Ready(Err(err)) => panic!("B must be refused with MemoryPressure, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("a draining node must admit nothing"),
+        Poll::Pending => panic!("B holds the reservation: it must not re-park"),
+    }
+
+    assert_eq!(c_wakes.count(), 1, "the baton passed to C");
+    assert!(
+        !node.bulkhead_has_room(),
+        "the slot is RESERVED for C now: a returned permit is not a lost one"
+    );
+
+    match c.as_mut().poll(&mut cx_c) {
+        Poll::Ready(Err(EnterError::MemoryPressure)) => {}
+        Poll::Ready(Err(err)) => panic!("C must be refused with MemoryPressure, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("a draining node must admit nothing"),
+        Poll::Pending => panic!("C must not re-park"),
+    }
+    assert!(
+        node.bulkhead_has_room(),
+        "the slot came home: no reservation leaked"
+    );
+}
+
+/// And the third refusal: the LEASE expires while the granted waiter is
+/// waiting for its turn. The TTL clock started at the FIRST park, so a
+/// waiter that waited too long is refused -- and its reservation must
+/// still come back.
+#[test]
+fn a_granted_waiter_whose_lease_expired_gives_the_slot_back() {
+    let node = SnubberNode::builder("fair/ttl")
+        .max_in_flight(1)
+        .queue_capacity(4)
+        .task_ttl(core::time::Duration::from_millis(1))
+        .build();
+    let guard = node.enter(1, 1, || {}).expect("slot 1");
+
+    let (b_wakes, b_waker) = CountingWake::new();
+    let mut cx_b = Context::from_waker(&b_waker);
+    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
+
+    let (c_wakes, c_waker) = CountingWake::new();
+    let mut cx_c = Context::from_waker(&c_waker);
+    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
+
+    guard.commit();
+    assert_eq!(b_wakes.count(), 1, "B holds the reservation");
+
+    // The lease expires while B waits for its turn.
+    std::thread::sleep(core::time::Duration::from_millis(30));
+
+    match b.as_mut().poll(&mut cx_b) {
+        Poll::Ready(Err(EnterError::QueueTtlExpired)) => {}
+        Poll::Ready(Err(err)) => panic!("B must be refused with QueueTtlExpired, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("an expired lease must not admit"),
+        Poll::Pending => panic!("B holds the reservation: it must not re-park"),
+    }
+
+    assert_eq!(c_wakes.count(), 1, "the baton passed to C");
+    assert!(
+        !node.bulkhead_has_room(),
+        "the slot is RESERVED for C now: a returned permit is not a lost one"
+    );
+
+    match c.as_mut().poll(&mut cx_c) {
+        Poll::Ready(Err(EnterError::QueueTtlExpired)) => {}
+        Poll::Ready(Err(err)) => panic!("C must be refused with QueueTtlExpired, got {err:?}"),
+        Poll::Ready(Ok(_)) => panic!("an expired lease must not admit"),
+        Poll::Pending => panic!("C must not re-park"),
+    }
+    assert!(
+        node.bulkhead_has_room(),
+        "the slot came home: no reservation leaked"
+    );
+}
