@@ -1088,7 +1088,7 @@ impl SnubberNodeBuilder {
         // The lock-free admission book: ONE book, three owners (the node
         // handle, the ledger, and the books inside it). It is the single
         // source of truth for the occupancy.
-        let admission = Arc::new(AdmissionBook::new());
+        let admission = Arc::new(AdmissionBook::new(self.failure_window));
         SnubberNode {
             admission: Arc::clone(&admission),
             // Passthrough law sealed OUTSIDE the mutex: transit never locks.
@@ -1111,6 +1111,10 @@ impl SnubberNodeBuilder {
             envelope: self.envelope,
             inner: Arc::new(NodeLedger {
                 rollback: RollbackMirror::new(rollback_body_slots(self.max_in_flight)),
+                // F39: the SAME book the books hold -- one allocation, two
+                // handles. The ledger's handle exists so a guard can reach
+                // the book WITHOUT the mutex (a lock-free settle).
+                admission: Arc::clone(&admission),
                 books: Mutex::new(NodeInner {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
@@ -1148,8 +1152,6 @@ impl SnubberNodeBuilder {
                     waiters: VecDeque::new(),
                     admission: Arc::clone(&admission),
                     preempt_policy: self.preempt_policy,
-                    preempt_requested: false,
-                    consecutive_failures: 0,
                     window_outcomes: 0,
                     window_failures: 0,
                     half_open_probe: false,
@@ -1286,6 +1288,35 @@ struct AdmissionBook {
     lanes: [AtomicU32; Priority::COUNT],
     /// Guards armed: the conservation column (`total_started`).
     total_started: AtomicU64,
+    /// Success settles: the `committed` column.
+    ///
+    /// F39: it lives HERE, not in the mutex-held stats card, so the
+    /// success settle books it WITHOUT the node mutex. One book, one
+    /// truth -- a second copy under the mutex would be the F1 trap (two
+    /// counters that must agree).
+    committed: AtomicU64,
+    /// The failure streak (`consecutive_failures`).
+    ///
+    /// F39: the lock-free success settle RESETS the streak, so the
+    /// streak has to be atomic too. A failure and a success racing on
+    /// it are ordered by the atomic RMW order -- a total order, not the
+    /// mutex's, and the streak is a heuristic either way.
+    streak: AtomicU32,
+    /// Parked async waiters (the queue depth).
+    ///
+    /// The lock-free settle reads it to decide whether it must take the
+    /// mutex for the hand-off. The QUEUE itself stays mutex-protected:
+    /// the counter is the depth gauge, the deque is the queue.
+    waiters_pending: AtomicUsize,
+    /// The cooperative preempt request (Phase 1): set by a `Critical`
+    /// admission that found pure-`Background` occupancy, cleared when
+    /// a victim settles. A flag, not a book -- the lock-free settle
+    /// clears it when the node drains.
+    preempt_requested: AtomicBool,
+    /// The windowed-batch breaker's window size (immutable). `0` = the
+    /// window is DISARMED, and the success settle stays lock-free: an
+    /// armed window has to CLOSE a batch under the mutex.
+    failure_window: u32,
 }
 
 /// Compare-exchange loop over one counter cell.
@@ -1306,12 +1337,128 @@ fn update_cell(cell: &AtomicU32, f: impl Fn(u32) -> Option<u32>) {
 
 impl AdmissionBook {
     /// A fresh book: no slots, no guards, breaker Closed.
-    fn new() -> Self {
+    fn new(failure_window: u32) -> Self {
         Self {
             word: AtomicU64::new(breaker_code(BreakerState::Closed) as u64),
             lanes: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             total_started: AtomicU64::new(0),
+            committed: AtomicU64::new(0),
+            streak: AtomicU32::new(0),
+            waiters_pending: AtomicUsize::new(0),
+            preempt_requested: AtomicBool::new(false),
+            failure_window,
         }
+    }
+
+    /// Book a SUCCESS settle: the committed column + the streak reset.
+    ///
+    /// Lock-free by construction (F39): two atomic RMWs, no mutex, no
+    /// allocation, no `format!`. The streak reset is a `store`, not an
+    /// RMW -- a success wipes the streak, whatever it was.
+    fn book_commit(&self) {
+        self.committed.fetch_add(1, Ordering::Relaxed);
+        self.streak.store(0, Ordering::Release);
+    }
+
+    /// The committed column (success settles).
+    fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Relaxed)
+    }
+
+    /// The failure streak.
+    fn streak(&self) -> u32 {
+        self.streak.load(Ordering::Acquire)
+    }
+
+    /// Add ONE failure to the streak (saturating -- a streak that wraps
+    /// would RESET it, and a reset streak forgets the failures).
+    fn streak_add(&self) -> u32 {
+        let mut cur = self.streak.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(1);
+            match self
+                .streak
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Wipe the streak (a success).
+    fn streak_reset(&self) {
+        self.streak.store(0, Ordering::Release);
+    }
+
+    /// Parked async waiters.
+    fn waiters_pending(&self) -> usize {
+        self.waiters_pending.load(Ordering::Acquire)
+    }
+
+    /// Announce a park intent.
+    ///
+    /// F39 HANDSHAKE: the settle RELEASES the slot and only THEN reads
+    /// the depth, so the announce and the settle's read must be mutually
+    /// visible. Otherwise a waiter can read "full", the settle can read
+    /// "no waiters", and the waiter parks with a free slot -- a LOST
+    /// WAKEUP. The SeqCst RMW plus the fence give the pair the store-load
+    /// ordering the argument needs: either the waiter sees the release,
+    /// or the settle sees the announce.
+    fn park_announce(&self) {
+        self.waiters_pending.fetch_add(1, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Withdraw an announced intent (the waiter admitted itself).
+    fn park_withdraw(&self) {
+        self.waiter_left();
+    }
+
+    /// The parked-waiter depth, read the way the settle needs it.
+    ///
+    /// The settle reads the depth AFTER it released the slot, so the read
+    /// carries a SeqCst fence: the release (a store) and this load must
+    /// not be reordered, or the handshake above breaks.
+    fn waiters_pending_fenced(&self) -> usize {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.waiters_pending.load(Ordering::SeqCst)
+    }
+
+    /// A waiter left the queue (granted, evicted or cancelled).
+    fn waiter_left(&self) {
+        // A CAS loop, not `fetch_sub`: a wrapped counter would read as
+        // "billions of waiters" and every settle would take the mutex.
+        let mut cur = self.waiters_pending.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return;
+            }
+            match self.waiters_pending.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// The cooperative preempt request (Phase 1).
+    fn preempt_requested(&self) -> bool {
+        self.preempt_requested.load(Ordering::Acquire)
+    }
+
+    /// Arm / clear the cooperative preempt request.
+    fn set_preempt_requested(&self, value: bool) {
+        self.preempt_requested.store(value, Ordering::Release);
+    }
+
+    /// The windowed-batch breaker's window size (`0` = disarmed).
+    fn failure_window(&self) -> u32 {
+        self.failure_window
     }
 
     /// The breaker position, read lock-free.
@@ -1519,6 +1666,42 @@ impl AdmissionBook {
     }
 }
 
+/// The park handshake (F39).
+///
+/// It owns the ANNOUNCED intent: the drop withdraws it, unless the waiter
+/// really parks -- then the announce IS the queued depth and the guard
+/// disarms. The announcement happens BEFORE the waiter re-reads the
+/// occupancy, because the settle releases the slot outside the lock: the
+/// settle must see an announced waiter (and hand the slot over) or the
+/// waiter must see the released slot (and admit itself). One of the two
+/// has to happen, or a parked waiter waits for a wake that never comes.
+struct ParkAnnounce {
+    book: Arc<AdmissionBook>,
+    armed: bool,
+}
+
+impl ParkAnnounce {
+    /// Announce the intent to park: the depth gauge moves BEFORE the
+    /// occupancy re-read, with the fence the handshake needs.
+    fn arm(book: Arc<AdmissionBook>) -> Self {
+        book.park_announce();
+        Self { book, armed: true }
+    }
+
+    /// The waiter parked: the announce is now the queued depth.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ParkAnnounce {
+    fn drop(&mut self) {
+        if self.armed {
+            self.book.park_withdraw();
+        }
+    }
+}
+
 struct NodeInner {
     name: NodeName,
     max_in_flight: usize,
@@ -1578,13 +1761,11 @@ struct NodeInner {
     /// Who counts as a victim when a senior admission knocks. Immutable
     /// after `build()`; `BackgroundOnly` keeps the Phase 1 law.
     preempt_policy: PreemptPolicy,
-    /// Cooperative preempt request (Phase 1): set by a `Critical`
-    /// admission that found pure-`Background` occupancy, cleared when a
-    /// victim settles (`commit`/`abort`/drop) or a `Critical` is admitted.
-    /// The node never forces — victims observe it via their own
+    /// The cooperative preempt request (Phase 1) and the failure streak
+    /// live in the LOCK-FREE book (F39), not here: the success settle
+    /// resets the streak and clears the request without the mutex. The
+    /// node never forces — victims observe the request via their own
     /// `TaskConduit` (`Directive::Preempted`) and yield themselves (R5).
-    preempt_requested: bool,
-    consecutive_failures: u32,
     window_outcomes: u64,
     window_failures: u64,
     /// The breaker position lives in the admission book (the high half of
@@ -2353,6 +2534,14 @@ impl RollbackMirror {
 struct NodeLedger {
     books: Mutex<NodeInner>,
     rollback: RollbackMirror,
+    /// THE lock-free book, behind the SAME `Arc` the books hold.
+    ///
+    /// F39: the guard reaches the book through this handle, so a settle
+    /// can book WITHOUT the node mutex -- and without growing the guard
+    /// (it already carries this `Arc`). One book, TWO HANDLES -- never
+    /// two books (F1): the ledger's handle and `NodeInner`'s point at
+    /// the same allocation.
+    admission: Arc<AdmissionBook>,
 }
 
 // Ledger whose rollback body is running on THIS thread (`0` = none).
@@ -2740,7 +2929,7 @@ impl SnubberNode {
     /// FIFO depth of parked `enter_async` waiters (diagnostics, tests).
     #[must_use]
     pub fn waiter_len(&self) -> usize {
-        self.lock().waiters.len()
+        self.admission.waiters_pending()
     }
 
     /// Configured payload budget in bytes (0 = unlimited).
@@ -2757,7 +2946,7 @@ impl SnubberNode {
     /// that time is reported by `TrackedGuard::queue_wait_ms` instead.
     #[must_use]
     pub fn queue_depth(&self) -> usize {
-        self.lock().waiters.len()
+        self.admission.waiters_pending()
     }
 
     /// Hard ceiling for [`queue_depth`](Self::queue_depth)
@@ -2940,12 +3129,16 @@ impl SnubberNode {
             s.memory_soft_kb = inner.memory.soft_kb();
             s.memory_hard_kb = inner.memory.hard_kb();
             s.memory_pressure = inner.memory_pressure.load(Ordering::Relaxed);
-            s.queue_depth = inner.waiters.len() as u64;
+            s.queue_depth = self.admission.waiters_pending() as u64;
             s.queue_capacity = inner.queue_limit as u64;
             s
         };
         // Columns filled lock-free, outside the mutex.
         stats.total_started = self.admission.total_started();
+        // F39: the committed column and the breaker position live in the
+        // lock-free book -- the stats card keeps NO second copy.
+        stats.committed = self.admission.committed();
+        stats.breaker_state = self.admission.breaker();
         stats.passthrough_admissions = self.passthrough_admissions.load(Ordering::Relaxed);
         stats.memory_rejections = self.memory_rejections.load(Ordering::Relaxed);
         stats
@@ -3395,7 +3588,7 @@ impl SnubberNode {
         // truth: `FaultKind::is_catastrophic` (catastrophic vs shedding).
         let feeds_streak = kind.is_catastrophic() && !matches!(kind, FaultKind::ImplicitDrop);
         if feeds_streak {
-            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+            inner.admission.streak_add();
             // Same single entry point as the guard settle paths: Closed ->
             // HalfOpen counts the trip; Open re-arms the probe so a
             // report-fed streak recovers exactly like an implicit-drop
@@ -3513,7 +3706,7 @@ impl SnubberNode {
     /// points they CAN reach — the node never forces (R5).
     #[must_use]
     pub fn preempt_requested(&self) -> bool {
-        self.lock().preempt_requested
+        self.admission.preempt_requested()
     }
 
     /// Live priority histogram: armed guards per lane
@@ -3553,10 +3746,10 @@ impl SnubberNode {
         if !preempt_victims(&inner, Priority::Critical) {
             return false;
         }
-        if inner.preempt_requested {
+        if inner.admission.preempt_requested() {
             return true;
         }
-        inner.preempt_requested = true;
+        inner.admission.set_preempt_requested(true);
         let detail = match inner.preempt_policy {
             PreemptPolicy::BackgroundOnly => "critical over background",
             PreemptPolicy::StrictSenior => "strictly senior over junior lanes",
@@ -4674,8 +4867,8 @@ impl SnubberNode {
         // `Background` occupancy; equal-or-senior lanes never preempt
         // (no inversion). The node never waits holding the lock.
         if inner.admission.in_flight() >= inner.max_in_flight {
-            if !inner.preempt_requested && preempt_victims(&inner, priority) {
-                inner.preempt_requested = true;
+            if !inner.admission.preempt_requested() && preempt_victims(&inner, priority) {
+                inner.admission.set_preempt_requested(true);
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::Preempted, 7);
                 drop(inner);
                 let record = FaultRecord {
@@ -4999,7 +5192,7 @@ impl SnubberNode {
         }
         inner.admission.commit(lane);
         if priority == Priority::Critical {
-            inner.preempt_requested = false;
+            inner.admission.set_preempt_requested(false);
         }
         let was_half_open =
             inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
@@ -5075,8 +5268,7 @@ impl SnubberNode {
         let mut inner = self.lock();
         inner.admission.set_breaker(BreakerState::Closed);
         inner.half_open_probe = false;
-        inner.consecutive_failures = 0;
-        inner.stats.breaker_state = BreakerState::Closed;
+        inner.admission.streak_reset();
     }
 
     /// Success settlement for the erased admissions
@@ -5090,16 +5282,16 @@ impl SnubberNode {
     /// outside it — exactly one release per transaction, as on the sync path.
     #[cfg(feature = "alloc")]
     fn settle_erased_commit(&self, was_probe: bool, held_lane: Option<usize>) {
-        let waker = {
+        let book = Arc::clone(&self.admission);
+        let waker = if was_probe || book.failure_window() > 0 {
             let mut inner = self.lock();
-            inner.stats.committed = inner.stats.committed.saturating_add(1);
+            book.book_commit();
             note_outcome(&mut inner, false);
             inner.stats.window_outcomes = inner.window_outcomes;
             inner.stats.window_failures = inner.window_failures;
             if was_probe {
                 inner.half_open_probe = false;
-                inner.admission.set_breaker(BreakerState::Closed);
-                inner.stats.breaker_state = BreakerState::Closed;
+                book.set_breaker(BreakerState::Closed);
             }
             let waker = match held_lane {
                 Some(lane) => {
@@ -5112,6 +5304,23 @@ impl SnubberNode {
             // waker is foreign code.
             drop(inner);
             waker
+        } else {
+            // LOCK-FREE SETTLE (F39): the erased success settle too.
+            if let Some(lane) = held_lane {
+                book.release(lane);
+                if book.in_flight() == 0 {
+                    book.set_preempt_requested(false);
+                }
+            }
+            book.book_commit();
+            if book.waiters_pending_fenced() > 0 {
+                let mut inner = self.lock();
+                let waker = hand_off_slot(&mut inner);
+                drop(inner);
+                waker
+            } else {
+                None
+            }
         };
         if let Some(w) = waker {
             w.wake();
@@ -5133,7 +5342,6 @@ impl SnubberNode {
             if was_probe {
                 inner.half_open_probe = false;
                 inner.admission.set_breaker(BreakerState::Open);
-                inner.stats.breaker_state = BreakerState::Open;
             }
             let waker = match held_lane {
                 Some(lane) => {
@@ -5431,7 +5639,31 @@ impl SnubberNode {
         let granted = prior_state.is_some_and(|state| state.is_granted());
 
         // 3. Bulkhead: if full, park the waker and return Pending WITHOUT consuming rollback!
+        //
+        // F39 HANDSHAKE: the settle releases the slot OUTSIDE the lock, so
+        // a waiter that decides to park must ANNOUNCE itself BEFORE it
+        // re-reads the occupancy. The settle releases, THEN reads the depth;
+        // the waiter announces, THEN reads the occupancy. With the fences
+        // in `park_announce` / `waiters_pending_fenced` the two orders force
+        // one of the two to see the other: either this waiter sees the freed
+        // slot and admits ITSELF, or the settle sees the announced waiter
+        // and hands the slot over. Without the announce the settle could
+        // read an empty depth between this waiter's occupancy read and its
+        // push -- a parked waiter with a free slot and nobody left to wake
+        // it (a lost wakeup).
+        let mut announce: Option<ParkAnnounce> = None;
         if !granted && inner.admission.in_flight() >= inner.max_in_flight {
+            let armed = ParkAnnounce::arm(Arc::clone(&inner.admission));
+            if inner.admission.in_flight() >= inner.max_in_flight {
+                // Still full: the waiter really parks, and the announce
+                // becomes the queued depth.
+                announce = Some(armed);
+            }
+            // else: the slot came home while we were deciding. `armed`
+            // drops here and withdraws the announce; the admission below
+            // continues and claims the slot itself.
+        }
+        if let Some(mut announce) = announce {
             if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -5492,6 +5724,7 @@ impl SnubberNode {
                     // an honest `QueueFull` instead of hanging as a
                     // zombie. Wake happens OUTSIDE the lock (PHASE B).
                     if let Some(old) = inner.waiters.pop_front() {
+                        inner.admission.waiter_left();
                         old.state.evict();
                         evicted_waker = Some(old.waker);
                     }
@@ -5528,6 +5761,11 @@ impl SnubberNode {
             *parked_out = Some(Arc::clone(&state));
             *enqueued_at_ms = Some(now);
             inner.waiters.push_back(ParkedWaiter { waker, state });
+            // The depth gauge is atomic: the lock-free settle reads it to
+            // decide whether it must take the mutex for the hand-off. The
+            // announce already moved it (the F39 handshake), and the waiter
+            // is now IN the queue -- so the announce IS the depth.
+            announce.disarm();
             // Telemetry parity with the sync EvictOldest arm: the eviction
             // goes through `record_locked` + the per-kind policy, so a
             // user's `.policy(EvictedOldest, ..)` fires on the async path
@@ -5760,6 +5998,9 @@ impl SnubberNode {
                     .iter()
                     .position(|w| Arc::ptr_eq(&w.state, state))
                     .and_then(|idx| inner.waiters.remove(idx));
+                if removed.is_some() {
+                    inner.admission.waiter_left();
+                }
                 // A genuinely free slot goes to the next waiter — as a
                 // RESERVATION, so a fresh arrival cannot barge in front
                 // of it either.
@@ -5847,7 +6088,7 @@ impl SnubberNode {
         let s = &inner.stats;
         SnubberStats {
             total_started: inner.admission.total_started(),
-            committed: s.committed,
+            committed: inner.admission.committed(),
             explicit_aborts: s.explicit_aborts,
             poisoned_rejected: s.poisoned_rejected,
             implicit_drops: s.implicit_drops,
@@ -5857,7 +6098,7 @@ impl SnubberNode {
             preempted: s.preempted,
             breaker_rejections: s.breaker_rejections,
             breaker_trips: s.breaker_trips,
-            breaker_state: s.breaker_state,
+            breaker_state: inner.admission.breaker(),
             timeouts_fired: s.timeouts_fired,
             deadlock_suspected: s.deadlock_suspected,
             pulse_stalls: s.pulse_stalls,
@@ -5879,7 +6120,7 @@ impl SnubberNode {
             memory_hard_kb: s.memory_hard_kb,
             memory_rejections: s.memory_rejections,
             memory_pressure: s.memory_pressure,
-            queue_depth: inner.waiters.len() as u64,
+            queue_depth: inner.admission.waiters_pending() as u64,
             queue_capacity: inner.queue_limit as u64,
             last_fault: None,
             reported: s.reported,
@@ -6063,7 +6304,6 @@ impl SnubberNode {
                     {
                         inner.admission.set_breaker(BreakerState::Open);
                         inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
-                        inner.stats.breaker_state = BreakerState::Open;
                     }
                     None
                 }
@@ -6315,7 +6555,7 @@ fn release_slot_inner(inner: &mut NodeInner, lane: usize) {
     // exceed the aggregate at any instant.
     inner.admission.release(lane);
     if inner.admission.in_flight() == 0 {
-        inner.preempt_requested = false;
+        inner.admission.set_preempt_requested(false);
     }
 }
 
@@ -6354,6 +6594,7 @@ fn hand_off_slot(inner: &mut NodeInner) -> Option<core::task::Waker> {
         inner.admission.undo_reserve();
         return None;
     };
+    inner.admission.waiter_left();
     waiter.state.grant();
     Some(waiter.waker)
 }
@@ -6643,7 +6884,7 @@ fn to_us(ns: u64) -> u32 {
 /// probe and inflate `breaker_trips`. Caller holds the node lock.
 fn streak_trip_locked(inner: &mut NodeInner) {
     let trips = inner.trip_after_failures;
-    if trips == 0 || inner.consecutive_failures < trips {
+    if trips == 0 || inner.admission.streak() < trips {
         return;
     }
     match inner.admission.breaker() {
@@ -6651,12 +6892,10 @@ fn streak_trip_locked(inner: &mut NodeInner) {
             inner.admission.set_breaker(BreakerState::HalfOpen);
             inner.half_open_probe = false;
             inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
-            inner.stats.breaker_state = BreakerState::HalfOpen;
         }
         BreakerState::Open => {
             inner.admission.set_breaker(BreakerState::HalfOpen);
             inner.half_open_probe = false;
-            inner.stats.breaker_state = BreakerState::HalfOpen;
         }
         BreakerState::HalfOpen => {}
     }
@@ -6852,16 +7091,15 @@ fn note_outcome(inner: &mut NodeInner, failed: bool) {
                 inner.admission.set_breaker(BreakerState::HalfOpen);
                 inner.half_open_probe = false;
                 inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
-                inner.stats.breaker_state = BreakerState::HalfOpen;
             }
             inner.window_outcomes = 0;
             inner.window_failures = 0;
         }
     }
     if failed {
-        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+        inner.admission.streak_add();
     } else {
-        inner.consecutive_failures = 0;
+        inner.admission.streak_reset();
     }
 }
 
@@ -7286,22 +7524,50 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let is_probe = self.is_probe;
         let lane = (self.priority.code() as usize).min(Priority::MAX_INDEX);
         self.release_profile();
-        let waker = {
+        // F39: the SUCCESS settle takes NO mutex. The slot, the committed
+        // column and the streak live in the lock-free book; the node mutex
+        // is touched ONLY when a parked waiter has to be handed the freed
+        // slot -- the hand-off is a QUEUE operation, and the queue is
+        // mutex-protected.
+        let book = Arc::clone(&node.admission);
+        let waker = if is_probe || book.failure_window() > 0 {
+            // A probe closes the breaker, and an armed window has to
+            // CLOSE a batch: both are locked paths.
             let mut inner = lock_ledger(&node);
-            inner.stats.committed = inner.stats.committed.saturating_add(1);
+            book.book_commit();
             note_outcome(&mut inner, false);
             inner.stats.window_outcomes = inner.window_outcomes;
             inner.stats.window_failures = inner.window_failures;
             if is_probe {
-                inner.admission.set_breaker(BreakerState::Closed);
+                book.set_breaker(BreakerState::Closed);
                 inner.half_open_probe = false;
-                inner.stats.breaker_state = BreakerState::Closed;
             }
             release_slot_inner(&mut inner, lane);
             let waker = hand_off_slot(&mut inner);
             // The node lock is released BEFORE the wake (PHASE B).
             drop(inner);
             waker
+        } else {
+            // LOCK-FREE SETTLE (F39): release the slot, book the outcome, clear
+            // the preempt request if the node drained. Three atomic RMWs,
+            // no mutex, no allocation.
+            book.release(lane);
+            book.book_commit();
+            if book.in_flight() == 0 {
+                book.set_preempt_requested(false);
+            }
+            // The hand-off needs the queue: take the mutex ONLY when a
+            // waiter is actually parked. A waiter that parks right after
+            // this check finds the free slot under the lock and admits
+            // itself -- no park, no lost wakeup.
+            if book.waiters_pending_fenced() > 0 {
+                let mut inner = lock_ledger(&node);
+                let waker = hand_off_slot(&mut inner);
+                drop(inner);
+                waker
+            } else {
+                None
+            }
         };
         if let Some(w) = waker {
             w.wake();
@@ -7379,7 +7645,6 @@ impl<F: FnOnce()> TrackedGuard<F> {
         if self.is_probe {
             inner.admission.set_breaker(BreakerState::Open);
             inner.half_open_probe = false;
-            inner.stats.breaker_state = BreakerState::Open;
         }
         inner.timeouts_fired = inner.timeouts_fired.saturating_add(1);
         // `reported[Timeout]` is bumped by `record_locked` below (the code-0
@@ -7493,7 +7758,6 @@ impl<F: FnOnce()> TrackedGuard<F> {
             if is_probe {
                 inner.admission.set_breaker(BreakerState::Open);
                 inner.half_open_probe = false;
-                inner.stats.breaker_state = BreakerState::Open;
             }
             // The freed slot travels WITH the woken waiter (a RESERVATION),
             // exactly as on the commit path (F34).
@@ -7550,7 +7814,6 @@ impl<F: FnOnce()> TrackedGuard<F> {
         if self.is_probe {
             inner.admission.set_breaker(BreakerState::Open);
             inner.half_open_probe = false;
-            inner.stats.breaker_state = BreakerState::Open;
         }
         let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::ImplicitDrop, 0);
         let waker = hand_off_slot(&mut inner);

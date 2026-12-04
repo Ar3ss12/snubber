@@ -109,11 +109,18 @@ fn plain_guard_returns_zeroed_profile() {
 
 #[test]
 fn sync_parking_lands_in_dwell() {
+    // The AdaptiveBlock ceiling is a WALL-CLOCK budget. Miri interprets
+    // every thread on one host core, so the releaser's commit costs far
+    // more wall time than it does natively and the 20 ms budget expires
+    // before the slot comes home -- the caller is then refused with
+    // `BulkheadFull`, which is the Miri law's case: SCALE the budget,
+    // never read the refusal as a regression.
+    const MAX_WAIT_MS: u64 = if cfg!(miri) { 2_000 } else { 20 };
     let node = Arc::new(
         snubber::SnubberNode::builder("prof_dwell")
             .max_in_flight(1)
             .backpressure(BackpressurePolicy::AdaptiveBlock {
-                max_wait_ms: 20,
+                max_wait_ms: MAX_WAIT_MS,
                 shed_deeper_than: None,
             })
             .build(),

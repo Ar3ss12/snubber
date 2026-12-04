@@ -1,0 +1,361 @@
+//! The lock-free SETTLE (F39).
+//!
+//! LAW: a SUCCESSFUL settle takes NO node mutex. The slot, the committed
+//! column and the failure streak live in the ONE atomic book, so the
+//! settle is three atomic RMWs. The mutex is reached only when a parked
+//! waiter has to be handed the freed slot -- the hand-off is a QUEUE
+//! operation, and the queue is mutex-protected.
+//!
+//! The fault settles (abort, timeout, implicit drop) still book their
+//! record under the mutex: a `FaultRecord` owns a `String`, and an
+//! allocation under a lock is the poison path this crate refuses.
+//!
+//! The tripwires are deliberately two-sided:
+//! * a SOURCE gate proves the success settle never locks;
+//! * the COUNTERS prove the books stay exact under contention.
+//!
+//! NOT in the Miri lane: the source gate reads the crate's own sources,
+//! and Miri interprets every byte it reads.
+
+use snubber::{FaultKind, SnubberNode};
+use std::fs;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const THREADS: usize = 8;
+const PER_THREAD: usize = 250;
+
+/// The committed column is exact under contention: every commit books
+/// ONE, and the settle books it without the mutex.
+#[test]
+fn the_committed_column_is_exact_under_contention() {
+    let node = SnubberNode::builder("settle/committed")
+        .max_in_flight(64)
+        .queue_limit(4096)
+        .build();
+    let attempts = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..THREADS {
+        let node = node.clone();
+        let attempts = Arc::clone(&attempts);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..PER_THREAD {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                let guard = node.enter_auto(|| {}).expect("admitted");
+                guard.commit();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker");
+    }
+    let s = node.stats();
+    let expected = (THREADS * PER_THREAD) as u64;
+    assert_eq!(s.committed, expected, "every commit booked the column");
+    assert_eq!(s.total_started, expected, "every guard armed");
+    assert_eq!(node.in_flight(), 0, "every slot came home");
+    assert_eq!(node.lane_in_flight(), [0, 0, 0], "the histogram came home");
+    assert_eq!(
+        s.poison_recoveries, 0,
+        "the settle never poisons the ledger"
+    );
+}
+
+/// The failure streak is part of the book now: a SUCCESS resets it
+/// without the mutex, so a fail-ok-fail never reaches the trip
+/// threshold. The streak is a heuristic; the trip is the verdict.
+#[test]
+fn a_success_resets_the_failure_streak() {
+    let node = SnubberNode::builder("settle/streak")
+        .trip_after_failures(2)
+        // The Panic POLICY must not trip the breaker here: this test is
+        // about the STREAK, and the default Panic policy opens the
+        // breaker on the FIRST report (F2).
+        .policy(
+            FaultKind::Panic,
+            snubber::FaultPolicy::arm(
+                snubber::FaultAction::DiscardSilently,
+                snubber::LogLevel::Warn,
+                "panic",
+                "panic_total",
+            ),
+        )
+        .build();
+    node.report(FaultKind::Panic, 1, 1);
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::Closed,
+        "one failure is not a trip"
+    );
+    {
+        let guard = node.enter_auto(|| {}).expect("admitted");
+        guard.commit();
+    }
+    node.report(FaultKind::Panic, 2, 2);
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::Closed,
+        "the success between the failures reset the streak"
+    );
+    node.report(FaultKind::Panic, 3, 3);
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::HalfOpen,
+        "two CONSECUTIVE failures trip the breaker"
+    );
+}
+
+/// An armed window (the windowed-batch breaker) needs to CLOSE a batch,
+/// so its settles stay on the locked path -- and the window must still
+/// observe the successes.
+#[test]
+fn an_armed_window_still_observes_the_successes() {
+    let node = SnubberNode::builder("settle/window")
+        .failure_rate(10, 50)
+        .build();
+    for i in 0..3u64 {
+        let guard = node.enter_auto(|| {}).expect("admitted");
+        guard.commit();
+        assert_eq!(node.stats().window_outcomes, i + 1, "the window saw it");
+    }
+    assert_eq!(node.stats().window_failures, 0, "no failures in the window");
+}
+
+/// The hand-off: a parked waiter must still receive the freed slot.
+/// The settle sees the waiter, takes the mutex for the queue and hands
+/// the permit over -- the slot travels WITH the waiter.
+#[test]
+fn a_parked_waiter_still_receives_the_freed_slot() {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct CountingWake(AtomicU64);
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let node = SnubberNode::builder("settle/handoff")
+        .max_in_flight(1)
+        .queue_capacity(4)
+        .build();
+    let guard = node.enter_auto(|| {}).expect("slot 1");
+
+    let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut parked = Box::pin(node.enter_async(2, 2, || {}));
+    assert!(
+        parked.as_mut().poll(&mut cx).is_pending(),
+        "the waiter parks"
+    );
+    assert_eq!(node.queue_depth(), 1, "the waiter is in the queue");
+
+    // The lock-free settle: the slot comes home and the queue gets it.
+    guard.commit();
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "the settle handed the slot to the parked waiter"
+    );
+    assert_eq!(node.queue_depth(), 0, "the waiter left the queue");
+    let admitted = match parked.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(guard)) => guard,
+        Poll::Ready(Err(err)) => panic!("the waiter must be admitted, got {err:?}"),
+        Poll::Pending => panic!("the waiter must be admitted, got Pending"),
+    };
+    admitted.commit();
+    assert_eq!(node.in_flight(), 0, "every slot came home");
+}
+
+/// The handshake in BEHAVIOUR: a waiter that parks WHILE a settle frees
+/// the slot is always woken. The settle releases the slot outside the
+/// lock, so the release and the settle's depth read must not both land
+/// outside the waiter's view of the occupancy -- otherwise the waiter
+/// parks with a free slot and nobody is left to wake it.
+///
+/// The race window is narrow (the settle must read the depth inside the
+/// waiter's park window), so the test hammers it: many rounds, and a
+/// BOUNDED wait, so a lost wakeup FAILS instead of hanging the suite.
+#[test]
+fn a_waiter_that_parks_during_a_settle_is_always_woken() {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct CountingWake(AtomicU64);
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const ROUNDS: usize = 400;
+    for round in 0..ROUNDS {
+        let node = SnubberNode::builder("settle/handshake")
+            .max_in_flight(1)
+            .queue_capacity(8)
+            .build();
+        let holder = node.enter_auto(|| {}).expect("slot 1");
+
+        let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let mut parked = Box::pin(node.enter_async(2, 2, || {}));
+
+        // The settle runs CONCURRENTLY with the park: the release and the
+        // depth read race the waiter's own occupancy read. The releaser
+        // is already spinning when the signal fires, so its commit lands
+        // INSIDE the poll -- the delay sweeps the poll's length, so some
+        // round lands in the window between the waiter's occupancy read
+        // and its push, which is the only place the race lives.
+        let signal = Arc::new(AtomicU64::new(0));
+        let releaser_signal = Arc::clone(&signal);
+        let delay_us = (round % 12) as u64;
+        let releaser = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while releaser_signal.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the releaser never saw the signal"
+                );
+                std::thread::yield_now();
+            }
+            if delay_us > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay_us));
+            }
+            holder.commit();
+        });
+        signal.store(1, Ordering::SeqCst);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut admitted = false;
+        while std::time::Instant::now() < deadline {
+            match parked.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(guard)) => {
+                    guard.commit();
+                    admitted = true;
+                    break;
+                }
+                Poll::Ready(Err(err)) => {
+                    panic!("round {round}: the waiter was refused, got {err:?}")
+                }
+                Poll::Pending => {}
+            }
+            if wakes.0.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+        }
+        releaser.join().expect("releaser");
+        assert!(
+            admitted,
+            "round {round}: the parked waiter was never woken -- a lost wakeup"
+        );
+        assert_eq!(node.in_flight(), 0, "round {round}: every slot came home");
+    }
+}
+
+/// SOURCE GATE: the park handshake (F39).
+///
+/// The settle releases the slot OUTSIDE the lock, so a waiter that
+/// decides to park must ANNOUNCE itself before it re-reads the occupancy.
+/// Without the announce the settle can read an empty depth between the
+/// waiter's occupancy read and its push: the waiter parks with a free
+/// slot, and nobody is left to wake it.
+#[test]
+fn the_park_handshake_announces_before_the_occupancy_re_read() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+
+    // 1. The waiter ANNOUNCES before it re-reads the occupancy. The
+    //    announce line must exist, and NO occupancy read may sit between
+    //    the bulkhead branch and it: a read there would decide to park
+    //    before the announce, and the settle could miss the waiter.
+    const BRANCH: &str = "if !granted && inner.admission.in_flight() >= inner.max_in_flight {";
+    const ARM_LINE: &str = "let armed = ParkAnnounce::arm(Arc::clone(&inner.admission));";
+    let branch_at = source.find(BRANCH).expect("the bulkhead branch is gone");
+    let arm_at = source.find(ARM_LINE).expect(
+        "the park announce is gone -- the waiter no longer announces itself before the re-read",
+    );
+    assert!(
+        branch_at < arm_at,
+        "TRIPWIRE FIRED: the announce must sit inside the bulkhead branch"
+    );
+    let between = &source[branch_at + BRANCH.len()..arm_at];
+    assert!(
+        !between.contains("in_flight() >= inner.max_in_flight"),
+        "TRIPWIRE FIRED: the announce must come BEFORE the occupancy re-read that \
+         decides to park -- a read in between re-opens the lost wakeup"
+    );
+
+    // 2. The settle reads the depth AFTER it released the slot.
+    let settle = source
+        .find("LOCK-FREE SETTLE (F39)")
+        .expect("the lock-free settle is gone");
+    let tail = &source[settle..];
+    let release = tail
+        .find("book.release(lane)")
+        .expect("the slot release is gone");
+    let depth = tail
+        .find("waiters_pending_fenced()")
+        .expect("the fenced depth read is gone -- the settle must fence its read");
+    assert!(
+        release < depth,
+        "TRIPWIRE FIRED: the settle must release the slot BEFORE it reads the depth"
+    );
+}
+
+/// SOURCE GATE: the success settle books the slot and the outcome in
+/// the BOOK, and reaches the mutex only through the waiter check. The
+/// gate cannot go vacuous -- it fails if the two lock-free settles
+/// disappear (the law would be silently gone).
+#[test]
+fn the_success_settle_books_before_it_considers_the_mutex() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let marker = "LOCK-FREE SETTLE (F39)";
+    let mut blocks = 0usize;
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find(marker) {
+        blocks += 1;
+        let tail = &rest[at..];
+        // The arm BEFORE the first lock: the books are already settled
+        // there, and the mutex is only REACHED if a waiter is parked.
+        let cut = tail
+            .find("lock_ledger")
+            .into_iter()
+            .chain(tail.find("self.lock()"))
+            .min()
+            .unwrap_or(tail.len());
+        let head = &tail[..cut];
+        assert!(
+            head.contains("book.release("),
+            "TRIPWIRE FIRED: the lock-free settle must release the slot in the book"
+        );
+        assert!(
+            head.contains("book.book_commit()"),
+            "TRIPWIRE FIRED: the lock-free settle must book the outcome in the book"
+        );
+        assert!(
+            head.contains("waiters_pending"),
+            "TRIPWIRE FIRED: the mutex may only be reached through the waiter check"
+        );
+        for forbidden in ["lock_ledger", "self.lock()", ".books.lock()"] {
+            assert!(
+                !head.contains(forbidden),
+                "TRIPWIRE FIRED: the lock-free settle mentions '{forbidden}' -- the \"
+                 success settle must not take the ledger lock"
+            );
+        }
+        rest = &rest[at + marker.len()..];
+    }
+    assert_eq!(
+        blocks, 2,
+        "the sync and the erased success settle must both exist"
+    );
+}

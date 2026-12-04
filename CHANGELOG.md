@@ -7,8 +7,8 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 ## 0.8.0 — unreleased
 
 The admission fast path is LOCK-FREE: a minted-coordinate admission claims
-its slot with one compare-exchange and never takes the node mutex (see
-Added). One library change, and it is a correctness fix: the rollback phase
+its slot with one compare-exchange and never takes the node mutex, and so
+does the SUCCESSFUL SETTLE (see Added). One library change, and it is a correctness fix: the rollback phase
 view is now PER BODY instead of per node (see Fixed). The pipe protocol is the
 second: every wire frame now carries a checksum, and the drain keeps a
 TABLE of armed transactions instead of one slot (see Fixed). The rest of
@@ -82,13 +82,42 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   read it as Closed. Everything else (a wire epoch, a rate limit,
   `EvictOldest`, a full bulkhead, an open breaker) falls through to the
   locked pipeline, which owns the refusal and its telemetry; the fast
-  path books no fault. The settle still books the outcome under the
-  mutex, so the sharding law stands: the ceiling is still PER NODE.
+  path books no fault. The SUCCESS settle is lock-free too: it releases
+  the slot, books the committed column and resets the failure streak with
+  three atomic RMWs, and takes the node mutex only to hand the freed slot
+  to a parked waiter or to close an armed window. The FAULT settles stay
+  under the mutex. The sharding law stands: the ceiling is still PER NODE.
   Tripwires: `tests/lock_free_admission.rs` (conservation and the
   ceiling under contention, an open breaker refusing the fast path, the
   fast and the locked path booking the same books, the async fast path,
   and a source gate that the fast path never takes the ledger lock),
   mutation-checked.
+- The SUCCESSFUL SETTLE is LOCK-FREE too. A successful `commit()` releases the
+  slot, books the `committed` column and resets the failure streak with
+  THREE atomic RMWs on the admission book -- the node mutex is never taken
+  unless the settle must hand the freed slot to a PARKED waiter (a queue
+  operation) or must close an ARMED windowed batch (the window is
+  mutex-held). The FAULT settles (abort, timeout, implicit drop) stay under
+  the mutex, because `FaultRecord` owns a `String` and an allocation under
+  the lock is the poisoned path. The committed column, the failure streak,
+  the parked-waiter depth and the preempt flag now live in the SAME atomic
+  book as the occupancy, and the stats card no longer keeps a second copy of
+  the breaker position: `stats()` reads it from the book. A waiter that
+  parks right after the settle finds the free slot under the lock and admits
+  itself, so the hand-off has no lost wakeup. Tripwires:
+  `tests/lock_free_settle.rs` (the committed column is exact under
+  contention, a success resets the failure streak, an armed window still
+  observes the successes, a parked waiter still receives the freed slot, and
+  a source gate that the success settle books before it considers the
+  mutex), mutation-checked.
+- The PARK HANDSHAKE that the lock-free settle needs: the slot is released
+  outside the mutex, so a waiter that decides to park now ANNOUNCES itself
+  before it re-reads the occupancy, and the settle reads the waiter depth
+  only after the release. The two orders are fenced, so the waiter and the
+  settle can no longer miss each other: the waiter either sees the freed
+  slot and admits itself, or the settle sees the announcement and hands the
+  slot over. Before the handshake a waiter could park with a free slot and
+  wait for a wake that never came.
 - `SnubberNode::in_flight()` — the live occupancy (armed guards plus
   outstanding reservations), read lock-free: the depth gauge for a
   dashboard, next to `lane_in_flight()`.

@@ -781,10 +781,28 @@ with ONE compare-exchange on a packed admission word — the live slot
 count and the breaker position share one `AtomicU64` — and the fast path
 never touches the mutex at all.
 
-The slow path, and the settle, still take it. The books, the fault
-telemetry, the waiter queue, the token bucket and the wire-epoch gate all
-live behind that one mutex, and a settle books the outcome in the same
-lock that releases the slot.
+**The SUCCESS settle is lock-free too.** A committed guard releases its
+slot, books the `committed` column and resets the failure streak in the
+SAME atomic book: three atomic RMWs, no mutex, no allocation. The node
+mutex is reached only when a parked waiter has to be handed the freed
+slot (the hand-off is a QUEUE operation, and the queue is
+mutex-protected) or when the node has an armed windowed-batch breaker (a
+window has to CLOSE a batch).
+
+**The fault settle still books under the lock.** An abort, a timeout and
+an implicit drop publish a `FaultRecord` — it owns a `String`, and an
+allocation under a lock is the poison path this crate refuses. The books,
+the fault telemetry, the waiter queue, the token bucket and the
+wire-epoch gate all live behind that one mutex.
+
+**The park handshake.** The slot is released OUTSIDE the mutex, so a
+waiter that decides to park cannot rely on the lock to serialize its
+decision against the settle. It ANNOUNCES itself first (one atomic
+counter plus a fence), and the settle reads that counter only AFTER the
+release. The two orders are fenced, so they cannot both miss each other:
+the waiter either sees the freed slot and admits itself, or the settle
+sees the announcement and hands the slot over. A parked waiter is always
+woken — no task waits for a wake that never comes.
 
 **Where the fast path applies.** Minted coordinates (`enter_auto`,
 `enter_async_auto`, the `auto` family), no rate limiter, no overbooking
@@ -794,17 +812,18 @@ falls through to the locked pipeline, which owns the refusal and its
 telemetry. The fast path never books a fault: it either admits or steps
 aside.
 
-**One book, not two.** The live count, the priority histogram and the
-breaker position live in ONE atomic word; the mutex keeps no second copy.
-Two counters that must agree, and a settle that updates one of them, is
-how a bulkhead starts lying about its depth.
+**One book, not two.** The live count, the priority histogram, the breaker
+position, the `committed` column, the failure streak and the queue depth
+live in ONE atomic book; the mutex keeps no second copy. Two counters
+that must agree, and a settle that updates one of them, is how a bulkhead
+starts lying about its depth.
 
 Measured by the crate's own bench (release, Criterion): the uncontended
 row and the 6-thread contended row are both in
 [BENCHMARKS.md](../BENCHMARKS.md) — the guide quotes no latency figure of
-its own. What the contended row still pays is not the ADMISSION (that is
-lock-free now) but the SETTLE, which books the outcome under the mutex,
-and the shared ceiling.
+its own. What the contended row still pays is neither the ADMISSION nor
+the SUCCESS SETTLE — both are lock-free now — but the shared ceiling and
+the settle's occasional hand-off to a parked waiter.
 
 **The law still stands: shard the node. One node per worker, per DB
 shard, per driver.** The fast path took the admission out of the lock
@@ -830,9 +849,8 @@ let shards: Vec<SnubberNode> = (0..shard_count)
 shard and the snapshot says WHICH shard died (the node NAME rides the
 frame).
 
-**What is still not lock-free:** the SETTLE. The fast path owns the
-admission; the books — the outcome, the fault telemetry, the waiter
-queue, the token bucket — are still settled under the node mutex, and
+**What is still not lock-free:** the FAULT settle and the hand-off. A
+transaction that FAILS still books its record under the node mutex, and
 that mutex is one per node. The ceiling you configure is therefore a
 ceiling PER NODE: make the node small enough to be a shard.
 
@@ -2553,12 +2571,13 @@ never disagree with the chapter map above.
 | `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
 | `node_passthrough_enter` | 2 / std canary | lock-free count + unstamped dummy guard | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough_scoped` | 2 / std canary | same transit as passthrough enter | Same transit through `scoped()` — work runs, books stay clean |
-| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | Lock-free admission on a packed atomic word: the claim is ONE compare-exchange and the mutex is never taken on the way in. What the contended row still pays is the SETTLE (the outcome is booked under the lock) and the shared ceiling — shard the node (see "One node, ONE lock for the books") |
+| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | Lock-free admission AND lock-free success settle on the packed atomic word: the claim is ONE compare-exchange and the mutex is never taken on the way in or out. What the contended row still pays is the shared ceiling and the settle's occasional hand-off to a parked waiter — shard the node (see "One node, ONE lock for the books") |
 | `contended_node_scoped_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | Full transactional cycle under contention (entry + work + auto-commit) |
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |
 | `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency; the freed slot is a RESERVATION that moves with the woken waiter, so the queue is FIFO-fair and a queued task is never refused after it was woken |
 | `node.in_flight()` | 2 / std | one atomic load | The live occupancy: armed guards plus outstanding reservations, read LOCK-FREE (no ledger lock) — the depth gauge beside `node.lane_in_flight()` |
+| `guard.commit()` (the success settle) | 2 / std | 3 atomic RMWs, no mutex | The slot, the `committed` column and the failure streak settle in the ONE atomic book. The mutex is reached only to hand a freed slot to a parked waiter, or when the node has an armed windowed-batch breaker |
 | `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The SYNC backpressure GAUGE, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs); `0` disables the gauge. The async waiter queue has its own ceiling (`queue_capacity`), so the two never share a number by accident |
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |

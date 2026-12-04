@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following twenty-six invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–26 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name and the admission book):
+The state machine of `snubber` guarantees that the following twenty-eight invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–28 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle and the park handshake):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -809,6 +809,56 @@ fast and the locked path booking the same books, the async fast path, and
 a source gate that the fast path never takes the ledger lock).
 
 
+### Invariant 27: The success settle is lock-free
+
+A COMMITTED transaction releases its slot, books the `committed` column
+and resets the failure streak in the ONE atomic book. The node mutex is
+not taken.
+
+- The settle is three atomic RMWs: the histogram, the aggregate and the
+  counters. No mutex, no allocation, no `format!`.
+- The mutex is reached only where a queue or a batch needs it: the
+  hand-off of a freed slot to a parked waiter (a queue operation), and a
+  node with an armed windowed-batch breaker (a window has to CLOSE a
+  batch).
+- A FAULT settle (abort, timeout, implicit drop) still books its record
+  under the mutex: a `FaultRecord` owns a `String`, and an allocation
+  under a lock is the poison path this crate refuses.
+- The `committed` column, the failure streak, the breaker position and
+  the queue depth live in the atomic book — the stats card keeps NO
+  second copy.
+
+Verification: `tests/lock_free_settle.rs` (the committed column exact
+under contention, a success resetting the failure streak, an armed
+window still observing the successes, a parked waiter still receiving
+the freed slot, and a source gate that the success settle books in the
+book BEFORE it considers the mutex).
+
+### Invariant 28: A parked waiter is always woken
+
+The slot is released OUTSIDE the node mutex, so the park decision is not
+serialized against the settle by a lock. The waiter ANNOUNCES itself
+before it re-reads the occupancy; the settle reads the announcement only
+AFTER the release. The two orders are fenced, so they cannot both miss
+each other: the waiter either sees the freed slot and admits ITSELF, or
+the settle sees the announcement and hands the slot over.
+
+- The announcement is one atomic counter plus a fence (`park_announce`);
+  the settle's read is a fence plus a SeqCst load
+  (`waiters_pending_fenced`). It is a HINT, never a second copy of the
+  queue: the queue itself stays mutex-protected.
+- A waiter that admits itself withdraws the announcement; a waiter that
+  really parks keeps it -- the announcement IS the queued depth.
+- The settled slot travels with the woken waiter as a RESERVATION
+  (Invariant 12), so a woken waiter cannot claim a second slot.
+
+Verification: `tests/lock_free_settle.rs` (a source gate that the
+announcement sits between the branch's first occupancy read and the
+re-read that decides to park, that the settle reads the depth AFTER the
+release, and a behavioural check that a waiter parking during a settle is
+always woken).
+
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:
@@ -831,6 +881,10 @@ cargo test --test circuit_breaker
 # Verify the lock-free admission: one book, one truth (no mutex on the
 # fast path, the ceiling and the conservation under contention)
 cargo test --test lock_free_admission
+
+# Verify the lock-free settle: the success settle books in the book,
+# the fault settle under the lock
+cargo test --test lock_free_settle
 
 # Verify monotonic hang layer (SPIN vs SLEEP + pulse)
 cargo test --test clock_pulse
@@ -936,7 +990,7 @@ flavor) and `tests/doc_sync.rs` classify as follows:
 | Gate 6 — `cargo-semver-checks` against the last release | Public API honors semver | Oracle | Real API diff against the published baseline; on CI SKIP = FAIL |
 | Gate 7 — `mem::forget` text scan | Guards are never leaked by `mem::forget` | Tripwire around the oracle (deny) | The clippy deny is the enforcement; the grep is redundancy for the lint's restrict-group blind spots |
 | `doc_sync` — headings, taglines, layer column, module paths, anchors | Public docs agree with each other and with the source layout | Tripwire | Text policy of prose docs; no oracle outside the text exists. Fails per doc, per heading |
-| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against `docs/evidence/2026-12-04_bench_snapshot.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
+| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against `docs/evidence/2026-12-04_bench_snapshot_settle.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
 | `doc_sync` — release history | The User Guide describes the current state; release history lives only in CHANGELOG.md | Tripwire | `test_guide_has_no_release_history` rejects the history constructs in the guide — `Fixed in …` / `Fixed after …` headings, a version-labelled Extensibility heading, `v0.…` header teasers — because a guide that narrates past releases reads stale the day after release; the audit tables live in the CHANGELOG appendix (0.6.11) |
 | `doc_sync` — storm numbers | The BENCHMARKS.md termination-storm tables equal the committed harness reports | Oracle against artifact | `test_storm_tables_match_committed_reports` rebuilds, for each of the three 2026-10-31 reports (armed-hold, free-running, 8-lane saturation), the mode row, the per-lane bullet, the histogram-band line, the killer-counter line, the machine caption and the rescue-accounting fragment, and requires an exact line match against `docs/evidence/2026-10-31_multi_lineage_*_report.json`. Before quoting anything it checks each artifact against itself: `verdict: PASS`, `report_schema: 2`, release profile, `checks == lanes × 11/10 + 4/3` (11 per lane under `-ArmedHold`, 10 without the ambush-rate gate) with none red, one `armed_hold matches flag` gate per lane, one `resource window readable` gate per lane, kills/bands/killer counters/`tokens_rescued` conserved across lanes, `final_generation == kills + 1`, zero stale pids, `tokens_rescued == true_ambush` and `tokens_rescued + clean_settles == kills_completed`. The reader is scoped (one key inside one object) because `dispatch_us`, `samples` and `final_generation` appear once in the aggregate and once per lane — a first-occurrence reader answers an aggregate question with lane 0's number. The citation is pinned in both directions: BENCHMARKS.md must link every artifact it quotes and must not name the superseded 2026-10-27 or 2026-10-30 set as current evidence (both stay committed as the record of their tree). The CI-runner rows cite one named workflow run and are read from its workflow annotations — a runner's report is not a repository artifact, and the table says so in its own caption |
 | `doc_sync` — pool storm numbers | The three `supervisor_pool_stress*` rows equal their committed reports | Oracle against artifact | `test_pool_storm_tables_match_committed_reports` derives every pool row from `docs/evidence/2026-10-30_pool_*_stress_report.json` and re-checks the report's own accounting first: `ambush + escape + stillborn + deadlocks == reaped`, `rescued == ambush == tokens_seen`, `final_generation == reaped/lanes + 1` per lane, 0 `token_lane_mismatch`, 0 conservation breaks — plus the per-mode extras (lease: `lease_kills == reaped` and a monitor that actually ran, whose `monitor_checks` the prose quotes; mixed: `deadlock: true` with `deadlocks == reaped/lanes`, because an orphan leg is named rather than counted as a rescue). It then reads `docs/USER_GUIDE.md`: the guide must name the committed `2026-10-30_pool_` set and must not carry `wall_ms` or `monitor_checks` at all — a clock column copied into prose goes stale on the next run and nothing re-derives it, and the guide did cite the superseded debug set until 0.7.7 |
