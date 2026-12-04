@@ -1082,9 +1082,9 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 `snubber` provides a turnkey process supervisor with 44-byte framed pipe intercom:
 
 1. **Generation Clock (`GenerationClock`):** The supervisor starts workers with `gen=N`. If the worker dies, the supervisor increments to `gen=N+1`. Any delayed zombie packets from the dead worker are cut off at the gate.
-2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload).
-3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
-4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue; the slot holds one token, so two transactions armed on one pipe at the same time rescue only the last — run independent transactions on separate lanes (4.6d).
+2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a SEALED frame is a token: text that happens to carry the magic is dropped, never armed.
+3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`crc_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
+4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a TABLE of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are BOTH rescued: `take_armed_all()` hands back every open transaction, oldest first.
 
 ### Single-Line Supervised Wire-Up:
 ```rust
@@ -1219,8 +1219,9 @@ digest.emit_if_supervised(); // no-op when unsupervised
 // …death… supervisor hands it to the replacement process stdin tick 0:
 ```
 Chain closed 100% in-crate (debt 2): the parent side pipes stdin,
-writes 64 B (fits any 4 KB kernel buffer — never blocks), drops for
-EOF; the replacement process reads on its first line:
+writes 68 B (the 64 B digest + a 4 B CRC32 seal — fits any 4 KB kernel
+buffer, never blocks), drops for EOF; the replacement process reads on its
+first line:
 ```rust
 use snubber::{StateDigest, Supervisor};
 // Parent: caller builds Command (exe+args+env), crate pipes + writes:
@@ -1374,9 +1375,11 @@ fn seal(gen: u64, seq: u64, total: u64, crc: u32, file_id: &[u8; 16]) -> StateDi
 Successor validation is all-or-nothing: a wrong magic, unknown version,
 size mismatch or file CRC mismatch makes the ticket dead. Note the split:
 the 3-frame pipe path (`emit_if_supervised` -> `PipeDrain`) verifies the
-digest CRC and drops torn sets, but `take_stdin_digest` is a plain 64 B
-`read_exact` (a short read yields `None`) — it does not re-verify the CRC.
-Treat magic/version/body CRC as the successor's own gate.
+digest CRC and drops torn sets, and `take_stdin_digest` reads 68 B (the
+digest + a 4 B CRC32 seal) and refuses a short read or a bad seal — so a
+corrupted handoff yields `None` and the successor starts cold instead of
+restoring garbage. The ticket's own magic/version/body CRC remains the
+successor's own gate.
 
 ```rust
 fn restore(digest: &StateDigest, path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1481,8 +1484,8 @@ process chains.
 
 ### 4.6d Worker pool (`WorkerPool`): N lineages, one pipe per worker
 
-One `Supervisor` is one lineage. Its `PipeDrain` keeps ONE armed slot —
-settled only by the `OP_COMMIT` whose `task` names the armed token, so a
+One `Supervisor` is one lineage. Its `PipeDrain` keeps ONE armed table —
+each entry settled only by the `OP_COMMIT` whose `task` names it, so a
 foreign commit cannot turn an ambush into an escape — and ONE `OP_STATE`
 scratch slot, and `take_armed()` returns a token without a lineage id — two
 workers behind one supervisor would merge rescue accounting, and one silent
@@ -1781,7 +1784,7 @@ use snubber::{AnomalyPolicy, print_health};
 let snap = node.snapshot_v1(); // cold 512 B snapshot, cached
 let policy = AnomalyPolicy::default(); // 15% bottleneck / 30% flood / min 100
 print_health("worker", &snap, &policy);
-// [SNUBBER PULSE] node="worker"
+// [PROTECTION PULSE] node="worker"
 // CRITICAL: 0 breaches
 //   bulk_path  | calls: 124000 | shed_bulk: 0 (0%)   | OK
 //   spam_path  | calls: 124000 | shed_rate: 142 (0%) | OK
@@ -1840,7 +1843,7 @@ use snubber::write_triage;
 
 let mut card = String::new();
 write_triage(&mut card, "worker", &snap)?;
-// [SNUBBER TRIAGE] node="worker" verdict=OK
+// [PROTECTION TRIAGE] node="worker" verdict=OK
 //   breaker  CLOSED
 //   admits   124000 (committed 123858 / 99%)
 //   faults   drops=0 panics=0 timeouts=0 died=0
@@ -2207,7 +2210,7 @@ never disagree with the chapter map above.
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |
 | `PipeDrain` + `ProcessToken` | 4 / std | 44-byte stream | Hardware rollback across process death (`kill -9`) |
-| `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
+| `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
 | `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |
 | `NodeSet` set | 5 / cold | explicit `&Node` list + saturating aggregates | Multi-node pulse, never a `static` |
@@ -2222,7 +2225,7 @@ never disagree with the chapter map above.
 | `EnvelopeVerdict`, `crc32_ieee`, `diagnostic_hash`, `scan_anomalies_for_snapshot`, `find_anomalies_for_snapshot`, `write_diagnostic_line`, `write_health` (Layer 5 helpers) | 5 / std (`find_anomalies_for_snapshot`: alloc) | `Copy` verdict / pure fns / `Write` renderers | Frame-envelope verdict types and the anomaly-scan/hash/render helpers the pool and diagnostic layers are built on; exposed for harnesses that reuse the same classification outside the crate |
 | `LeaseEvent { task_id, stage, kind }` | 3 / std | `Copy` event | Reaper mailbox payload fired by `AsyncLease` drop; overflow accounting goes through `LeaseChannel::fire` |
 | `run_supervised_guard_with_grace(worker_flag, lease_ms, eof_grace_ms, on_dead_token)` | 4 / std | one reaped child process | Supervised guard with a configurable terminal EOF grace: a slow-flushing child (big buffered stdout) gets more than the default grace before death classification, so an in-flight rescue token is never misreported CLEAN |
-| `ProcessToken` / `SnubScanner` (core `drain` module) | 4 / core | 44-byte wire frame; zero allocation | Token parser reachable without `std`: `ProcessToken::commit` / `to_bytes` / `from_bytes` / `from_body_bytes` and the streaming `SnubScanner::push` work on bare metal |
+| `ProcessToken` / `SnubScanner` (core `drain` module) | 4 / core | 44-byte wire frame; zero allocation | Token parser reachable without `std`: `ProcessToken::commit` / `to_bytes` / `from_bytes` / `from_body_bytes` and the streaming `SnubScanner::push` work on bare metal; the scanner verifies the frame seal and drops what does not match |
 | `PipeDrain::feed` / `finish` / `write_to` (transport) | 4 / std | `feed`: caller-pushed chunks, no reader thread; `write_to` needs `std::io::Write` | Chunk transport layered ON the core scanner: `feed` takes raw bytes (UART/DMA adapters call it directly), `write_to` requires a `std::io::Write` sink — on bare metal implement the adapter yourself |
 | `lane.attach(..)` / `lane.note_death(..)` → `PoolReap` | 4 / std | one lane lock each | One reap: `class` (`Ambush`/`Escape`/`Stillborn`/`Deadlocked`), rescued `token`, next `generation`, last `StateDigest`, per-lane `RestartDecision` (`respawn_delay_ms()`); the app owns sleep + spawn |
 | `PoolConfig::{with_memory, with_eof_grace}` + `WorkerPool::new` | 4 / std | `const` builder; one `Vec<Arc<PoolLane>>` | Pool configuration: per-lane soft/hard RSS limits and the terminal EOF grace (default `DEFAULT_EOF_GRACE_MS`); `new` validates capacity and returns `PoolError` |
@@ -2240,6 +2243,8 @@ never disagree with the chapter map above.
 | `Backpressure::jittered(pct, salt)` + `jitter_ms(base, pct, salt)` | 2 / core | pure integer math (SplitMix64 finalizer), no RNG, no clock | Spreads retries inside a symmetric ±`pct`% band; same salt → same delay, `salt == 0` → low edge |
 | `AimdLimit::new(init, min, max, step, keep_pct)` + `on_success` / `on_pressure` | 2 / core | 16 B, two integer ops per window | Ceiling that finds the sustainable limit: `+step` per clean window, keep `pct`% per pressure window, floored at `min` |
 | `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone`; host unique | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle; the host runs the consumer loop |
-| `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB`) | Wire and snapshot magic constants. Same literal, separate contracts: token framing vs the 512-byte snapshot header |
+| `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue EVERY transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
+| `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body); the encoder writes the seal, the scanner verifies it |
+| `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB`) | Wire and snapshot magic constants. Same literal, separate contracts: token framing vs the 512-byte snapshot header. The magic is a SYNC WORD — the seal is the CRC in the frame tail |
 | `LANE_SHIFT` (48) / `TASK_LOCAL_MASK` | 4 / core | published consts | Task-id packing: `lane << LANE_SHIFT \| (local & TASK_LOCAL_MASK)`; use `namespace_task` / `task_lane` / `task_local` |
 | `STATE_LEN` (64) | 4 / core | const, compile-asserted | Size of `StateDigest`; streamed as three `OP_STATE` frames (24 + 24 + 16) |

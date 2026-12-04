@@ -881,21 +881,6 @@ impl Default for StateDigest {
     }
 }
 
-/// CRC32-IEEE over digest bytes (same table as `SnapshotV1`).
-fn state_crc(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data.iter() {
-        crc ^= b as u32;
-        let mut i = 0;
-        while i < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            i += 1;
-        }
-    }
-    !crc
-}
-
 impl StateDigest {
     /// Wrap raw bytes (user-packed flat struct or checkpoint reference).
     #[inline]
@@ -908,15 +893,18 @@ impl StateDigest {
     #[inline]
     #[must_use]
     pub fn crc(&self) -> u32 {
-        state_crc(&self.bytes)
+        crate::drain::crc32_ieee(&self.bytes)
     }
 
     /// Split into three `OP_STATE` wire frames (seq in `task`).
-    /// Body layout per frame: `[chunk | crc u32]` where chunk =
-    /// 24/24/16 digest bytes at `payload[0..take]`. Frame 2 embeds the full-digest
-    /// CRC32 at `payload[16..20]`. Frame CRC at `payload[24..28]` covers the chunk
-    /// payload (frames 0/1 cover 24 B; frame 2 covers 16 B data + 4 B full CRC = 20 B).
-    /// Torn or corrupted frames drop silently.
+    /// Body layout per frame: `payload[0..take]` = the chunk
+    /// (24/24/16 digest bytes); frame 2 embeds the full-digest CRC32 at
+    /// `payload[16..20]`.
+    ///
+    /// The frame SEAL (written by `ProcessToken::to_bytes`) covers
+    /// `payload[0..24]` — the chunk itself — so a chunk needs no
+    /// checksum of its own: a frame that arrives is a frame that
+    /// verified. Torn or corrupted frames drop silently in the scanner.
     #[must_use]
     pub fn to_frames(self) -> [ProcessToken; 3] {
         let full_crc = self.crc();
@@ -928,11 +916,6 @@ impl StateDigest {
             payload[0..take].copy_from_slice(&self.bytes[off..off + take]);
             if seq == 2 {
                 payload[16..20].copy_from_slice(&full_crc.to_le_bytes());
-                let crc = state_crc(&payload[0..20]);
-                payload[24..28].copy_from_slice(&crc.to_le_bytes());
-            } else {
-                let crc = state_crc(&self.bytes[off..off + take]);
-                payload[24..28].copy_from_slice(&crc.to_le_bytes());
             }
             *frame = ProcessToken {
                 task: seq as u64,
@@ -979,21 +962,37 @@ pub fn death_event(header: TransactionHeader, cause: DeathCause) -> SnubberEvent
     }
 }
 
-/// Drain state: exactly ONE slot (last un-settled token) + liveness clock
+/// Ceiling on the ARMED TABLE of one pipe: how many un-settled
+/// transactions a single drain holds at once.
+///
+/// A pipe normally carries ONE transaction; the table exists so a second
+/// concurrent arm cannot erase the first one's rescue. The ceiling keeps
+/// the table bounded (a buggy worker cannot grow it without limit); an
+/// arm beyond the ceiling is REFUSED and counted
+/// ([`PipeDrain::arm_overflow`]).
+pub const ARMED_SLOTS_MAX: usize = 64;
+
+/// Drain state: the ARMED TABLE (every un-settled token) + liveness clock
 /// + hot handoff (last verified complete `StateDigest` + 3-frame reassembly scratch).
 ///
-/// The one armed slot means one un-settled transaction per pipe: a commit
-/// clears it only when the commit's `task` matches the armed token, and an
-/// arm replaces it. Two concurrent independent transactions on one pipe
-/// therefore cannot both be rescued — that is a lane per transaction, which
-/// is what [`crate::pool::WorkerPool`] provides.
+/// The table holds EVERY un-settled transaction, oldest first: a commit
+/// settles exactly the entry whose `task` it names, and a second arm
+/// never overwrites the first. Two concurrent transactions on one pipe
+/// are therefore BOTH rescuable — a lost arm is a lost rescue, and the
+/// table is what stops the second arm from erasing the first.
 ///
 /// `last_seen_ms`: boot-relative timestamp of the last valid 40 B frame
 /// (token, commit, heartbeat OR state — any traffic proves the worker
 /// pumps). `seen` is separate because timestamp `0` is a valid uptime.
 #[derive(Debug, Default)]
 struct DrainState {
-    armed: Option<ProcessToken>,
+    /// Armed tokens, oldest first. A TABLE, not a slot: two concurrent
+    /// transactions on one pipe must both stay rescuable.
+    armed: Vec<ProcessToken>,
+    /// Arms refused because the table was full (see [`ARMED_SLOTS_MAX`]).
+    /// Counted, never silent: a refused arm loses that transaction's
+    /// rescue, and the app must be able to see it.
+    arm_overflow: u64,
     last_seen_ms: u64,
     seen: bool,
     /// Parsed-frame counters: total, arm-class, commit. Let a supervisor
@@ -1052,18 +1051,16 @@ struct DrainInner {
 
 /// Pipe drain: background reader keeping the kernel buffer empty.
 ///
-/// Robust framing: scans for `TOKEN_MAGIC` ("SNUB"). Any non-token output
-/// (e.g. `println!` logs) in stdout is transparently skipped without losing
-/// frame alignment or crashing.
+/// Robust framing: scans for `TOKEN_MAGIC` ("SNUB") and verifies the
+/// frame SEAL (a CRC32 in the frame tail) before a frame counts as a
+/// token. Any non-token output (e.g. `println!` logs) in stdout is
+/// skipped without losing frame alignment or crashing — and a log line
+/// that happens to carry the magic is DROPPED, not armed: it fails the
+/// seal.
 ///
-/// Known limitation (accepted): frames carry NO CRC (fixed 44 B wire,
-/// zero-dep budget), so the literal magic `SNUB` embedded in a worker's
-/// TEXT output within 40 following bytes can fake a frame; an unknown
-/// opcode in that fake body arms a garbage emergency token (spurious
-/// rollback) and the real frame is swallowed. Worker stdout must not
-/// embed the magic followed by 40 binary-looking bytes — logs do not.
-/// A per-frame CRC would close this and is a wire-format break, not a
-/// patch.
+/// A frame with a ZERO seal field is a legacy frame from an older child:
+/// accepted for compatibility and counted (`legacy_frames`), because
+/// dropping it would silently lose the emergency rescue.
 ///
 /// Three drivers share one parser:
 /// * [`PipeDrain::spawn`] — OS reader thread (default `std` flow);
@@ -1242,27 +1239,94 @@ impl PipeDrain {
         (self.clock)()
     }
 
-    /// Take the last un-settled token, if any (call AFTER `EOF`/reap).
+    /// Take the OLDEST un-settled token, if any (call AFTER `EOF`/reap).
     ///
-    /// ONE slot: a token is un-settled until the `OP_COMMIT` whose `task`
-    /// matches it arrives, so a commit for another transaction cannot erase
-    /// this rescue. Two transactions armed on one pipe at the same time
-    /// cannot both be reported here — the later arm replaces the earlier
-    /// token, which is why concurrent independent transactions run on
-    /// separate lanes ([`crate::pool::WorkerPool`], one `PipeDrain` each).
+    /// The drain keeps a TABLE of armed tokens: a token is un-settled
+    /// until the `OP_COMMIT` whose `task` names it arrives, so a commit
+    /// for another transaction cannot erase this rescue. Two transactions
+    /// armed on one pipe are BOTH rescuable: this call takes the oldest
+    /// one and leaves the rest armed — take them all in one go with
+    /// [`PipeDrain::take_armed_all`].
     ///
-    /// Poison-safe: `DrainState` is plain counters + `Option` slots (no
+    /// Poison-safe: `DrainState` is plain counters + a token table (no
     /// cross-field invariants a panic could tear), so a poisoned lock is
     /// recovered through the guard instead of silently dropping the
     /// rescue token.
     #[must_use]
     pub fn take_armed(&self) -> Option<ProcessToken> {
-        self.inner
+        let mut state = self
+            .inner
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .armed
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.armed.is_empty() {
+            None
+        } else {
+            Some(state.armed.remove(0))
+        }
+    }
+
+    /// Take EVERY un-settled token, oldest first (call AFTER `EOF`/reap).
+    ///
+    /// The table twin of [`PipeDrain::take_armed`: one call hands back
+    /// every transaction that was still open when the child died. The app
+    /// rolls each of them back — the crate only carries the bytes.
+    #[must_use]
+    pub fn take_armed_all(&self) -> Vec<ProcessToken> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core::mem::take(&mut state.armed)
+    }
+
+    /// How many transactions are still armed (un-settled) on this pipe.
+    #[must_use]
+    pub fn armed_count(&self) -> usize {
+        match self.inner.state.lock() {
+            Ok(state) => state.armed.len(),
+            Err(poisoned) => poisoned.into_inner().armed.len(),
+        }
+    }
+
+    /// Arms REFUSED because the armed table was full.
+    ///
+    /// Non-zero means a worker armed more transactions at once than the
+    /// table holds; those transactions are NOT rescuable. The count is
+    /// the app's only way to see it.
+    #[must_use]
+    pub fn arm_overflow(&self) -> u64 {
+        match self.inner.state.lock() {
+            Ok(state) => state.arm_overflow,
+            Err(poisoned) => poisoned.into_inner().arm_overflow,
+        }
+    }
+
+    /// Frames DROPPED because the frame seal did not verify.
+    ///
+    /// Non-zero means non-token bytes reached the token pipe (a log line
+    /// carrying the magic, a snapshot frame, corruption). The dropped
+    /// frame never armed anything — the counter is telemetry, not a
+    /// failure.
+    #[must_use]
+    pub fn crc_failures(&self) -> u64 {
+        match self.inner.ingest.lock() {
+            Ok(ingest) => ingest.crc_failures(),
+            Err(poisoned) => poisoned.into_inner().crc_failures(),
+        }
+    }
+
+    /// LEGACY (unsealed) frames accepted from an older child.
+    ///
+    /// Non-zero means the child on this pipe predates the frame seal: its
+    /// frames are trusted without integrity.
+    #[must_use]
+    pub fn legacy_frames(&self) -> u64 {
+        match self.inner.ingest.lock() {
+            Ok(ingest) => ingest.legacy_frames(),
+            Err(poisoned) => poisoned.into_inner().legacy_frames(),
+        }
     }
 
     /// `true` while a token is armed and has not been settled by a commit.
@@ -1272,8 +1336,8 @@ impl PipeDrain {
     #[must_use]
     pub fn armed(&self) -> bool {
         match self.inner.state.lock() {
-            Ok(state) => state.armed.is_some(),
-            Err(poisoned) => poisoned.into_inner().armed.is_some(),
+            Ok(state) => !state.armed.is_empty(),
+            Err(poisoned) => !poisoned.into_inner().armed.is_empty(),
         }
     }
 
@@ -1389,6 +1453,20 @@ pub fn await_post_mortem(drain: &PipeDrain, eof_grace_ms: u64) -> Option<Process
     drain.take_armed()
 }
 
+/// Wait out the bounded EOF grace, then take EVERY un-settled rescue token.
+///
+/// The table twin of [`await_post_mortem`]: one call hands back every
+/// transaction that was still open when the child died, oldest first. The
+/// app rolls each of them back.
+#[must_use]
+pub fn await_post_mortem_all(drain: &PipeDrain, eof_grace_ms: u64) -> Vec<ProcessToken> {
+    let started = drain.now_ms();
+    while !drain.eof() && drain.now_ms().saturating_sub(started) <= eof_grace_ms {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drain.take_armed_all()
+}
+
 /// Apply one parsed token to drain state under the caller's lock.
 fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
     state.last_seen_ms = now_ms;
@@ -1403,69 +1481,73 @@ fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
             // armed transaction as a clean escape and the emergency handler
             // never ran. An unmatched commit is still counted — the frame
             // arrived, the census stays the truth about the stream.
-            if state.armed.is_some_and(|armed| armed.task == token.task) {
-                state.armed = None;
+            let named = state
+                .armed
+                .iter()
+                .position(|armed| armed.task == token.task);
+            if let Some(pos) = named {
+                state.armed.remove(pos);
             }
         }
     } else if token.opcode == OP_STATE {
         // Hot handoff chunk: seq = task (0/1/2).
         // Layout: payload[0..take] = data (24/24/16).
         // Frame 2 carries the authoritative full-digest CRC at payload[16..20].
-        // Frame CRC at payload[24..28].
+        //
+        // The frame SEAL — verified by the scanner BEFORE this function
+        // sees the token — covers payload[0..24], the chunk itself. A
+        // chunk therefore needs no checksum of its own: a chunk that
+        // arrived is a chunk that verified, and a torn one never arrives.
         // A sequence id outside the three-chunk layout is malformed, not
-        // "chunk 2": clamping it would let an unrelated frame overwrite the
-        // tail chunk and its CRC fields.
+        // "chunk 2": clamping it would let an unrelated frame overwrite
+        // the tail chunk.
         let seq = match usize::try_from(token.task) {
             Ok(seq) if seq < state.scratch.len() => seq,
             _ => return,
         };
         let take = if seq < 2 { 24 } else { 16 };
-        let mut want = [0u8; 4];
-        want.copy_from_slice(&token.payload[24..28]);
-        let want = u32::from_le_bytes(want);
-
-        let valid_chunk = if seq == 2 {
-            state_crc(&token.payload[0..20]) == want
-        } else {
-            state_crc(&token.payload[0..take]) == want
-        };
-
-        if valid_chunk {
-            state.scratch[seq][0..take].copy_from_slice(&token.payload[0..take]);
-            if seq == 2 {
-                let mut full = [0u8; 4];
-                full.copy_from_slice(&token.payload[16..20]);
-                state.scratch_full_crc = u32::from_le_bytes(full);
-            }
-            state.scratch_got |= 1 << seq;
-            if state.scratch_got == 0b111 {
-                let mut bytes = [0u8; STATE_LEN];
-                bytes[0..24].copy_from_slice(&state.scratch[0][0..24]);
-                bytes[24..48].copy_from_slice(&state.scratch[1][0..24]);
-                bytes[48..64].copy_from_slice(&state.scratch[2][0..16]);
-                let candidate = StateDigest::new(bytes);
-                if candidate.crc() == state.scratch_full_crc {
-                    state.state = Some(candidate);
-                }
-                // Reset the mask so subsequent digests reassemble cleanly.
-                state.scratch_got = 0;
-            }
+        state.scratch[seq][0..take].copy_from_slice(&token.payload[0..take]);
+        if seq == 2 {
+            let mut full = [0u8; 4];
+            full.copy_from_slice(&token.payload[16..20]);
+            state.scratch_full_crc = u32::from_le_bytes(full);
         }
-        // Corrupt or mismatched frame: dropped silently, the replacement
-        // process gets the last verified whole state.
+        state.scratch_got |= 1 << seq;
+        if state.scratch_got == 0b111 {
+            let mut bytes = [0u8; STATE_LEN];
+            bytes[0..24].copy_from_slice(&state.scratch[0][0..24]);
+            bytes[24..48].copy_from_slice(&state.scratch[1][0..24]);
+            bytes[48..64].copy_from_slice(&state.scratch[2][0..16]);
+            let candidate = StateDigest::new(bytes);
+            if candidate.crc() == state.scratch_full_crc {
+                state.state = Some(candidate);
+            }
+            // Reset the mask so subsequent digests reassemble cleanly.
+            state.scratch_got = 0;
+        }
     } else if token.opcode == OP_SNAPSHOT {
         // Cold diagnostics marker: arms nothing, clears nothing (see
         // OP_SNAPSHOT). A snapshot must never be mistaken for an armed
         // transaction; the next OP_COMMIT or emergency opcode does that.
     } else {
         state.arms = state.arms.saturating_add(1);
-        // One slot, one un-settled transaction per pipe: a second arm
-        // replaces the token the first left, so the replaced transaction's
-        // rescue is lost even with the task-matched clear above. That is
-        // the drain's published boundary — concurrent independent
-        // transactions belong on separate lanes (`WorkerPool`), not on one
-        // pipe.
-        state.armed = Some(token);
+        // A TABLE, not a slot: two concurrent transactions on one pipe must
+        // both stay rescuable. Re-arming the SAME task replaces its entry
+        // (the same transaction, a newer token); a new task takes the next
+        // free slot. The table is bounded — an arm beyond the ceiling is
+        // REFUSED and counted, because dropping a live transaction's
+        // rescue silently is the very defect this table exists to remove.
+        let named = state
+            .armed
+            .iter()
+            .position(|armed| armed.task == token.task);
+        if let Some(pos) = named {
+            state.armed[pos] = token;
+        } else if state.armed.len() < ARMED_SLOTS_MAX {
+            state.armed.push(token);
+        } else {
+            state.arm_overflow = state.arm_overflow.saturating_add(1);
+        }
     }
 }
 
@@ -1485,10 +1567,11 @@ impl Supervisor {
     /// Spawn `cmd` with `digest` written to the replacement process's stdin at startup.
     ///
     /// Caller builds the `Command` (exe + args + env — the crate never
-    /// guesses); we pipe stdin, `write_all` the 64 B (fits any 4 KB
-    /// kernel pipe buffer — never blocks), `drop(stdin)` for EOF, and
-    /// hand back the live `Child`. The replacement process reads it on its first line
-    /// via [`take_stdin_digest`].
+    /// guesses); we pipe stdin, `write_all` the 68 B (64 B digest + a
+    /// 4 B CRC32 seal — fits any 4 KB kernel pipe buffer, never blocks),
+    /// `drop(stdin)` for EOF, and hand back the live `Child`. The
+    /// replacement process reads it on its first line via
+    /// [`take_stdin_digest`].
     pub fn spawn_with_digest(
         mut cmd: std::process::Command,
         digest: &StateDigest,
@@ -1497,7 +1580,11 @@ impl Supervisor {
         cmd.stdin(std::process::Stdio::piped());
         let mut child = cmd.spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&digest.bytes);
+            let mut frame = [0u8; STATE_LEN + 4];
+            frame[..STATE_LEN].copy_from_slice(&digest.bytes);
+            let seal = crate::drain::crc32_ieee(&digest.bytes);
+            frame[STATE_LEN..].copy_from_slice(&seal.to_le_bytes());
+            let _ = stdin.write_all(&frame);
             // EOF: child's read_exact completes without deadlock.
         }
         Ok(child)
@@ -1505,8 +1592,8 @@ impl Supervisor {
 
     /// Spawn the successor a [`RotationHandoff`] describes.
     ///
-    /// `Some(digest)` — identical to [`Self::spawn_with_digest`]: 64 B on the
-    /// child's stdin, then EOF.
+    /// `Some(digest)` — identical to [`Self::spawn_with_digest`]: 68 B on the
+    /// child's stdin (64 B digest + 4 B seal), then EOF.
     /// `None` — the retired child never published a complete digest, so the
     /// successor's stdin is NULL: `take_stdin_digest` reads EOF immediately
     /// and the process starts from its own defaults instead of blocking on
@@ -1914,18 +2001,28 @@ impl OrphanGuard for NoOrphanGuard {
 
 /// Read the state snapshot from stdin at startup (replacement process side).
 ///
-/// Deterministic `read_exact`: 64 B delivered -> `Some(StateDigest)`, fewer bytes
-/// (torn write) or no stdin available -> `None`.
+/// The parent writes 68 B: the 64 B digest + a 4 B CRC32 seal over it.
+/// `read_exact` is deterministic: 68 B delivered AND the seal matches ->
+/// `Some(StateDigest)`; a torn write, a short read or a bad seal ->
+/// `None`, and the successor starts cold instead of restoring a
+/// corrupted state. A legacy parent that sends only the 64 B lands here
+/// too — the read fails at EOF and the answer is `None`.
+///
 /// Call ONCE on the first line of `main` — subsequent calls observe EOF.
 #[must_use]
 pub fn take_stdin_digest() -> Option<StateDigest> {
     use std::io::Read;
-    let mut buf = [0u8; STATE_LEN];
-    if std::io::stdin().read_exact(&mut buf).is_ok() {
-        Some(StateDigest::new(buf))
-    } else {
-        None
+    let mut buf = [0u8; STATE_LEN + 4];
+    if std::io::stdin().read_exact(&mut buf).is_err() {
+        return None;
     }
+    let seal = u32::from_le_bytes([buf[64], buf[65], buf[66], buf[67]]);
+    if crate::drain::crc32_ieee(&buf[..STATE_LEN]) != seal {
+        return None;
+    }
+    let mut bytes = [0u8; STATE_LEN];
+    bytes.copy_from_slice(&buf[..STATE_LEN]);
+    Some(StateDigest::new(bytes))
 }
 
 #[cfg(test)]
@@ -1951,6 +2048,21 @@ mod wire_tests {
         assert_eq!(&wire[0..4], b"SNUB");
         let body: [u8; 40] = wire[4..44].try_into().expect("40 B body");
         let back = ProcessToken::from_body_bytes(&body);
-        assert_eq!(back, token, "LE round-trip must be bit-exact");
+        assert_eq!(back.task, token.task, "LE round-trip must be bit-exact");
+        assert_eq!(back.opcode, token.opcode);
+        assert_eq!(
+            &back.payload[..24],
+            &token.payload[..24],
+            "the app data round-trips"
+        );
+        assert_eq!(
+            back.payload[24..28],
+            token.seal().to_le_bytes(),
+            "the payload tail is the frame seal"
+        );
+        assert!(
+            ProcessToken::body_sealed(&body),
+            "the wire frame carries a matching seal"
+        );
     }
 }

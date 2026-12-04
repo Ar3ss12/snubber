@@ -493,20 +493,14 @@ impl fmt::Display for SnapshotError {
 }
 
 /// CRC32-IEEE (poly `0xEDB88320`), bitwise, no table, `core`-only.
+///
+/// The implementation lives with the wire it protects
+/// (the `drain` module) — one owner for the token frame seal,
+/// the state-digest frames and this codec. This stays the public entry
+/// point.
 #[must_use]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    crate::drain::crc32_ieee(data)
 }
 
 /// FNV-1a 32-bit over node name + snapshot counters: the one-line
@@ -826,7 +820,7 @@ pub fn write_health<W: fmt::Write>(
             "OK"
         }
     };
-    writeln!(w, "[SNUBBER PULSE] node=\"{node}\"")?;
+    writeln!(w, "[PROTECTION PULSE] node=\"{node}\"")?;
     writeln!(w, "CRITICAL: {} breaches", snap.catastrophic_faults())?;
     writeln!(
         w,
@@ -1105,7 +1099,7 @@ pub fn write_triage(w: &mut impl fmt::Write, node: &str, snap: &SnapshotV1) -> f
     } else {
         "OK"
     };
-    writeln!(w, "[SNUBBER TRIAGE] node=\"{node}\" verdict={verdict}")?;
+    writeln!(w, "[PROTECTION TRIAGE] node=\"{node}\" verdict={verdict}")?;
     writeln!(w, "  breaker  {}", breaker_name(snap.breaker_state))?;
     writeln!(
         w,
@@ -1356,7 +1350,7 @@ macro_rules! assert_no_anomalies {
         let __hits = $crate::find_anomalies(__label, &__stats, $policy);
         assert!(
             __hits.is_empty(),
-            "snubber anomalies on node {:?}: {:?} (stats: {:?})",
+            "protection anomalies on node {:?}: {:?} (stats: {:?})",
             __name,
             __hits,
             __stats

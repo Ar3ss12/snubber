@@ -65,13 +65,25 @@ fn death_emit_is_aborted_and_terminal() {
 fn token_roundtrip_is_44_bytes_framed() {
     let mut payload = [0u8; 28];
     payload[0] = 0xAB;
-    payload[27] = 0xCD;
+    payload[23] = 0xCD; // the tail is the seal's field, not app data
     let t = ProcessToken::new(0x1122_3344_5566_7788, 0xAABB_CCDD, payload);
     let wire = t.to_bytes();
     assert_eq!(wire.len(), 44);
     assert_eq!(&wire[0..4], b"SNUB");
-    let back = ProcessToken::from_body_bytes(wire[4..44].try_into().unwrap());
-    assert_eq!(back, t);
+    let body: [u8; 40] = wire[4..44].try_into().unwrap();
+    let back = ProcessToken::from_body_bytes(&body);
+    assert_eq!(back.task, t.task);
+    assert_eq!(back.opcode, t.opcode);
+    assert_eq!(
+        &back.payload[..24],
+        &t.payload[..24],
+        "app data round-trips"
+    );
+    assert_eq!(
+        back.payload[24..28],
+        t.seal().to_le_bytes(),
+        "the payload tail is the frame seal"
+    );
     let c = ProcessToken::commit(99);
     assert_eq!(c.opcode, OP_COMMIT);
     assert_eq!(c.task, 99);
@@ -170,12 +182,17 @@ fn drain_holds_last_armed_and_eof_fires_it() {
         spins += 1;
     }
     assert!(drain.eof(), "drain must observe EOF after death");
-    // Last-armed token survived: the 7777/9 live one. The 0..2000 commits
-    // name no arm, so they settled nothing; the re-arm replaced 4242.
-    let fired = drain.take_armed().expect("un-settled token fires");
-    assert_eq!(fired.task, 7777);
-    assert_eq!(fired.opcode, 9);
-    assert_eq!(fired.payload, [0xAA; 28]);
+    // BOTH open transactions come back: 4242 was never settled (the
+    // 0..2000 commits name no arm), so its rescue must survive the
+    // re-arm of 7777. The table hands them back oldest first.
+    let fired = drain.take_armed_all();
+    assert_eq!(fired.len(), 2, "both un-settled transactions fire");
+    assert_eq!(fired[0].task, 4242, "the oldest open transaction first");
+    assert_eq!(fired[0].opcode, 7);
+    assert_eq!(fired[0].payload[0], 0xEE);
+    assert_eq!(fired[1].task, 7777);
+    assert_eq!(fired[1].opcode, 9);
+    assert_eq!(&fired[1].payload[..24], &[0xAA; 24], "app data round-trips");
     // Second take = empty (exactly-once).
     assert!(drain.take_armed().is_none(), "exactly-once take");
 }
@@ -457,7 +474,10 @@ fn stdin_digest_chain_is_closed_tick0() {
     use std::io::Write;
     let mut child = cmd.spawn().expect("spawn replacement process");
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&digest.bytes).expect("64 B, no block");
+        let mut frame = Vec::with_capacity(STATE_LEN + 4);
+        frame.extend_from_slice(&digest.bytes);
+        frame.extend_from_slice(&snubber::crc32_ieee(&digest.bytes).to_le_bytes());
+        stdin.write_all(&frame).expect("68 B, no block");
     }
     let status = child.wait().expect("reap replacement process");
     assert_eq!(status.code(), Some(42), "mark 42 survived real spawn");

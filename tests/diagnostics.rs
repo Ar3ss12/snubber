@@ -239,7 +239,7 @@ fn diagnostic_line_and_health_render() {
 
     let mut buf = String::new();
     write_health(&mut buf, "worker", &snap, &policy).expect("render");
-    assert!(buf.contains("[SNUBBER PULSE]"));
+    assert!(buf.contains("[PROTECTION PULSE]"));
     assert!(buf.contains("CRITICAL: 1 breaches"));
 
     let mut diag = String::new();
@@ -475,5 +475,5 @@ fn print_health_smoke_does_not_panic_and_matches_write_health() {
     print_health("print_health_probe", &snap, &policy);
     let mut expected = String::new();
     write_health(&mut expected, "print_health_probe", &snap, &policy).expect("render");
-    assert!(expected.contains("[SNUBBER PULSE]"));
+    assert!(expected.contains("[PROTECTION PULSE]"));
 }

@@ -240,21 +240,38 @@ outlives every transaction.
   after the first arm frame, so `-MinAmbushPct 70` / `--min-ambush-pct 70`
   proves the killer terminates armed workers instead of shooting during
   process startup.
-- The armed slot is settled only by the commit that NAMES it: `OP_COMMIT`
-  clears `DrainState::armed` when the frame's `task` equals the armed
-  token's `task`, and leaves any other arm in place while still counting the
-  frame. Clearing unconditionally let one transaction's commit erase another
-  transaction's rescue token, which reported a genuine ambush as a clean
-  escape and skipped the emergency handler. The slot holds ONE token: a
-  second arm replaces the first, so only the last un-settled transaction of
-  that pipe is rescued. Concurrent independent transactions therefore need
-  one lane each (`WorkerPool`), and `task` ids must stay unique per
-  un-settled transaction because the frame carries no generation.
+- The armed TABLE is settled per entry: `OP_COMMIT` clears the entry whose
+  `task` the frame names, and leaves every other entry in place while still
+  counting the frame. Clearing unconditionally let one transaction's commit
+  erase another transaction's rescue token, which reported a genuine ambush
+  as a clean escape and skipped the emergency handler. The table holds EVERY
+  un-settled transaction of that pipe (ceiling
+  `snubber::ARMED_SLOTS_MAX`), so a second arm can no longer replace the
+  first — a lost arm is a lost rescue, silently. `take_armed_all()` hands
+  back all of them, oldest first; an arm beyond the ceiling is REFUSED and
+  counted (`arm_overflow()`). `task` ids must stay unique per un-settled
+  transaction because the frame carries no generation.
   Tripwires: `a_commit_settles_only_the_arm_it_names`,
   `sequential_arms_settle_on_their_own_commit`,
   `a_lone_commit_neither_arms_nor_settles`,
-  `a_second_arm_replaces_the_first_unsettled_token`,
+  `two_arms_on_one_pipe_are_both_rescuable`,
   `a_foreign_commit_cannot_turn_an_ambush_into_an_escape`.
+- Every wire frame carries a SEAL: the last four payload bytes hold a CRC32
+  over the rest of the body. A frame whose seal does not match is NOT a
+  frame — it is dropped and counted (`crc_failures()`), so ordinary output
+  that happens to carry the `SNUB` magic (a log line, the crate's own 512 B
+  snapshot frame) can no longer arm a garbage emergency token. The wire
+  version is learned from the FIRST frame: a sealed frame means the current
+  wire (a later zero-seal frame is dropped), a zero-seal frame means an
+  older child (accepted for compatibility, counted in
+  `legacy_frames()`). The seal is ERROR DETECTION, not authentication: a
+  producer that recomputes the CRC produces a valid frame.
+  Tripwires: `a_log_line_carrying_the_magic_never_arms`,
+  `a_snapshot_frame_in_the_token_pipe_never_arms`,
+  `a_frame_with_a_broken_seal_is_dropped`,
+  `a_legacy_frame_is_accepted_and_counted`,
+  `a_sealed_stream_drops_a_later_zero_seal_frame`,
+  `a_resealed_forgery_is_accepted_by_design`.
 - The POSIX harness verifies process identity before `SIGKILL`: starttime
   plus image basename from `/proc/<pid>/stat` and `/proc/<pid>/exe` (Linux)
   or `ps -o lstart=,comm=` (macOS). A failed read is never cached, a killed

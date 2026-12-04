@@ -1,0 +1,159 @@
+//! The frame SEAL: a 44 B frame is a token ONLY if its CRC32 matches.
+//!
+//! These are the tripwires for the pipe protocol. Before the seal, the
+//! literal magic `SNUB` inside ordinary output could fake a frame: an
+//! unknown opcode in that fake body armed a GARBAGE emergency token (a
+//! spurious rollback), and the real frame was swallowed. With the seal,
+//! text is not a frame — it is dropped, counted, and never armed.
+
+use snubber::diagnostics::SnapshotV1;
+use snubber::{PipeDrain, ProcessToken};
+
+/// A plain log line carrying the magic must never arm the drain.
+#[test]
+fn a_log_line_carrying_the_magic_never_arms() {
+    let drain = PipeDrain::manual();
+    // The magic inside ordinary text, followed by far more than 40 bytes
+    // of prose — the shape that used to forge a token.
+    let mut line = b"[SNUBBER legacy log] ".to_vec();
+    line.extend_from_slice(&[b'x'; 64]);
+    line.extend_from_slice(b"\n");
+
+    assert_eq!(drain.feed(&line), 0, "text is not a frame");
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
+    assert!(!drain.armed(), "the drain holds no rescue token");
+    assert_eq!(
+        drain.crc_failures(),
+        1,
+        "the fake frame was dropped and counted"
+    );
+}
+
+/// The crate's OWN 512 B snapshot frame shares the magic — and must not
+/// arm the drain when it lands in the token pipe.
+#[test]
+fn a_snapshot_frame_in_the_token_pipe_never_arms() {
+    let snap = SnapshotV1 {
+        total_started: 1234,
+        committed: 1200,
+        ..SnapshotV1::default()
+    };
+    let bytes = snap.encode();
+
+    let drain = PipeDrain::manual();
+    drain.feed(&bytes);
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
+    assert!(!drain.armed(), "the drain holds no rescue token");
+}
+
+/// In a REAL pipe the child speaks the sealed wire, and the wire version
+/// is learned from the first frame — so a snapshot that lands later is
+/// dropped outright, not counted as a legacy commit.
+#[test]
+fn a_snapshot_frame_after_a_sealed_frame_is_dropped() {
+    let snap = SnapshotV1 {
+        total_started: 1234,
+        committed: 1200,
+        ..SnapshotV1::default()
+    };
+
+    let drain = PipeDrain::manual();
+    assert_eq!(
+        drain.feed(&ProcessToken::simple(9, 5, 2).to_bytes()),
+        1,
+        "the child speaks the sealed wire"
+    );
+    assert_eq!(
+        drain.feed(&snap.encode()),
+        0,
+        "the snapshot is not a frame on this wire"
+    );
+    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
+    assert_eq!(drain.counters().arms, 1, "only the real frame armed");
+    assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
+}
+
+/// A hand-built frame with a WRONG seal is dropped: the body changed, the
+/// seal did not.
+#[test]
+fn a_frame_with_a_broken_seal_is_dropped() {
+    let drain = PipeDrain::manual();
+    let mut broken = ProcessToken::simple(7, 5, 1).to_bytes();
+    broken[20] ^= 0xFF; // the app data changed, the seal did not
+
+    assert_eq!(drain.feed(&broken), 0, "a broken seal is not a frame");
+    assert_eq!(drain.crc_failures(), 1);
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
+    assert!(!drain.armed());
+}
+
+/// The real frame that follows a broken one still arrives: the seal
+/// filters FRAMES, it does not desynchronize the stream.
+#[test]
+fn a_sealed_frame_after_a_broken_one_still_arrives() {
+    let drain = PipeDrain::manual();
+    let mut broken = ProcessToken::simple(7, 5, 1).to_bytes();
+    broken[20] ^= 0xFF;
+    let good = ProcessToken::simple(9, 5, 2).to_bytes();
+
+    let mut chunk = broken.to_vec();
+    chunk.extend_from_slice(&good);
+    assert_eq!(drain.feed(&chunk), 1, "only the sealed frame is delivered");
+    assert_eq!(drain.crc_failures(), 1);
+    assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
+}
+
+/// A LEGACY frame (zero seal — an older child that predates the seal) is
+/// accepted, and counted, so an old child's rescue is not silently lost.
+#[test]
+fn a_legacy_frame_is_accepted_and_counted() {
+    let drain = PipeDrain::manual();
+    let mut legacy = ProcessToken::simple(31, 5, 1).to_bytes();
+    legacy[40..44].copy_from_slice(&[0u8; 4]); // no seal: the old wire
+
+    assert_eq!(drain.feed(&legacy), 1, "the legacy frame is accepted");
+    assert_eq!(drain.legacy_frames(), 1, "and counted");
+    assert_eq!(drain.crc_failures(), 0);
+    assert_eq!(drain.take_armed().map(|t| t.task), Some(31));
+}
+
+/// The wire version is learned from the FIRST frame: once a sealed frame
+/// proved the producer is current, a later zero-seal frame is garbage
+/// (a snapshot frame sharing the pipe) and is dropped.
+#[test]
+fn a_sealed_stream_drops_a_later_zero_seal_frame() {
+    let drain = PipeDrain::manual();
+    let good = ProcessToken::simple(9, 5, 2).to_bytes();
+    let mut legacy = ProcessToken::simple(31, 5, 1).to_bytes();
+    legacy[40..44].copy_from_slice(&[0u8; 4]);
+
+    let mut chunk = good.to_vec();
+    chunk.extend_from_slice(&legacy);
+    assert_eq!(drain.feed(&chunk), 1, "only the sealed frame is delivered");
+    assert_eq!(drain.crc_failures(), 1, "the zero-seal frame is dropped");
+    assert_eq!(drain.legacy_frames(), 0);
+    assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
+}
+
+/// HONESTY: the seal is ERROR DETECTION, not authentication. A frame
+/// whose seal was recomputed IS accepted — that is the documented limit of
+/// a CRC. It closes accidental corruption, not a hostile producer.
+#[test]
+fn a_resealed_forgery_is_accepted_by_design() {
+    let drain = PipeDrain::manual();
+    // The attacker knows the seal algorithm: build the frame, then write
+    // the matching seal into the tail.
+    let mut forged = ProcessToken::simple(66, 5, 1).to_bytes();
+    let token = ProcessToken::from_body_bytes(forged[4..44].try_into().expect("40 B body"));
+    let seal = token.seal().to_le_bytes();
+    forged[40..44].copy_from_slice(&seal);
+
+    assert_eq!(
+        drain.feed(&forged),
+        1,
+        "a correctly sealed frame is a frame"
+    );
+    assert_eq!(drain.take_armed().map(|t| t.task), Some(66));
+    // The crate says so out loud: the seal is not a MAC.
+    assert!(snubber::crc32_ieee(b"SNUB") != 0, "the checksum is public");
+}

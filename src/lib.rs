@@ -275,7 +275,7 @@ pub use tape::{FlightTape, TapeEntry};
 
 pub use drain::{
     ProcessToken, SnubScanner, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_LEN,
-    TOKEN_MAGIC, TOKEN_PAYLOAD_LEN,
+    TOKEN_CRC_OFFSET, TOKEN_DATA_LEN, TOKEN_MAGIC, TOKEN_PAYLOAD_LEN,
 };
 
 pub use memory::{
@@ -291,10 +291,11 @@ pub use protect::SafeLockExt;
 
 #[cfg(feature = "std")]
 pub use supervisor::{
-    await_post_mortem, now_ms, take_stdin_digest, Backoff, ClockFn, DeathCause, DrainCounters,
-    GenerationClock, MemoryPolicy, NoOrphanGuard, OrphanGuard, PipeDrain, RestartDecision,
-    RestartPolicy, RestartTracker, RestartWindow, Rotation, RotationHandoff, RotationPolicy,
-    RotationStep, StateDigest, Supervisor, TokenRollback, STATE_LEN,
+    await_post_mortem, await_post_mortem_all, now_ms, take_stdin_digest, Backoff, ClockFn,
+    DeathCause, DrainCounters, GenerationClock, MemoryPolicy, NoOrphanGuard, OrphanGuard,
+    PipeDrain, RestartDecision, RestartPolicy, RestartTracker, RestartWindow, Rotation,
+    RotationHandoff, RotationPolicy, RotationStep, StateDigest, Supervisor, TokenRollback,
+    ARMED_SLOTS_MAX, STATE_LEN,
 };
 
 #[cfg(feature = "std")]

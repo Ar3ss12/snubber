@@ -107,21 +107,23 @@ fn a_lone_commit_neither_arms_nor_settles() {
     assert!(drain.take_armed().is_none());
 }
 
-/// The published limit of the single slot: the later arm replaces the
-/// earlier token, so one pipe rescues one un-settled transaction. Pinned so
-/// the boundary stays a tested contract instead of a silent loss —
-/// concurrent independent transactions need one lane each.
+/// The armed TABLE: two concurrent transactions on one pipe are BOTH
+/// rescuable. The old single slot let the second arm erase the first
+/// one's rescue — a lost rollback, silently. Pinned so the table stays a
+/// tested contract.
 #[test]
-fn a_second_arm_replaces_the_first_unsettled_token() {
+fn two_arms_on_one_pipe_are_both_rescuable() {
     let drain = PipeDrain::manual();
     assert_eq!(drain.feed(&ProcessToken::simple(11, 5, 1).to_bytes()), 1);
     assert_eq!(drain.feed(&ProcessToken::simple(12, 6, 2).to_bytes()), 1);
     assert_eq!(drain.counters().arms, 2, "both arm frames counted");
-    assert_eq!(
-        drain.take_armed().map(|token| token.task),
-        Some(12),
-        "the one slot holds the LAST un-settled token"
-    );
+    assert_eq!(drain.armed_count(), 2, "both transactions stay armed");
+
+    let all = drain.take_armed_all();
+    assert_eq!(all.len(), 2, "the table hands back every open transaction");
+    assert_eq!(all[0].task, 11, "oldest first");
+    assert_eq!(all[1].task, 12);
+    assert!(drain.take_armed().is_none(), "the table is empty again");
 }
 
 #[test]
@@ -137,7 +139,10 @@ fn garbage_around_frames_keeps_alignment() {
 
     assert_eq!(drain.feed(&chunk), 2);
     assert_eq!(drain.counters().frames, 2);
-    assert_eq!(drain.take_armed().map(|token| token.task), Some(2));
+    let armed = drain.take_armed_all();
+    assert_eq!(armed.len(), 2, "both frames armed");
+    assert_eq!(armed[0].task, 1, "oldest first");
+    assert_eq!(armed[1].task, 2);
 }
 
 #[test]
@@ -153,22 +158,28 @@ fn a_torn_chunk_boundary_inside_a_body_is_reassembled() {
 
     assert_eq!(drain.feed(&second[10..]), 1);
     assert_eq!(drain.counters().frames, 2);
-    assert_eq!(drain.take_armed().map(|token| token.task), Some(2));
+    let armed = drain.take_armed_all();
+    assert_eq!(armed.len(), 2);
+    assert_eq!(armed[0].task, 1, "oldest first");
+    assert_eq!(armed[1].task, 2);
 }
 
 #[test]
-fn bytes_inserted_inside_a_body_mutate_that_frame_only() {
-    // The 40-byte body is opaque: inserted bytes are body bytes, not a
-    // scan point. The next `SNUB` magic re-synchronizes the stream.
+fn bytes_inserted_inside_a_body_break_the_seal_and_drop_the_frame() {
+    // The body is SEALED: inserted bytes change the payload, the seal no
+    // longer matches, and the frame is dropped — it never arms anything.
     let drain = PipeDrain::manual();
     let frame = ProcessToken::simple(42, 5, 1).to_bytes();
 
     assert_eq!(drain.feed(&frame[..10]), 0);
     assert_eq!(drain.feed(b"x"), 0);
-    assert_eq!(drain.feed(&frame[10..]), 1);
-
-    let token = drain.take_armed().expect("the mutated body still parses");
-    assert_ne!(token.task, 42, "the body is opaque by contract");
+    assert_eq!(
+        drain.feed(&frame[10..]),
+        0,
+        "the mutated frame fails the seal"
+    );
+    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
+    assert!(drain.take_armed().is_none(), "a broken frame never arms");
 
     let next = ProcessToken::simple(43, 5, 1).to_bytes();
     assert_eq!(drain.feed(&next), 1, "the next magic re-synchronizes");
@@ -343,12 +354,13 @@ fn state_chunks_do_not_arm_and_corrupt_chunks_are_dropped() {
 
     let drain = PipeDrain::manual();
     let mut torn = frames[0].to_bytes();
-    torn[44 - 1] ^= 0xFF; // break the chunk CRC
+    torn[44 - 1] ^= 0xFF; // break the frame seal
     assert_eq!(
         drain.feed(&torn),
-        1,
-        "the frame parses, the chunk is invalid"
+        0,
+        "a frame whose seal fails is not a frame"
     );
+    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
     assert_eq!(drain.feed(&frames[1].to_bytes()), 1);
     assert_eq!(drain.feed(&frames[2].to_bytes()), 1);
 

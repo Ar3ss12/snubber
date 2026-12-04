@@ -1,6 +1,6 @@
 //! One pool lane: the state that belongs to exactly ONE supervised child.
 //!
-//! A lane owns its drain, so the single `armed` slot, the single `OP_STATE`
+//! A lane owns its drain, so the armed table, the single `OP_STATE`
 //! scratch slot and `take_armed`'s exactly-once contract stay meaningful —
 //! they now describe one worker instead of a merged crowd.
 
@@ -46,8 +46,9 @@ pub struct PoolReap {
     pub exit_code: Option<i32>,
     /// Rescue classification.
     pub class: ReapClass,
-    /// Un-settled token (`Some` only for [`ReapClass::Ambush`]); the APP runs
-    /// the rollback, the crate only hands the bytes back.
+    /// The OLDEST un-settled token (`Some` only for [`ReapClass::Ambush`]); the
+    /// APP runs the rollback, the crate only hands the bytes back. Further
+    /// open transactions come from [`PoolLane::take_rescued_tokens`].
     pub token: Option<ProcessToken>,
     /// Last verified `StateDigest` offered by this child (handoff payload).
     pub state: Option<StateDigest>,
@@ -87,6 +88,9 @@ struct LaneState {
     drain: Option<PipeDrain>,
     reaps: u64,
     rescued: u64,
+    /// Armed tokens that did NOT fit in [`PoolReap::token`] — the rest of
+    /// the table, oldest first.
+    rescued_tokens: Vec<ProcessToken>,
     ambush: u64,
     escape: u64,
     stillborn: u64,
@@ -121,6 +125,7 @@ impl PoolLane {
                 drain: None,
                 reaps: 0,
                 rescued: 0,
+                rescued_tokens: Vec::new(),
                 ambush: 0,
                 escape: 0,
                 stillborn: 0,
@@ -135,6 +140,17 @@ impl PoolLane {
     /// must not park the remaining lanes.
     fn state(&self) -> MutexGuard<'_, LaneState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the RESCUED tokens that did not fit in [`PoolReap::token`].
+    ///
+    /// The drain keeps a TABLE of armed tokens, so a worker that died with
+    /// several transactions open hands back one token in the reap and the
+    /// rest here — oldest first. The app rolls each of them back.
+    #[must_use]
+    pub fn take_rescued_tokens(&self) -> Vec<ProcessToken> {
+        let mut state = self.state();
+        core::mem::take(&mut state.rescued_tokens)
     }
 
     /// Lane index, stamped on every [`PoolReap`] and report row.
@@ -293,7 +309,20 @@ impl PoolLane {
         }
 
         let counters = drain.counters();
-        let token = if deadlock { None } else { drain.take_armed() };
+        // EVERY un-settled transaction comes back: the drain keeps a table,
+        // so a second concurrent arm can no longer hide the first one's
+        // rescue. The oldest rides in the PoolReap, the rest stay in the
+        // lane for `take_rescued_tokens`.
+        let mut tokens = if deadlock {
+            Vec::new()
+        } else {
+            drain.take_armed_all()
+        };
+        let token = if tokens.is_empty() {
+            None
+        } else {
+            Some(tokens.remove(0))
+        };
         let state_digest = drain.take_state();
         let class = if deadlock {
             ReapClass::Deadlocked
@@ -306,6 +335,7 @@ impl PoolLane {
         };
 
         let mut state = self.state();
+        state.rescued_tokens = tokens;
         let decision = state.tracker.note_death(exit_code, now_ms);
         state.reaps = state.reaps.saturating_add(1);
         match class {

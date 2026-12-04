@@ -7,13 +7,17 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 ## 0.7.7 — unreleased
 
 One library change, and it is a correctness fix: the rollback phase view is
-now PER BODY instead of per node (see Fixed). The rest of the release is
-about what the project can prove about itself: the bench suite got the rows
-that were missing, the storm harnesses got a declared report schema plus
-machine identity, and the doc gate got three new oracles — so a published
-number is now re-derived from a committed artifact instead of being asserted
-in prose. The public API grows by one field and one constant; nothing
-breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
+now PER BODY instead of per node (see Fixed). The pipe protocol is the
+second: every wire frame now carries a checksum, and the drain keeps a
+TABLE of armed transactions instead of one slot (see Fixed). The rest of
+the release is about what the project can prove about itself: the bench
+suite got the rows that were missing, the storm harnesses got a declared
+report schema plus machine identity, and the doc gate got three new
+oracles — so a published number is now re-derived from a committed
+artifact instead of being asserted in prose. The public API grows
+additively (new methods and constants; no signature changed, nothing
+removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
+202 pass).
 
 ### Added
 
@@ -144,8 +148,56 @@ breaks (`cargo semver-checks` against v0.7.6: 202 checks, 202 pass).
   and the POSIX figures from Stress #149 replace the 2026-10-30 set and the
   pre-schema-2 CI rows in BENCHMARKS.md; `docs/evidence/README.md` records the
   exact command behind each new artifact and why the older sets stay.
+- The wire frames are SEALED. Every `ProcessToken` frame carries a CRC32
+  over its body in the last four payload bytes, and `SnubScanner` drops a
+  frame whose seal does not match — counted, never armed. The magic stays a
+  SYNC WORD; the seal is what makes a frame a frame. New public handles:
+  `ProcessToken::seal()`, `ProcessToken::from_body_bytes_verified()`,
+  `snubber::TOKEN_DATA_LEN` (24 B of app data) and
+  `snubber::TOKEN_CRC_OFFSET` (where the seal starts).
+- The drain keeps a TABLE of armed tokens instead of ONE slot:
+  `PipeDrain::take_armed_all()` hands back every transaction that was open
+  at death (oldest first), `armed_count()` and `arm_overflow()` report the
+  table's state, and `snubber::ARMED_SLOTS_MAX` (64) is its published
+  ceiling. `await_post_mortem_all()` is the post-mortem twin, and
+  `PoolLane::take_rescued_tokens()` hands back the tokens that did not fit
+  in `PoolReap::token`.
+- `PipeDrain::crc_failures()` and `PipeDrain::legacy_frames()` — the wire
+  census: how many frames were dropped for a bad seal, and how many
+  unsealed (legacy) frames were accepted.
 
 ### Fixed
+
+- The pipe protocol could be FORGED by ordinary output. The framing magic
+  `SNUB` is a public literal and the 44 B frame carried NO checksum, so the
+  literal bytes `SNUB` inside a worker's stdout (a log line, a dump)
+  followed by 40 bytes of prose parsed as a frame: an unknown opcode in that
+  fake body ARMED a garbage emergency token — a spurious rollback in the
+  supervisor — and the real frame was swallowed. The crate's own 512 B
+  snapshot frame shares the magic, so the collision was reachable with no
+  attacker at all. Every frame now carries a CRC32 seal over the body; the
+  scanner drops what does not match (`crc_failures()`), and the wire version
+  is learned from the FIRST frame, so an older child keeps working
+  (`legacy_frames()`). The seal is error detection, not authentication: a
+  producer that recomputes the CRC still forges a frame.
+- A second arm ERASED the first one's rescue. The drain kept exactly ONE
+  armed slot, so two transactions armed on one pipe at the same time left
+  only the last one rescuable; the reap then reported a genuine ambush as a
+  clean escape and skipped the emergency handler. The drain now keeps a
+  TABLE of armed transactions, each settled only by the commit that NAMES
+  it, and hands back every open transaction.
+- `take_stdin_digest()` read 64 bytes BLIND — no checksum at all — so any
+  64 bytes on the child's stdin became a "digest" and the successor restored
+  corrupted state. The parent now writes 68 B (the digest + a 4 B CRC32
+  seal) and the child verifies it: a torn write or a bad seal yields
+  `None` and the successor starts cold.
+- The visible telemetry no longer carries the crate's name: the health
+  pulse is `[PROTECTION PULSE]`, the triage line is
+  `[PROTECTION TRIAGE]`, the fault console line is
+  `[protection:<level>][<kind>]` and the alert line is
+  `[PROTECTION:ALERT]`. The public type names (`SnubberNode`,
+  `SnubberGuard`, `SnubberError`) are unchanged — renaming them would
+  break every user.
 
 - Mixed telemetry in the rollback phase under `max_in_flight > 1`. The node
   kept `epoch`, `task_id` and the clock stamp as three NODE-GLOBAL

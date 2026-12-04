@@ -1383,7 +1383,7 @@ pub enum SnubberError<E> {
 impl<E: core::fmt::Display> core::fmt::Display for SnubberError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Admission(err) => write!(f, "snubber admission refusal: {err:?}"),
+            Self::Admission(err) => write!(f, "protection admission refusal: {err:?}"),
             Self::Work(err) => write!(f, "protected work failed: {err}"),
         }
     }
@@ -5364,7 +5364,7 @@ impl SnubberNode {
             let level = level_from_u32(level_u32);
             if outcome.frame {
                 outcome.line = Some(format!(
-                    "[SNUB:ALERT] node=\"{}\" kind={:?} count={} depth={} file={} line={}",
+                    "[PROTECTION:ALERT] node=\"{}\" kind={:?} count={} depth={} file={} line={}",
                     record.node,
                     record.kind,
                     outcome.snapshot.reported[record.kind.index()],
@@ -5381,7 +5381,7 @@ impl SnubberNode {
                     None => String::new(),
                 };
                 outcome.line = Some(format!(
-                    "[snubber:{}][{:?}] {:?} at {}:{} ({}) — {text}{detail} [used {used}/{cap}]",
+                    "[protection:{}][{:?}] {:?} at {}:{} ({}) — {text}{detail} [used {used}/{cap}]",
                     record.node, level, record.kind, record.file, record.line, record.header,
                 ));
             }

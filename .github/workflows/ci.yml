@@ -467,6 +467,12 @@ jobs:
           # every gate. The suite scales its wall-clock constants under
           # #[cfg(miri)].
           cargo miri test --locked --test rollback_phase
+          # The wire seal and the armed table are hand-written byte and
+          # table logic: the seal decides what is a FRAME, and the table
+          # decides what is a RESCUE. Both must run under Miri, or a
+          # forged-frame or lost-rescue regression passes every gate.
+          cargo miri test --locked --test wire_seal
+          cargo miri test --locked --test drain_feed
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
