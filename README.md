@@ -148,7 +148,8 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 * **A frame is a frame only if its producer is known.** The token frame
   carries a CRC32 seal, and when the channel is shared the 48-byte
   authenticated frame carries a keyed tag instead; a pool lane executes only
-  the tokens that name its own resource.
+  the tokens that name its own resource. A private protocol channel is one
+  call: stdout carries frames, stderr carries logs.
 * **Refusals carry telemetry.** Bulkhead, breaker and three priority lanes
   answer with `retry_after_ms` and queue depth; shedding is counted, never a
   fake success, and under the default policies capacity pressure never trips

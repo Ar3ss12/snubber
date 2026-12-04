@@ -988,6 +988,141 @@ impl StateDigest {
     }
 }
 
+/// The PROTOCOL SINK: a writer that carries frames and nothing else.
+///
+/// One sink, ONE wire. A `ProtocolWriter` either speaks the sealed wire
+/// (44 B frames, CRC32 seal) or the authenticated wire (48 B frames, keyed
+/// tag) — it cannot mix them, so a producer can never half-sign a stream
+/// and hand its supervisor a channel that verifies nothing.
+///
+/// THE CONTRACT: everything this writer writes goes to the protocol
+/// channel and nothing else does. The child's LOGS belong on stderr; the
+/// crate's own console output already goes there. A log line on the
+/// protocol channel is a frame attempt: the scanner drops it and counts
+/// it, and on the plain wire that is exactly the hole the authenticated
+/// wire closes.
+///
+/// `ProtocolWriter::stdout()` is the channel of a supervised child:
+/// stdout carries frames, stderr carries logs.
+#[derive(Debug)]
+pub struct ProtocolWriter<W: std::io::Write> {
+    out: W,
+    key: Option<AuthKey>,
+}
+
+impl<W: std::io::Write> ProtocolWriter<W> {
+    /// A sink on the SEALED wire (44 B frames).
+    #[must_use]
+    pub fn new(out: W) -> Self {
+        Self { out, key: None }
+    }
+
+    /// A sink on the AUTHENTICATED wire (48 B frames, keyed tag).
+    ///
+    /// Every frame this writer emits carries the tag, so a channel that
+    /// also carries log lines cannot be used to forge a token.
+    #[must_use]
+    pub fn with_key(out: W, key: AuthKey) -> Self {
+        Self {
+            out,
+            key: Some(key),
+        }
+    }
+
+    /// Write one token frame on the wire this sink speaks.
+    ///
+    /// # Errors
+    /// Whatever the sink returns.
+    pub fn write_token(&mut self, token: ProcessToken) -> std::io::Result<()> {
+        match self.key {
+            Some(ref key) => token.write_to_authenticated(&mut self.out, key),
+            None => token.write_to(&mut self.out),
+        }
+    }
+
+    /// Write the three `OP_STATE` frames of a state digest.
+    ///
+    /// # Errors
+    /// Whatever the sink returns.
+    pub fn write_digest(&mut self, digest: StateDigest) -> std::io::Result<()> {
+        match self.key {
+            Some(ref key) => digest.write_to_authenticated(&mut self.out, key),
+            None => digest.write_to(&mut self.out),
+        }
+    }
+
+    /// Push the buffered frames to the channel.
+    ///
+    /// # Errors
+    /// Whatever the sink returns.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+
+    /// The sink, for the rare case the app needs the raw writer.
+    pub fn inner(&mut self) -> &mut W {
+        &mut self.out
+    }
+}
+
+impl ProtocolWriter<std::io::Stdout> {
+    /// The stdout sink — the protocol channel of a supervised child.
+    ///
+    /// stdout carries FRAMES; the child's logs go to stderr.
+    #[must_use]
+    pub fn stdout() -> Self {
+        Self {
+            out: std::io::stdout(),
+            key: None,
+        }
+    }
+
+    /// The stdout sink on the AUTHENTICATED wire.
+    #[must_use]
+    pub fn stdout_with_key(key: AuthKey) -> Self {
+        Self {
+            out: std::io::stdout(),
+            key: Some(key),
+        }
+    }
+}
+
+/// Spawn a child whose STDOUT is a PRIVATE PROTOCOL CHANNEL.
+///
+/// The recipe in one call: the child's stdout becomes the protocol pipe
+/// (the parent reads it with a [`PipeDrain`]), and the child's stderr
+/// stays where the app put it — by default inherited, so the child's LOGS
+/// reach the parent's console and never the protocol channel.
+///
+/// With a key the drain DEMANDS the authenticated wire: a plain frame is
+/// refused (its CRC is public), and a frame whose keyed tag does not
+/// verify is dropped and counted.
+///
+/// The child's own side is the mirror image: it writes frames with a
+/// [`ProtocolWriter`] and its logs with `eprintln!`.
+///
+/// # Errors
+/// Whatever `spawn` returns, plus a missing pipe (the platform did not
+/// hand the child a piped stdout).
+pub fn spawn_protocol_child(
+    cmd: &mut std::process::Command,
+    key: Option<AuthKey>,
+) -> std::io::Result<(std::process::Child, PipeDrain)> {
+    cmd.stdout(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "the child was spawned without a piped stdout",
+        )
+    })?;
+    let drain = match key {
+        Some(key) => PipeDrain::spawn_with_key(stdout, key),
+        None => PipeDrain::spawn(stdout),
+    };
+    Ok((child, drain))
+}
+
 /// Build the `Aborted` death event (Path-1 emit).
 /// v0.4 honest: death is `ProcessDied`, never masked (D3 closed).
 /// Return is `SnubberEvent` (already `#[must_use]` at the type).
@@ -1920,7 +2055,7 @@ impl Supervisor {
 
         let mut clock = GenerationClock::new();
         let current_gen = clock.generation();
-        println!("[SUPERVISOR:START] gen={current_gen} worker_flag={worker_flag}");
+        eprintln!("[SUPERVISOR:START] gen={current_gen} worker_flag={worker_flag}");
 
         let current_exe = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -1959,7 +2094,7 @@ impl Supervisor {
         };
 
         let pid = child.id();
-        println!("[SUPERVISOR:SPAWN] child_pid={pid} gen={current_gen}");
+        eprintln!("[SUPERVISOR:SPAWN] child_pid={pid} gen={current_gen}");
 
         if let Some(stdout) = child.stdout.take() {
             let drain = PipeDrain::spawn(stdout);
@@ -1971,7 +2106,7 @@ impl Supervisor {
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            println!("[SUPERVISOR:TERMINATED] child_pid={pid} status={status:?}");
+                            eprintln!("[SUPERVISOR:TERMINATED] child_pid={pid} status={status:?}");
                             break;
                         }
                         Ok(None) => {
@@ -1982,7 +2117,7 @@ impl Supervisor {
                                 );
                                 let _ = child.kill();
                                 let status = child.wait();
-                                println!("[SUPERVISOR:KILLED] child_pid={pid} status={status:?}");
+                                eprintln!("[SUPERVISOR:KILLED] child_pid={pid} status={status:?}");
                                 cause = Some(DeathCause::HangTimeout);
                                 break;
                             }
@@ -1999,7 +2134,7 @@ impl Supervisor {
                                         );
                                         let _ = child.kill();
                                         let status = child.wait();
-                                        println!(
+                                        eprintln!(
                                             "[SUPERVISOR:KILLED] child_pid={pid} status={status:?}"
                                         );
                                         cause = policy.death_cause();
@@ -2034,11 +2169,11 @@ impl Supervisor {
                 }
             } else {
                 let status = child.wait();
-                println!("[SUPERVISOR:TERMINATED] child_pid={pid} status={status:?}");
+                eprintln!("[SUPERVISOR:TERMINATED] child_pid={pid} status={status:?}");
             }
 
             if let Some(cause) = cause {
-                println!(
+                eprintln!(
                     "[SUPERVISOR:DEATH_CAUSE] child_pid={pid} cause=\"{}\"",
                     cause.reason()
                 );
@@ -2050,13 +2185,13 @@ impl Supervisor {
             // `with_eof_grace`). The rule lives in one public function so
             // an application-side supervisor cannot miss the grace.
             if let Some(token) = await_post_mortem(&drain, eof_grace_ms) {
-                println!(
+                eprintln!(
                     "[SUPERVISOR:RECOVER] child_pid={pid} rescue_token=0x{:X} opcode={} task={}",
                     token.task, token.opcode, token.task
                 );
                 on_dead_token(token);
             } else {
-                println!("[SUPERVISOR:CLEAN] child_pid={pid} status=all_settled");
+                eprintln!("[SUPERVISOR:CLEAN] child_pid={pid} status=all_settled");
             }
         } else {
             let _ = child.wait();
@@ -2066,7 +2201,7 @@ impl Supervisor {
         // One-shot supervision: this call does NOT spawn a successor —
         // it bumps the lineage so the NEXT invocation (the caller's
         // restart loop) mints a fresh generation, then returns.
-        println!("[SUPERVISOR:LINEAGE_BUMP] gen={next_gen} restart=caller_decides");
+        eprintln!("[SUPERVISOR:LINEAGE_BUMP] gen={next_gen} restart=caller_decides");
         true
     }
 

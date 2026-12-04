@@ -98,6 +98,36 @@ impl AuthKey {
         Some(Self(out))
     }
 
+    /// This key as 32 ASCII hex digits.
+    ///
+    /// The inverse of [`AuthKey::from_hex`], ready for an environment
+    /// variable or a file: `cmd.env("SNUBBER_KEY", std::str::from_utf8(&key.hex())?)`.
+    ///
+    /// The provisioning path hands the same string to both ends. Lowercase,
+    /// no separators.
+    #[inline]
+    #[must_use]
+    pub fn hex(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.write_hex(&mut out);
+        out
+    }
+
+    /// Read a key from an environment variable (32 hex digits).
+    ///
+    /// The provisioning path: the parent hands the child the key in the
+    /// ENVIRONMENT, never in ARGV — argv is visible to every process on
+    /// the machine, an environment variable is not.
+    ///
+    /// `None` when the variable is absent, empty or malformed: a
+    /// truncated key must never become a predictable key.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn from_env(name: &str) -> Option<Self> {
+        let raw = std::env::var(name).ok()?;
+        Self::from_hex(raw.trim())
+    }
+
     /// Write this key as 32 hex digits into `out`.
     ///
     /// The inverse of [`AuthKey::from_hex`]: the provisioning path

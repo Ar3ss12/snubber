@@ -1220,6 +1220,84 @@ authenticated wire is what you use when the channel cannot be private.
 Give the child its own pipe (its stdout carries the protocol, its logs go
 to stderr) when you can; sign the frames when you cannot.
 
+### 4.4b A private protocol channel (stdout = frames, stderr = logs)
+
+The trust boundary of the wire is the CHANNEL. If the protocol shares a
+pipe with log output, then a log line is a frame attempt and a third
+party with access to the pipe is a frame author. The crate cannot create
+OS pipes for the app (§#![forbid(unsafe_code)]§, zero-dep: passing a handle is
+unsafe and platform-specific), so it gives the app the INSTRUMENTS and
+the app owns the wiring.
+
+**The rule, three lines:**
+
+1. the child's STDOUT carries FRAMES and nothing else;
+2. the child's LOGS go to STDERR (§eprintln!§);
+3. the KEY travels in the ENVIRONMENT, never in argv — argv is visible to
+   every process on the machine.
+
+**The instruments:**
+
+| Instrument | What it does |
+|---|---|
+| §snubber::spawn_protocol_child(cmd, key)§ | spawns the child with stdout PIPED and returns §(Child, PipeDrain)§; with a key the drain DEMANDS the authenticated wire |
+| §snubber::ProtocolWriter§ | the protocol sink: ONE wire per sink, so a plain frame can never land in a keyed channel — §write_token§, §write_digest§, §flush§ |
+| §ProtocolWriter::stdout()§ / §stdout_with_key(key)§ | the sink of a supervised child |
+| §snubber::AuthKey::from_env(name)§ | the child reads the key from the environment; §None§ for a missing or malformed value |
+| §snubber::AuthKey::hex()§ | the parent writes the key into the environment (32 hex digits) |
+| §snubber::PipeDrain::spawn_with_key(reader, key)§ | the reader side, when the app spawns the child itself |
+
+**Parent side:**
+
+§§§rust
+use snubber::{spawn_protocol_child, AuthKey};
+
+// The key comes from the app's own store (the OS CSPRNG minted it).
+let key = AuthKey::from_env("SNUBBER_KEY").ok_or("no key")?;
+let mut cmd = std::process::Command::new(exe);
+// The key rides in the ENV — never in argv.
+cmd.env("SNUBBER_KEY", std::str::from_utf8(&key.hex())?);
+
+// ONE call: stdout becomes the protocol pipe, the drain reads it.
+let (mut child, drain) = spawn_protocol_child(&mut cmd, Some(key))?;
+// drain.counters().arms, drain.expired(lease_ms), drain.take_armed_all() ...
+§§§
+
+**Child side:**
+
+§§§rust
+use snubber::{AuthKey, ProcessToken, ProtocolWriter};
+
+let key = AuthKey::from_env("SNUBBER_KEY").ok_or("no key")?;
+eprintln!("[worker] a log line — this belongs on stderr");   // LOGS -> stderr
+let mut protocol = ProtocolWriter::stdout_with_key(key);      // FRAMES -> stdout
+protocol.write_token(ProcessToken::simple(task_id, opcode, tag))?;
+protocol.flush()?;
+§§§
+
+**What the crate guarantees:** its own output never touches stdout. The
+supervisor's lifecycle lines (§[SUPERVISOR:…]§) go to stderr, and the
+fault console already did. A crate that printed its own diagnostics into
+the middle of a frame stream would be the very hole the wire closes —
+the oracle §tests/protocol_channel.rs::the_crate_never_writes_to_stdout§
+scans §src/§ and fails the suite on the first bare §println!§.
+
+**What it does NOT buy:** separation stops INJECTION; the keyed tag stops
+FORGERY. The channel is private only as far as the OS allows — a
+compromised child owns the write end, and a third party with access to
+the pipe can still write garbage into it (the scanner drops and counts
+that). Do both: a private channel AND a keyed frame.
+
+**Runnable:** §examples/21_private_protocol_channel.rs§ — the parent
+spawns the child on a private channel, the child writes a log line and
+one signed frame, the parent proves the frame arrived, kills the child
+and takes the rescue:
+
+§§§powershell
+cargo run --example 21_private_protocol_channel
+# [PROTOCOL] frames=1 arms=1 rescue=1 task=Some(7) seal_failures=0 auth_failures=0
+§§§
+
 ### Out-of-Process Hard Termination Harness (10,000 OS Kills):
 The architecture has been verified against **10,000 real Windows `TerminateProcess` executions** without a single pipe deadlock or lost token. Every reap is classified: **true ambush** (an armed token was still pending at death), **clean escape** (at least one commit was observed) or **stillborn** (no commit and no armed token, typically a kill during process startup). The three counters sum to `reaped` on every run.
 
@@ -2308,6 +2386,9 @@ never disagree with the chapter map above.
 | `PipeDrain::manual_with_key` / `spawn_with_key` / `drain_sync_with_key` | 4 / std | one key per drain | The AUTHENTICATED wire (`SNUK`, 48 B): a frame is a token only if its keyed tag verifies. A plain CRC frame on a keyed drain is REFUSED (`auth_failures()`) — its checksum is public — and an authenticated frame on a keyless drain is refused too (`seal_failures()` counts a tag that did not verify) |
 | `ProcessToken::to_bytes_authenticated` / `write_to_authenticated` | 4 / core / std | 48-byte frame, 8 B tag | Sign a frame instead of writing the plain one; the tag covers task + opcode + payload data, the comparison is constant time, and the same primitive MACs a state file on disk |
 | `PoolLane::take_refused_tokens` / `foreign_tokens` | 4 / std | one lane lock each | Authorization: a token naming ANOTHER lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware; a multi-lane app namespaces its ids with `namespace_task` |
+| `spawn_protocol_child(cmd, key)` | 4 / std | one pipe + one drain | Spawn the child with stdout PIPED: that pipe is the PROTOCOL CHANNEL and the returned drain reads it; with a key the drain demands the authenticated wire. The child's logs go to stderr — stdout carries frames and nothing else |
+| `ProtocolWriter` (+ `stdout` / `stdout_with_key`) | 4 / std | one sink, one wire | The protocol sink of a child: `write_token` / `write_digest` / `flush`. One wire per sink, so a plain frame can never land in a keyed channel |
+| `AuthKey::from_env(name)` / `AuthKey::hex()` | 4 / core (`from_env`: std) | 32 hex digits | Key provisioning through the ENVIRONMENT, never argv — argv is visible to every process on the machine; a missing or malformed value is refused, never repaired |
 | `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
 | `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |

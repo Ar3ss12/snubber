@@ -609,6 +609,32 @@ simply misconfigured.
 Verification: `cargo test --test supervisor_pool` (a foreign token, a mixed
 pipe, the legacy un-namespaced form).
 
+### Invariant 19: The Protocol Channel Carries Frames and Nothing Else
+
+The channel is the trust boundary. If the protocol shares a pipe with
+log output, a log line is a frame attempt and a third party with access
+to the pipe is a frame author.
+
+- The crate never writes to STDOUT. Its own diagnostics — the fault
+  console and the supervisor's lifecycle lines — go to stderr, so the
+  crate cannot put a line of prose into the middle of a frame stream.
+  The oracle scans §src/§ and fails on the first bare §println!§.
+- One sink, one wire: a §ProtocolWriter§ speaks the sealed wire or the
+  authenticated wire, never both, so a producer cannot half-sign a
+  stream and hand the supervisor a channel that verifies nothing.
+- The key travels in the ENVIRONMENT, never in argv: argv is visible to
+  every process on the machine. A missing or malformed value is refused
+  (§AuthKey::from_env§ returns §None§), never repaired into a
+  predictable key.
+- Separation stops INJECTION; the keyed tag stops FORGERY. A private
+  channel without a key still accepts a frame from anyone who can write
+  into it; a keyed frame without a private channel still lands in a pipe
+  full of logs. The two are complements, not alternatives.
+
+Verification: §cargo test --test protocol_channel§ (the two ends agree,
+the two ends cannot disagree silently, the child's log line never
+reaches the channel, the crate never writes to stdout).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

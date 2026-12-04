@@ -191,9 +191,44 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
 - `tests/wire_auth.rs` — the tripwires for the authenticated wire: a forged
   frame, a wrong key, the wrong wire in both directions, a torn frame, a
   poisoned state digest, and a log line carrying the magic.
+- `snubber::ProtocolWriter` — the PROTOCOL SINK: one sink, one wire.
+  It writes token frames and state digests to any §std::io::Write§
+  (§write_token§ / §write_digest§ / §flush§), and a sink built
+  §with_key§ can only ever emit the authenticated frame — a plain frame
+  cannot land in a keyed channel. §ProtocolWriter::stdout()§ /
+  §stdout_with_key(key)§ are the sinks of a supervised child: stdout
+  carries FRAMES, the child's logs go to stderr.
+- `snubber::spawn_protocol_child(cmd, key)` — a private protocol
+  channel in ONE call: the child's stdout is piped, the returned
+  §PipeDrain§ reads it, and with a key the drain demands the
+  authenticated wire. The crate cannot create OS pipes itself (§unsafe§
+  and platform-specific), so it wires the app's own §Command§ instead.
+- `AuthKey::hex()§ and `AuthKey::from_env(name)` — key
+  provisioning through the ENVIRONMENT, never argv (argv is visible to
+  every process on the machine). A missing or malformed value is refused,
+  never repaired into a predictable key.
+- `examples/21_private_protocol_channel.rs` — the recipe, runnable:
+  the parent spawns the child on a private channel and hands the key over
+  in the environment, the child writes a LOG LINE to stderr and one
+  signed FRAME to stdout, and the parent proves the frame arrived
+  (§frames=1 arms=1 rescue=1§) before it kills the child and takes the
+  rescue.
+- `tests/protocol_channel.rs` — eight cases: the two ends agree,
+  the two ends CANNOT disagree silently (a plain writer cannot reach a
+  keyed drain and the other way round), one sink speaks exactly one
+  wire, the key comes from the environment, the child's log line never
+  reaches the channel, and the crate never writes to stdout.
 
 ### Changed
 
+- The supervisor's own lifecycle lines (§[SUPERVISOR:…]§) now go to
+  STDERR, not stdout. Stdout is the PROTOCOL CHANNEL: a crate that
+  printed its own diagnostics into the middle of a frame stream would be
+  the very hole the wire closes. The fault console already wrote to
+  stderr; the supervisor did not, and a supervisor that is itself a
+  supervised worker polluted its parent's channel. The oracle
+  §tests/protocol_channel.rs::the_crate_never_writes_to_stdout§ scans
+  §src/§ and fails the suite on the first bare §println!§.
 - The snapshot frame carries its OWN magic. `snubber::SNAPSHOT_MAGIC` is
   now `b"SNAP"`; it used to be `b"SNUB"` — the token wire magic. Two wire
   formats that share a magic can be mistaken for each other: a 512 B

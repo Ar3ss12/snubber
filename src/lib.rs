@@ -296,11 +296,11 @@ pub use protect::SafeLockExt;
 
 #[cfg(feature = "std")]
 pub use supervisor::{
-    await_post_mortem, await_post_mortem_all, now_ms, take_stdin_digest, Backoff, ClockFn,
-    DeathCause, DrainCounters, GenerationClock, MemoryPolicy, NoOrphanGuard, OrphanGuard,
-    PipeDrain, RestartDecision, RestartPolicy, RestartTracker, RestartWindow, Rotation,
-    RotationHandoff, RotationPolicy, RotationStep, StateDigest, Supervisor, TokenRollback,
-    ARMED_SLOTS_MAX, STATE_LEN,
+    await_post_mortem, await_post_mortem_all, now_ms, spawn_protocol_child, take_stdin_digest,
+    Backoff, ClockFn, DeathCause, DrainCounters, GenerationClock, MemoryPolicy, NoOrphanGuard,
+    OrphanGuard, PipeDrain, ProtocolWriter, RestartDecision, RestartPolicy, RestartTracker,
+    RestartWindow, Rotation, RotationHandoff, RotationPolicy, RotationStep, StateDigest,
+    Supervisor, TokenRollback, ARMED_SLOTS_MAX, STATE_LEN,
 };
 
 #[cfg(feature = "std")]
