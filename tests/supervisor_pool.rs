@@ -7,6 +7,7 @@
 
 use snubber::pool::{
     namespace_task, task_lane, task_local, PoolConfig, PoolError, ReapClass, WorkerPool, MAX_LANES,
+    REFUSED_SLOTS_MAX,
 };
 use snubber::{
     Backoff, MemoryVerdict, PipeDrain, ProcessToken, RestartDecision, RestartPolicy, RestartWindow,
@@ -1028,5 +1029,47 @@ fn a_mixed_pipe_rescues_the_own_token_and_refuses_the_foreign_one() {
     assert!(
         lane.take_rescued_tokens().is_empty(),
         "the rescue table holds nothing foreign"
+    );
+}
+
+/// The refused list is BOUNDED: a broken child that floods the pipe with
+/// foreign tokens must not be able to eat the supervisor's memory. The
+/// lane keeps the NEWEST REFUSED_SLOTS_MAX and counts every token it
+/// dropped -- a flood must be visible, never silent.
+#[test]
+fn a_flooding_child_cannot_grow_the_refused_list_without_limit() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+
+    // Three generations, each arming a FULL armed table of foreign
+    // tokens: every one of them is refused, none of them is executed.
+    for pid in [7_001, 7_002, 7_003] {
+        let frames: Vec<ProcessToken> = (0..64u64)
+            .map(|i| ProcessToken::simple(namespace_task(5, i), 9, 1))
+            .collect();
+        lane.attach(pid, drain_of(&frames)).expect("attach lane 1");
+        let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+        assert_eq!(
+            reap.class,
+            ReapClass::Ambush,
+            "the hardware is still held: the death is not a clean escape"
+        );
+    }
+
+    assert_eq!(lane.foreign_tokens(), 192, "every refusal is counted");
+    assert_eq!(
+        lane.refused_overflow(),
+        128,
+        "the tokens beyond the ceiling are counted, not silent"
+    );
+    let refused = lane.take_refused_tokens();
+    assert_eq!(
+        refused.len(),
+        REFUSED_SLOTS_MAX,
+        "the kept list never exceeds the ceiling"
+    );
+    assert!(
+        refused.iter().all(|token| task_lane(token.task) == 5),
+        "and every kept token is a refused one"
     );
 }

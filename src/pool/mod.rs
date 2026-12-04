@@ -42,7 +42,7 @@ pub mod lane;
 pub mod report;
 pub mod task;
 
-pub use lane::{PoolLane, PoolReap, ReapClass};
+pub use lane::{PoolLane, PoolReap, ReapClass, REFUSED_SLOTS_MAX};
 pub use report::{LaneSnapshot, PoolReport, PoolTotals};
 pub use task::{namespace_task, task_lane, task_local, LANE_SHIFT, MAX_LANES, TASK_LOCAL_MASK};
 

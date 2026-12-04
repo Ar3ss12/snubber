@@ -189,6 +189,21 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+/// True when a body carries a frame MAGIC inside it.
+///
+/// A LEGACY frame (zero seal -- an older child that predates the seal) is
+/// task + opcode + payload: a real legacy producer never puts a frame
+/// magic inside its own body. A magic in the body means the magic we
+/// matched was FALSE -- text that happened to align -- and the real frame
+/// behind it must not be swallowed.
+fn body_carries_magic(body: &[u8]) -> bool {
+    if body.len() < 4 {
+        return false;
+    }
+    body.windows(4)
+        .any(|w| w == &TOKEN_MAGIC[..] || w == &TOKEN_MAGIC_AUTH[..])
+}
+
 impl ProcessToken {
     /// Build from parts (worker side, no alloc).
     #[inline]
@@ -435,6 +450,21 @@ pub struct SnubScanner {
     key: Option<AuthKey>,
 }
 
+/// What one frame attempt concluded.
+///
+/// The scanner never GUESSES: a frame is a token, a frame failed its
+/// seal, or a frame arrived on the wrong wire. The last verdict is the
+/// one that matters for the stream — a failed frame must not swallow the
+/// next real one.
+enum FrameVerdict {
+    /// A valid frame: the token to deliver.
+    Token(ProcessToken),
+    /// The seal or the keyed tag did not verify (a forgery or corruption).
+    SealFailed,
+    /// The frame arrived on the WRONG wire for this scanner.
+    WireMismatch,
+}
+
 /// Which wire the producer speaks — learned from the FIRST frame.
 ///
 /// One producer owns the pipe, so the first frame decides the wire
@@ -506,6 +536,10 @@ impl SnubScanner {
                 self.body_len += take;
                 chunk = &chunk[take..];
                 if self.body_len == self.body_target {
+                    // The magic and the body are captured BEFORE the
+                    // reset: a FAILED frame needs them to resynchronize
+                    // (a false magic can swallow a real frame).
+                    let magic = self.window;
                     let body = self.body;
                     let target = self.body_target;
                     // Reset BEFORE delivering: a panicking `on_token` caught
@@ -513,79 +547,20 @@ impl SnubScanner {
                     // next push re-enters this branch with `take == 0` and
                     // delivers the same frame twice.
                     self.reset();
-                    let token: Option<ProcessToken> = if target == TOKEN_BODY_AUTH_LEN {
-                        // The AUTHENTICATED wire: the keyed tag decides.
-                        // No key (or a wrong tag) means the frame is not a
-                        // token — dropped and counted, never armed.
-                        // The body arrives WITHOUT the magic, so the frame
-                        // is reassembled here before the tag is checked.
-                        let mut raw = [0u8; TOKEN_FRAME_AUTH_LEN];
-                        raw[0..4].copy_from_slice(&TOKEN_MAGIC_AUTH);
-                        raw[4..].copy_from_slice(&body[..TOKEN_BODY_AUTH_LEN]);
-                        match self.key {
-                            Some(key) if ProcessToken::authenticated_tag_ok(&raw, &key) => {
-                                // The stream speaks a CURRENT wire: a later
-                                // zero-seal frame is garbage, not legacy.
-                                self.mode = WireMode::Sealed;
-                                ProcessToken::from_authenticated_bytes(&raw, &key)
-                            }
-                            Some(_) => {
-                                // The key is present and the tag does not
-                                // match: a FORGERY, not a corruption.
-                                self.seal_failures = self.seal_failures.saturating_add(1);
-                                None
-                            }
-                            None => {
-                                // No key: nobody can verify this frame.
-                                self.auth_failures = self.auth_failures.saturating_add(1);
-                                None
-                            }
+                    match self.classify(&magic, &body[..target], target) {
+                        FrameVerdict::Token(token) => {
+                            frames += 1;
+                            on_token(token);
                         }
-                    } else if self.key.is_some() {
-                        // A PLAIN frame on a scanner that demands
-                        // authentication: the CRC is public, so this frame
-                        // could have been written by anyone. Refused, and
-                        // counted separately — the app must know that its
-                        // producer speaks the wrong wire.
-                        self.auth_failures = self.auth_failures.saturating_add(1);
-                        continue;
-                    } else {
-                        // The SEALED wire: the CRC seal decides.
-                        let mut raw40 = [0u8; TOKEN_BODY_LEN];
-                        raw40.copy_from_slice(&body[..TOKEN_BODY_LEN]);
-                        let want = u32::from_le_bytes([raw40[36], raw40[37], raw40[38], raw40[39]]);
-                        if want == 0 {
-                            // A zero seal marks a LEGACY frame (an older child
-                            // that predates the seal). It is accepted only
-                            // while the stream speaks the legacy wire: once a
-                            // sealed frame proved the producer is current, a
-                            // zero-seal frame is garbage (a snapshot frame
-                            // sharing the pipe, say) and is dropped.
-                            match self.mode {
-                                WireMode::Sealed => {
-                                    self.seal_failures = self.seal_failures.saturating_add(1);
-                                    continue;
-                                }
-                                WireMode::Unknown => self.mode = WireMode::Legacy,
-                                WireMode::Legacy => {}
-                            }
-                            self.legacy_frames = self.legacy_frames.saturating_add(1);
-                        } else if !ProcessToken::body_seal_ok(&raw40) {
-                            // Not a token: a log line, a snapshot frame, or
-                            // corruption. Dropped and counted — never armed.
+                        FrameVerdict::SealFailed => {
                             self.seal_failures = self.seal_failures.saturating_add(1);
-                            continue;
-                        } else if self.mode == WireMode::Unknown {
-                            self.mode = WireMode::Sealed;
+                            frames += self.resync(&magic, &body, target, &mut on_token);
                         }
-                        Some(ProcessToken::from_body_bytes(&raw40))
-                    };
-                    let token = match token {
-                        Some(token) => token,
-                        None => continue,
-                    };
-                    frames += 1;
-                    on_token(token);
+                        FrameVerdict::WireMismatch => {
+                            self.auth_failures = self.auth_failures.saturating_add(1);
+                            frames += self.resync(&magic, &body, target, &mut on_token);
+                        }
+                    }
                 }
             } else {
                 self.window[0] = self.window[1];
@@ -605,6 +580,207 @@ impl SnubScanner {
             }
         }
         frames
+    }
+
+    /// What one frame attempt concluded.
+    ///
+    /// The scanner never GUESSES: a frame is a token, a frame failed its
+    /// seal, or a frame arrived on the wrong wire. The last verdict is
+    /// the one that matters for the stream — a failed frame must not
+    /// swallow the next real one.
+    fn classify(&mut self, magic: &[u8; 4], body: &[u8], target: usize) -> FrameVerdict {
+        if target == TOKEN_BODY_AUTH_LEN {
+            // The AUTHENTICATED wire: the keyed tag decides. The body
+            // arrives WITHOUT the magic, so the frame is reassembled here
+            // before the tag is checked.
+            let mut raw = [0u8; TOKEN_FRAME_AUTH_LEN];
+            raw[0..4].copy_from_slice(magic);
+            raw[4..].copy_from_slice(body);
+            match self.key {
+                Some(key) if ProcessToken::authenticated_tag_ok(&raw, &key) => {
+                    // The stream speaks a CURRENT wire: a later zero-seal
+                    // frame is garbage, not legacy.
+                    self.mode = WireMode::Sealed;
+                    match ProcessToken::from_authenticated_bytes(&raw, &key) {
+                        Some(token) => FrameVerdict::Token(token),
+                        None => FrameVerdict::SealFailed,
+                    }
+                }
+                // The key is present and the tag does not match: a
+                // FORGERY, not a corruption.
+                Some(_) => FrameVerdict::SealFailed,
+                // No key: nobody can verify this frame.
+                None => FrameVerdict::WireMismatch,
+            }
+        } else if self.key.is_some() {
+            // A PLAIN frame on a scanner that demands authentication: the
+            // CRC is public, so this frame could have been written by
+            // anyone. Refused, and counted separately — the app must know
+            // that its producer speaks the wrong wire.
+            FrameVerdict::WireMismatch
+        } else {
+            // The SEALED wire: the CRC seal decides.
+            let mut raw40 = [0u8; TOKEN_BODY_LEN];
+            raw40.copy_from_slice(&body[..TOKEN_BODY_LEN]);
+            let want = u32::from_le_bytes([raw40[36], raw40[37], raw40[38], raw40[39]]);
+            if want == 0 {
+                // A zero seal marks a LEGACY frame CANDIDATE (an older
+                // child that predates the seal). It is accepted only
+                // while the stream speaks the legacy wire: once a sealed
+                // frame proved the producer is current, a zero-seal frame
+                // is garbage (a snapshot frame sharing the pipe, say) and
+                // is dropped.
+                //
+                // AND only when the body carries NO frame magic: a real
+                // legacy frame is task + opcode + payload, never a magic.
+                // A magic in the body means the magic we matched was
+                // FALSE (text that happened to align), and the real frame
+                // behind it must not be swallowed -- the candidate is
+                // refused and the scanner resynchronizes on the inner
+                // magic instead of arming a garbage token.
+                if body_carries_magic(&body[..TOKEN_BODY_LEN]) {
+                    return FrameVerdict::SealFailed;
+                }
+                match self.mode {
+                    WireMode::Sealed => return FrameVerdict::SealFailed,
+                    WireMode::Unknown => self.mode = WireMode::Legacy,
+                    WireMode::Legacy => {}
+                }
+                self.legacy_frames = self.legacy_frames.saturating_add(1);
+                FrameVerdict::Token(ProcessToken::from_body_bytes(&raw40))
+            } else if !ProcessToken::body_seal_ok(&raw40) {
+                // Not a token: a log line, a snapshot frame, or corruption.
+                FrameVerdict::SealFailed
+            } else {
+                if self.mode == WireMode::Unknown {
+                    self.mode = WireMode::Sealed;
+                }
+                FrameVerdict::Token(ProcessToken::from_body_bytes(&raw40))
+            }
+        }
+    }
+
+    /// RESYNC after a FAILED frame.
+    ///
+    /// A false magic can swallow a REAL frame: the scanner reads a fixed
+    /// number of bytes after the magic, so a genuine frame whose own
+    /// magic sat inside those bytes is consumed and thrown away. That is
+    /// a denial of service on the channel — one line of garbage costs
+    /// the supervisor a real transaction.
+    ///
+    /// The fix is to look for the NEXT magic INSIDE the bytes we
+    /// consumed, starting ONE BYTE after the false one, and resume from
+    /// there:
+    ///
+    /// * a candidate frame whose body is not complete yet keeps the body
+    ///   bytes we already hold and reads the rest from the stream;
+    /// * a candidate frame of the OTHER wire that fits WHOLE inside the
+    ///   consumed bytes is verified right here.
+    ///
+    /// Shifting by ONE byte (not by a whole frame) is what makes this
+    /// safe: the scanner can never loop on the same magic, and a second
+    /// magic inside the same body is found too.
+    fn resync<F: FnMut(ProcessToken)>(
+        &mut self,
+        magic: &[u8; 4],
+        body: &[u8; TOKEN_BODY_AUTH_LEN],
+        target: usize,
+        on_token: &mut F,
+    ) -> usize {
+        let limit = 4 + target;
+        let mut consumed = [0u8; 4 + TOKEN_BODY_AUTH_LEN];
+        consumed[..4].copy_from_slice(magic);
+        consumed[4..limit].copy_from_slice(&body[..target]);
+
+        let mut frames = 0usize;
+        let mut offset = 1usize;
+        while offset + 4 <= limit {
+            let mut candidate = [0u8; 4];
+            candidate.copy_from_slice(&consumed[offset..offset + 4]);
+            let next_target = if candidate == TOKEN_MAGIC {
+                TOKEN_BODY_LEN
+            } else if candidate == TOKEN_MAGIC_AUTH {
+                TOKEN_BODY_AUTH_LEN
+            } else {
+                offset += 1;
+                continue;
+            };
+            // The body bytes of that candidate we already hold.
+            let have = limit - (offset + 4);
+            if have >= next_target {
+                // The WHOLE candidate frame is inside the bytes we
+                // consumed (only a frame of the OTHER wire can fit
+                // whole): verify it right here.
+                let verdict = self.classify(
+                    &candidate,
+                    &consumed[offset + 4..offset + 4 + next_target],
+                    next_target,
+                );
+                match verdict {
+                    FrameVerdict::Token(token) => {
+                        frames += 1;
+                        on_token(token);
+                        // The bytes AFTER that frame live in the window
+                        // too: seed the magic window with them, so the
+                        // stream's next byte completes the next frame.
+                        self.seed_window(&consumed[..limit]);
+                        return frames;
+                    }
+                    FrameVerdict::SealFailed => {
+                        self.seal_failures = self.seal_failures.saturating_add(1);
+                        offset += 1;
+                    }
+                    FrameVerdict::WireMismatch => {
+                        self.auth_failures = self.auth_failures.saturating_add(1);
+                        offset += 1;
+                    }
+                }
+                continue;
+            }
+            // INCOMPLETE: keep the body bytes we already have and read
+            // the rest from the stream.
+            self.body[..have].copy_from_slice(&consumed[offset + 4..limit]);
+            self.body_len = have;
+            self.body_target = next_target;
+            self.in_body = true;
+            // The window must NAME the candidate: when the body
+            // completes, the frame is classified BY ITS MAGIC (the
+            // authenticated wire rebuilds the whole frame from it).
+            self.window = candidate;
+            return frames;
+        }
+        // NO candidate inside the consumed bytes: keep the shift
+        // register, so a magic that STRADDLES the boundary (three bytes
+        // at the end of the failed frame, one from the next chunk) is
+        // still seen. A cleared window would lose that frame.
+        self.seed_window(&consumed[..limit]);
+        frames
+    }
+
+    /// Re-arm the magic scan from the LAST bytes we consumed.
+    ///
+    /// The window is a shift register: it holds the last four bytes
+    /// seen, so the stream's next byte slides them into place and a
+    /// magic that STRADDLES the boundary (three bytes at the end of the
+    /// failed frame, one from the next chunk) is still found. A cleared
+    /// window would lose that frame.
+    ///
+    /// A magic that ENDS exactly at the boundary was consumed as part
+    /// of the failed frame and never reached the shift register: it is
+    /// detected here, or it is lost.
+    fn seed_window(&mut self, consumed: &[u8]) {
+        let n = consumed.len().min(4);
+        self.window = [0u8; 4];
+        self.window[4 - n..].copy_from_slice(&consumed[consumed.len() - n..]);
+        if self.window == TOKEN_MAGIC {
+            self.in_body = true;
+            self.body_target = TOKEN_BODY_LEN;
+            self.body_len = 0;
+        } else if self.window == TOKEN_MAGIC_AUTH {
+            self.in_body = true;
+            self.body_target = TOKEN_BODY_AUTH_LEN;
+            self.body_len = 0;
+        }
     }
 
     /// Frames dropped because their seal did not verify.

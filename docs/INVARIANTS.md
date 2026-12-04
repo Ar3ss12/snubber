@@ -602,12 +602,16 @@ simply misconfigured.
 - A refused token is never executed, never dropped and never mixed into
   the rescue table: it is COUNTED (`foreign_tokens()`) and KEPT
   (`take_refused_tokens()`), so the app sees it and can decide.
+- The refused list is BOUNDED (`REFUSED_SLOTS_MAX`, 64): the lane keeps the
+  NEWEST refused tokens and COUNTS every one it dropped
+  (`refused_overflow()`). A broken child that floods the pipe must not be
+  able to eat the supervisor's memory.
 - A reap whose tokens were all refused stays an `Ambush`: the hardware is
   still held, so the death is not a clean escape. The reap carries no
   token in that case — the bytes travel in `take_refused_tokens()`.
 
 Verification: `cargo test --test supervisor_pool` (a foreign token, a mixed
-pipe, the legacy un-namespaced form).
+pipe, the legacy un-namespaced form, a flooding child).
 
 ### Invariant 19: The Protocol Channel Carries Frames and Nothing Else
 
@@ -660,6 +664,34 @@ Verification: `cargo test --test supervisor_pool` (an unauthorized
 opcode is refused, an authorized one still rescues, a lane without a
 declaration keeps its authority), `cargo test --test state_handoff`
 (the readers bound-check every field).
+
+### Invariant 21: A Failed Frame Never Swallows the Next Real One
+
+The scanner reads a FIXED number of bytes after a magic. A genuine frame
+whose own magic sat inside those bytes was therefore consumed and thrown
+away: one line of garbage cost the supervisor a real transaction — a
+denial of service on the channel.
+
+- A frame that fails its seal (or arrives on the wrong wire) RESYNCHRONIZES
+  instead of consuming the rest of the stream: the scanner looks for the
+  next magic INSIDE the bytes it consumed, ONE BYTE after the false one, so
+  it can never loop on the same magic and a second magic inside the same
+  body is found too.
+- A candidate whose body is not complete yet keeps the bytes it already
+  holds and reads the rest from the stream; a candidate that fits WHOLE
+  inside the consumed bytes is verified right there.
+- The shift register survives the failure: a magic that STRADDLES the
+  boundary (three bytes at the end of the failed frame, one from the next
+  chunk) is still found.
+- A LEGACY frame (zero seal — an older child that predates the seal) is
+  accepted only when its body carries NO magic: a real legacy frame is
+  task + opcode + payload, never a magic. A candidate that does carry one
+  is refused (counted as a seal failure) and the scanner resynchronizes on
+  the inner magic — garbage can no longer arm a token.
+
+Verification: `cargo test --test wire_seal` (garbage with the magic, two
+magics in the noise, the wrong wire, and a stream of nothing but magics:
+it terminates and counts).
 
 ## 2. Verification Protocol
 

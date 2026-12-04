@@ -7,7 +7,7 @@
 //! text is not a frame — it is dropped, counted, and never armed.
 
 use snubber::diagnostics::SnapshotV1;
-use snubber::{PipeDrain, ProcessToken};
+use snubber::{AuthKey, PipeDrain, ProcessToken};
 
 /// A plain log line carrying the magic must never arm the drain.
 #[test]
@@ -168,4 +168,109 @@ fn a_resealed_forgery_is_accepted_by_design() {
     assert_eq!(drain.take_armed().map(|t| t.task), Some(66));
     // The crate says so out loud: the seal is not a MAC.
     assert!(snubber::crc32_ieee(b"SNUB") != 0, "the checksum is public");
+}
+
+/// THE RESYNC LAW: a false magic must not swallow a REAL frame.
+///
+/// The scanner reads a fixed number of bytes after a magic, so a genuine
+/// frame whose own magic sat INSIDE those bytes was consumed and thrown
+/// away: one line of garbage cost the supervisor a real transaction —
+/// a denial of service on the channel. The resync looks for the next
+/// magic inside the consumed bytes, one byte after the false one.
+#[test]
+fn garbage_with_the_magic_does_not_swallow_the_next_real_frame() {
+    let drain = PipeDrain::manual();
+    let real = ProcessToken::simple(9, 5, 2).to_bytes();
+    let mut chunk = b"[SNUB_ERR] ".to_vec();
+    chunk.extend_from_slice(&real);
+
+    assert_eq!(drain.feed(&chunk), 1, "the real frame still arrives");
+    assert_eq!(drain.take_armed().map(|token| token.task), Some(9));
+    assert_eq!(drain.seal_failures(), 1, "the garbage frame is counted");
+}
+
+/// The same law on the AUTHENTICATED wire, with the exact shape the
+/// audit named: nine bytes of noise carrying the magic, then a real
+/// 48-byte signed frame.
+#[test]
+fn garbage_with_the_authenticated_magic_does_not_swallow_the_next_real_frame() {
+    let key = AuthKey::new([7u8; 16]);
+    let drain = PipeDrain::manual_with_key(key);
+    let real = ProcessToken::simple(9, 5, 2).to_bytes_authenticated(&key);
+    let mut chunk = b"SNUK_ERR ".to_vec();
+    chunk.extend_from_slice(&real);
+
+    assert_eq!(drain.feed(&chunk), 1, "the real frame still arrives");
+    assert_eq!(drain.take_armed().map(|token| token.task), Some(9));
+    assert_eq!(drain.seal_failures(), 1, "the garbage frame is counted");
+    assert_eq!(drain.auth_failures(), 0, "the wire was the right one");
+}
+
+/// Two magics inside the noise: the resync must find the SECOND one
+/// (shifting by a byte, not by a frame) and the real frame must still
+/// arrive.
+#[test]
+fn two_magics_in_the_noise_still_let_the_real_frame_through() {
+    let drain = PipeDrain::manual();
+    let real = ProcessToken::simple(9, 5, 2).to_bytes();
+    let mut chunk = b"SNUB SNUB ".to_vec();
+    chunk.extend_from_slice(&real);
+
+    assert_eq!(drain.feed(&chunk), 1, "the real frame still arrives");
+    assert_eq!(drain.take_armed().map(|token| token.task), Some(9));
+}
+
+/// A frame on the WRONG wire must not swallow the next real one either:
+/// the refusal resynchronizes just like a failed seal does.
+#[test]
+fn a_plain_frame_on_a_keyed_drain_does_not_swallow_the_next_real_frame() {
+    let key = AuthKey::new([9u8; 16]);
+    let drain = PipeDrain::manual_with_key(key);
+    let plain = ProcessToken::simple(3, 5, 1).to_bytes();
+    let real = ProcessToken::simple(9, 5, 2).to_bytes_authenticated(&key);
+    let mut chunk = plain.to_vec();
+    chunk.extend_from_slice(&real);
+
+    assert_eq!(drain.feed(&chunk), 1, "the signed frame still arrives");
+    assert_eq!(drain.take_armed().map(|token| token.task), Some(9));
+    assert_eq!(drain.auth_failures(), 1, "the wrong wire is counted");
+}
+
+/// The resync must TERMINATE: a stream that is nothing but magics must
+/// not spin the scanner (the shift is by a byte, and every resync makes
+/// progress on the stream).
+#[test]
+fn a_stream_of_nothing_but_magics_terminates() {
+    let drain = PipeDrain::manual();
+    let noise = b"SNUB".repeat(500);
+    let frames = drain.feed(&noise);
+    assert_eq!(frames, 0, "no frame in a stream of magics");
+    assert!(drain.seal_failures() > 0, "and the failures are counted");
+    assert_eq!(drain.auth_failures(), 0, "the wire was the right one");
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
+}
+
+/// The same law on the AUTHENTICATED wire: a stream of auth magics on a
+/// keyed drain is a stream of FORGERIES, counted as seal failures.
+#[test]
+fn a_stream_of_auth_magics_on_a_keyed_drain_terminates() {
+    let key = AuthKey::new([3u8; 16]);
+    let drain = PipeDrain::manual_with_key(key);
+    let noise = b"SNUK".repeat(500);
+    let frames = drain.feed(&noise);
+    assert_eq!(frames, 0, "no frame in a stream of magics");
+    assert!(drain.seal_failures() > 0, "the forgeries are counted");
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
+}
+
+/// A stream of auth magics on a PLAIN drain is the WRONG WIRE: counted
+/// apart from a failed seal, and the resync still terminates.
+#[test]
+fn a_stream_of_auth_magics_on_a_plain_drain_terminates() {
+    let drain = PipeDrain::manual();
+    let noise = b"SNUK".repeat(500);
+    let frames = drain.feed(&noise);
+    assert_eq!(frames, 0, "no frame in a stream of magics");
+    assert!(drain.auth_failures() > 0, "the wrong wire is counted");
+    assert_eq!(drain.counters().arms, 0, "nothing armed");
 }

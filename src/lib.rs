@@ -307,7 +307,7 @@ pub use supervisor::{
 pub use pool::{
     namespace_task, task_lane, task_local, LaneSnapshot, PoolConfig, PoolError, PoolLane, PoolReap,
     PoolReport, PoolTotals, ReapClass, WorkerPool, DEFAULT_EOF_GRACE_MS, LANE_SHIFT, MAX_LANES,
-    TASK_LOCAL_MASK,
+    REFUSED_SLOTS_MAX, TASK_LOCAL_MASK,
 };
 
 #[cfg(feature = "std")]

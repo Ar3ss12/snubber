@@ -176,7 +176,8 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   carry it as 32 hex digits). The key's `Debug` prints a fingerprint, never the
   bytes.
 - The AUTHENTICATED wire: `TOKEN_MAGIC_AUTH` (`SNUK`), `TOKEN_FRAME_AUTH_LEN`
-  (48), `TOKEN_BODY_AUTH_LEN` (44), `ProcessToken::to_bytes_authenticated` /
+  (48 = 4 B magic + 36 B body + an 8 B keyed tag), `TOKEN_BODY_AUTH_LEN`
+  (44 = the bytes that follow the magic), `ProcessToken::to_bytes_authenticated` /
   `authenticated_tag_ok` / `from_authenticated_bytes`,
   `ProcessToken::write_to_authenticated`, `StateDigest::write_to_authenticated`,
   `SnubScanner::with_key` and `PipeDrain::{manual, spawn, drain_sync}_with_key`
@@ -213,6 +214,11 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   signed FRAME to stdout, and the parent proves the frame arrived
   (§frames=1 arms=1 rescue=1§) before it kills the child and takes the
   rescue.
+- `snubber::REFUSED_SLOTS_MAX` (64) and `PoolLane::refused_overflow()` —
+  the refused list is BOUNDED. The lane keeps the NEWEST 64 refused tokens
+  and COUNTS every one it dropped: a broken child that floods the pipe with
+  foreign tokens must not be able to eat the supervisor's memory, and a
+  flood must be visible, never silent.
 - `PoolLane::allow_rollback_opcodes(list)` and
   `PoolLane::unauthorized_opcodes()` — the lane's OWN opcode vocabulary.
   The namespace says whose hardware a token names; the opcode says what
@@ -254,6 +260,23 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
 
 ### Fixed
 
+- A FALSE magic could swallow a REAL frame. The scanner reads a fixed
+  number of bytes after a magic, so a genuine frame whose own magic sat
+  inside those bytes was consumed and thrown away: one line of garbage
+  cost the supervisor a real transaction — a denial of service on the
+  channel. A failed frame now RESYNCHRONIZES: the scanner looks for the
+  next magic INSIDE the bytes it consumed, one byte after the false one,
+  and recovers the frame behind it (a partial body is kept and completed
+  from the stream). The shift register survives the failure, so a magic
+  that straddles the boundary is still found.
+- A zero-seal (LEGACY) frame could be IMPERSONATED by text. The legacy
+  exception accepts a frame whose seal field is zero — but a real legacy
+  frame never carries a magic inside its body. A candidate that does is
+  refused (counted as a seal failure) and the scanner resynchronizes on
+  the inner magic, so garbage can no longer arm a token.
+- The User Guide's wire table said "48 B (44 B body + an 8 B keyed tag)" —
+  and 44 + 8 is not 48. Both wires are now written as 4 B magic + 36 B
+  body + the seal (4 B CRC32) or the keyed tag (8 B).
 - A broken (or hijacked) child could make the supervisor release ANOTHER
   lineage's hardware. A rescued token carries only `(task, opcode, payload)`, and
   the lane executed whatever it found: a token naming another lane's

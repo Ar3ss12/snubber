@@ -17,6 +17,16 @@ use super::report::LaneSnapshot;
 use super::task::task_lane;
 use super::{PoolConfig, PoolError};
 
+/// How many REFUSED tokens one lane keeps (see
+/// [`PoolLane::take_refused_tokens`]).
+///
+/// The refused list is a FORENSIC buffer, not a queue: a broken child
+/// that floods the pipe with foreign tokens must not be able to eat the
+/// supervisor's memory. The lane keeps the NEWEST [`REFUSED_SLOTS_MAX`]
+/// refused tokens and COUNTS every one it dropped
+/// ([`PoolLane::refused_overflow`]).
+pub const REFUSED_SLOTS_MAX: usize = 64;
+
 /// How a reaped child is classified from ITS OWN drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -101,6 +111,10 @@ struct LaneState {
     /// namespace. Kept, never executed — the app can read them
     /// (`take_refused_tokens`) instead of losing them silently.
     refused_tokens: Vec<ProcessToken>,
+    /// Refused tokens DROPPED because the list was full (see
+    /// [`REFUSED_SLOTS_MAX`]). Counted, never silent: the bytes are gone,
+    /// but the app must be able to see that the child flooded the pipe.
+    refused_overflow: u64,
     /// How many armed tokens this lane refused because they name
     /// ANOTHER lane's namespace (see `refused_tokens`).
     foreign_tokens: u64,
@@ -155,6 +169,7 @@ impl PoolLane {
                 rescued: 0,
                 rescued_tokens: Vec::new(),
                 refused_tokens: Vec::new(),
+                refused_overflow: 0,
                 foreign_tokens: 0,
                 rollback_opcodes: None,
                 unauthorized_opcodes: 0,
@@ -196,10 +211,27 @@ impl PoolLane {
     /// legacy un-namespaced task id (which claims lane 0) belongs to
     /// lane 0 alone. A multi-lane app namespaces its ids with
     /// [`namespace_task`](crate::pool::namespace_task).
+    ///
+    /// The list is BOUNDED: the lane keeps the newest
+    /// [`REFUSED_SLOTS_MAX`] refused tokens and counts every one it
+    /// dropped ([`PoolLane::refused_overflow`]). A child that floods the
+    /// pipe with foreign tokens must not be able to eat the supervisor's
+    /// memory.
     #[must_use]
     pub fn take_refused_tokens(&self) -> Vec<ProcessToken> {
         let mut state = self.state();
         core::mem::take(&mut state.refused_tokens)
+    }
+
+    /// How many refused tokens this lane DROPPED because the list was
+    /// full (see [`REFUSED_SLOTS_MAX`]).
+    ///
+    /// Non-zero means the child armed more foreign or unauthorized tokens
+    /// than the lane keeps: the BYTES are gone, but the count is not — a
+    /// flooded pipe must be visible, not silent.
+    #[must_use]
+    pub fn refused_overflow(&self) -> u64 {
+        self.state().refused_overflow
     }
 
     /// Declare the opcodes this lane is ALLOWED to roll back at death.
@@ -486,6 +518,18 @@ impl PoolLane {
         state.foreign_tokens = state.foreign_tokens.saturating_add(foreign);
         state.unauthorized_opcodes = state.unauthorized_opcodes.saturating_add(unauthorized);
         state.refused_tokens.extend(refused);
+        // The refused list is BOUNDED (see `REFUSED_SLOTS_MAX`): a broken
+        // child that floods the pipe with foreign tokens must not be able
+        // to eat the supervisor's memory. The NEWEST tokens are kept (the
+        // last thing the child wrote is the interesting part) and the rest
+        // are dropped AND counted.
+        if state.refused_tokens.len() > REFUSED_SLOTS_MAX {
+            let excess = state.refused_tokens.len() - REFUSED_SLOTS_MAX;
+            drop(state.refused_tokens.drain(..excess));
+            state.refused_overflow = state
+                .refused_overflow
+                .saturating_add(u64::try_from(excess).unwrap_or(u64::MAX));
+        }
         let decision = state.tracker.note_death(exit_code, now_ms);
         state.reaps = state.reaps.saturating_add(1);
         match class {

@@ -1136,7 +1136,7 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a SEALED frame is a token: text that happens to carry the magic is dropped, never armed.
 3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`seal_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
 4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a TABLE of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are BOTH rescued: `take_armed_all()` hands back every open transaction, oldest first.
-5. **Authorization:** a rescued token is executed by the lane it NAMES. A child that emits a token for another lineage's resource is REFUSED, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the AUTHENTICATED wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below.
+5. **Authorization:** a rescued token is executed by the lane it NAMES. A child that emits a token for another lineage's resource is REFUSED, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the AUTHENTICATED wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below. The namespace says whose hardware; the OPCODE says what the parent would do with it, and only the POOL layer can police that (`PoolLane::allow_rollback_opcodes`). The single-lineage path (`run_supervised_guard_with_grace(..., on_dead_token)`) has no lanes — there the callback itself must check that the opcode is one the app allows, because a token inside the app's own namespace can still name an action it must not run.
 
 ### Single-Line Supervised Wire-Up:
 ```rust
@@ -1202,8 +1202,14 @@ The crate therefore has a second wire with a KEYED tag:
 
 | Wire | Magic | Frame | Who may write a frame that verifies |
 |---|---|---|---|
-| sealed | `SNUB` | 44 B (40 B body + a CRC32 seal) | anyone who can write into the pipe |
-| authenticated | `SNUK` | 48 B (44 B body + an 8 B keyed tag) | only a holder of the key |
+| sealed | `SNUB` | 44 B (4 B magic + 36 B body + a 4 B CRC32 seal) | anyone who can write into the pipe |
+| authenticated | `SNUK` | 48 B (4 B magic + 36 B body + an 8 B keyed tag) | only a holder of the key |
+
+The 36 B body is the same on both wires: `u64` task + `u32` opcode + 24 B
+of app data. The sealed wire adds a 4 B CRC32 in the payload tail, the
+authenticated wire an 8 B keyed tag — the bytes add up: 4 + 36 + 4 = 44
+and 4 + 36 + 8 = 48. (`TOKEN_BODY_AUTH_LEN` is 44 because it counts the
+bytes that FOLLOW the magic: 36 B of body + the 8 B tag.)
 
 `snubber::auth` holds the primitive: `AuthKey` (128 bits) and SipHash-2-4 under it
 (`sip_hash_2_4`, `SipHasher` for a streamed payload, `ct_eq` for the
@@ -1325,6 +1331,21 @@ let mut protocol = ProtocolWriter::stdout_with_key(key);      // FRAMES -> stdou
 protocol.write_token(ProcessToken::simple(task_id, opcode, tag))?;
 protocol.flush()?;
 §§§
+
+**The key does not leave the child.** §AuthKey::from_env§ READS the
+variable; the variable itself STAYS in the child's environment — and every
+process the child spawns inherits it. A worker that launches an external
+tool (a script, §ffmpeg§, an OS utility) hands that tool the key unless it
+says otherwise:
+
+§§§rust
+// The child must NOT leak the key into a third-party process.
+cmd.env_remove("SNUBBER_KEY");   // or .env_clear() for a clean environment
+§§§
+
+§env_remove§ on the child's own §Command§ is the clean way: it changes
+what the CHILD sees, not the process-wide environment (mutating
+§std::env§ is §unsafe§ in Rust 2024 and racy in a threaded worker).
 
 **What the crate guarantees:** its own output never touches stdout. The
 supervisor's lifecycle lines (§[SUPERVISOR:…]§) go to stderr, and the
@@ -2445,7 +2466,7 @@ never disagree with the chapter map above.
 | `AuthKey` / `sip_hash_2_4` / `SipHasher` / `ct_eq` | 4 / core | 16 B key + 8 B tag, no allocation | Keyed authentication for a channel that is NOT private: SipHash-2-4 under a 128-bit key the APP mints with the OS CSPRNG (the crate never mints one); `ct_eq` compares tags in constant time; `from_hex` / `write_hex` carry the key as 32 hex digits |
 | `PipeDrain::manual_with_key` / `spawn_with_key` / `drain_sync_with_key` | 4 / std | one key per drain | The AUTHENTICATED wire (`SNUK`, 48 B): a frame is a token only if its keyed tag verifies. A plain CRC frame on a keyed drain is REFUSED (`auth_failures()`) — its checksum is public — and an authenticated frame on a keyless drain is refused too (`seal_failures()` counts a tag that did not verify) |
 | `ProcessToken::to_bytes_authenticated` / `write_to_authenticated` | 4 / core / std | 48-byte frame, 8 B tag | Sign a frame instead of writing the plain one; the tag covers task + opcode + payload data, the comparison is constant time, and the same primitive MACs a state file on disk |
-| `PoolLane::take_refused_tokens` / `foreign_tokens` | 4 / std | one lane lock each | Authorization: a token naming ANOTHER lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware; a multi-lane app namespaces its ids with `namespace_task` |
+| `PoolLane::take_refused_tokens` / `foreign_tokens` / `refused_overflow` | 4 / std | one lane lock each | Authorization: a token naming ANOTHER lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware; a multi-lane app namespaces its ids with `namespace_task`; the kept list is BOUNDED (`REFUSED_SLOTS_MAX`, 64) and every token it dropped is counted |
 | `spawn_protocol_child(cmd, key)` | 4 / std | one pipe + one drain | Spawn the child with stdout PIPED: that pipe is the PROTOCOL CHANNEL and the returned drain reads it; with a key the drain demands the authenticated wire. The child's logs go to stderr — stdout carries frames and nothing else |
 | `ProtocolWriter` (+ `stdout` / `stdout_with_key`) | 4 / std | one sink, one wire | The protocol sink of a child: `write_token` / `write_digest` / `flush`. One wire per sink, so a plain frame can never land in a keyed channel |
 | `AuthKey::from_env(name)` / `AuthKey::hex()` | 4 / core (`from_env`: std) | 32 hex digits | Key provisioning through the ENVIRONMENT, never argv — argv is visible to every process on the machine; a missing or malformed value is refused, never repaired |
@@ -2485,6 +2506,7 @@ never disagree with the chapter map above.
 | `AimdLimit::new(init, min, max, step, keep_pct)` + `on_success` / `on_pressure` | 2 / core | 16 B, two integer ops per window | Ceiling that finds the sustainable limit: `+step` per clean window, keep `pct`% per pressure window, floored at `min` |
 | `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone`; host unique | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle; the host runs the consumer loop |
 | `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue EVERY transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
+| `REFUSED_SLOTS_MAX` (64) | 4 / std | const, published ceiling | The refused-token list of ONE lane: the newest 64 are kept, the rest are dropped and counted (`PoolLane::refused_overflow()`) — a child that floods the pipe cannot eat the supervisor's memory |
 | `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body); the encoder writes the seal, the scanner verifies it |
 | `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB` / `SNAP`) | Two wire formats, TWO magics: the 44-byte token frame and the 512-byte snapshot header must never be mistaken for each other. The token magic is a SYNC WORD — the seal is the CRC in the frame tail |
 | `LANE_SHIFT` (48) / `TASK_LOCAL_MASK` | 4 / core | published consts | Task-id packing: `lane << LANE_SHIFT \| (local & TASK_LOCAL_MASK)`; use `namespace_task` / `task_lane` / `task_local` |
