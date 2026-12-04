@@ -13,8 +13,8 @@ fn nodeset_aggregates_without_io() {
     let _: Result<(), snubber::SnubberError<&'static str>> = b.scoped(|| {}, || Ok(()));
     let mut set = NodeSet::new();
     assert!(set.is_empty());
-    set.register("set_a", &a);
-    set.register("set_b", &b);
+    set.register(&a);
+    set.register(&b);
     assert_eq!(set.len(), 2);
     assert_eq!(set.total_faults(), 0);
     assert_eq!(set.total_catastrophic_faults(), 0);

@@ -133,29 +133,25 @@ fn layer1_storm(node: &SnubberNode) {
     }
     for _ in 0..25_000 {
         let payload = Box::new(0u64);
-        let guard = node
-            .probe_erased_auto(move || drop(payload))
-            .expect("admit");
+        let guard = node.arm_probe_auto(move || drop(payload)).expect("admit");
         guard.commit();
     }
     for _ in 0..25_000 {
         let payload = Box::new(0u64);
-        let guard = node
-            .probe_erased_auto(move || drop(payload))
-            .expect("admit");
+        let guard = node.arm_probe_auto(move || drop(payload)).expect("admit");
         guard.abort("alloc gate");
     }
     for _ in 0..25_000 {
         let payload = Box::new(0u64);
         let guard = node
-            .enter_erased_holding_auto(move || drop(payload))
+            .enter_erased_auto(move || drop(payload))
             .expect("admit");
         guard.commit();
     }
     for _ in 0..25_000 {
         let payload = Box::new(0u64);
         let guard = node
-            .enter_erased_holding_auto(move || drop(payload))
+            .enter_erased_auto(move || drop(payload))
             .expect("admit");
         guard.abort("alloc gate");
     }
@@ -171,7 +167,7 @@ fn layer1_settlement_is_byte_neutral_across_300k_guards() {
             .max_in_flight(4)
             .build();
         for _ in 0..1_000 {
-            node.probe_erased_auto(|| {}).expect("admit").commit();
+            node.arm_probe_auto(|| {}).expect("admit").commit();
         }
         let baseline = net();
         layer1_storm(&node);

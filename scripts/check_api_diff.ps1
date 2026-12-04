@@ -180,12 +180,17 @@ try {
         # `HandleWatch::leaks, previously in file ...` with no kind prefix, and
         # a new field of an exhaustively constructible struct arrives as
         # `field SnapshotV1.tape in <path>:<line>` with no "previously" clause.
+        # A changed ARITY arrives in a fourth shape: `Type::method takes N
+        # parameters in <path>:<line>, but now takes M parameters in ...`.
         $Reported = @($LogText -split "`r?`n" |
             ForEach-Object {
                 if ($_ -match '^  (\S.*), previously in file .*$') {
                     ($Matches[1] -replace '^[a-z_]+ ', '')
                 }
                 elseif ($_ -match '^  (field \S+) in .*\.rs:[0-9]+$') {
+                    ($Matches[1] -replace '^[a-z_]+ ', '')
+                }
+                elseif ($_ -match '^  (\S+) takes \d+ parameters in .*$') {
                     ($Matches[1] -replace '^[a-z_]+ ', '')
                 }
             } |

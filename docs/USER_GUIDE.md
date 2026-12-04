@@ -91,7 +91,7 @@ How it works: the guard owns your rollback closure. `commit()` disarms it (succe
 ### Rules for the rollback closure:
 1. **Safe to run twice:** Releasing a button twice is fine; sending money twice is not — put terminal forward actions in `commit()`.
 2. **Fast and non-blocking:** Atomic stores, event flags, non-blocking sends.
-3. **Re-entrancy is allowed, not free:** the rollback body runs *outside* the node lock (Invariant 6, open-call), so calling back into the same node's admission from it does **not** deadlock — measured in `tests/rollback_guardrails.rs`. What actually happens: `scoped`/`scoped_checked` re-admission succeeds while a slot is free and returns `SnubberError::Admission(EnterError::BulkheadFull)` when the node is at capacity, because **your own rollback still holds its slot until it returns**; the async path returns `Poll::Pending` and wakes only when the body finishes. So a retry loop inside a rollback is a livelock of your thread, not a hang of the node. What is forbidden: re-locking a mutex that `work()` already holds (same thread → real hang, and the node books no verdict on its own — an outside `watchdog::poll_rollback_node` names the still-active body), and assuming the erased path will refuse you — `probe_erased_auto` releases admission at arm time, so nested erased scopes are granted by design.
+3. **Re-entrancy is allowed, not free:** the rollback body runs *outside* the node lock (Invariant 6, open-call), so calling back into the same node's admission from it does **not** deadlock — measured in `tests/rollback_guardrails.rs`. What actually happens: `scoped`/`scoped_checked` re-admission succeeds while a slot is free and returns `SnubberError::Admission(EnterError::BulkheadFull)` when the node is at capacity, because **your own rollback still holds its slot until it returns**; the async path returns `Poll::Pending` and wakes only when the body finishes. So a retry loop inside a rollback is a livelock of your thread, not a hang of the node. What is forbidden: re-locking a mutex that `work()` already holds (same thread → real hang, and the node books no verdict on its own — an outside `watchdog::poll_rollback_node` names the still-active body), and assuming the erased path will refuse you — `arm_probe_auto` releases admission at arm time, so nested erased scopes are granted by design.
 4. **Memory ordering:** The node's mutex protects node books only. Every guard runs a `SeqCst` fence before the rollback body (free on x86/x64) — but a fence pairs with NOTHING. If your rollback publishes to shared state that another thread reads, pair it yourself: store with `Release`, load with `Acquire` (or guard the state with your own lock). `Relaxed`×2 reads stale data.
 5. **Bind resource to guard:** Wrap the handle in `Protected::new(res, guard)` — `commit()` disarms the guard and returns the resource; any other exit executes rollback and drops the resource. Post-crash access becomes a compile error, not a forgotten `if`.
 6. **Seal the scope:** Prefer `node.scoped_sealed(rb, work)` where thread-leakage is the threat — the `!Send` `ScopeToken` makes `spawn` with context a compile error (E0277).
@@ -442,7 +442,7 @@ worker_node.scoped_checked(&params, validate, || {}, |_| {
 
     std::thread::spawn(move || {
         // 2. The newborn worker thread attempts admission on the SAME node:
-        let _guard = worker_node.probe_erased_auto(..)?;
+        let _guard = worker_node.arm_probe_auto(..)?;
         // ❌ REJECTED: The node observes in_flight == 1 and returns BulkheadFull!
         // The worker never started — it aborts immediately.
     });
@@ -460,7 +460,7 @@ Millisecond physics of the race condition:
    background thread).
 3. **ms 2:** while the main thread has not left its braces yet, the
    newborn worker thread starts and makes its first call:
-   `worker_node.probe_erased_auto()`.
+   `worker_node.arm_probe_auto()`.
 4. **ms 3:** the node looks at its counter: limit 1, occupied 1. **It
    bounces the worker off the wall.** The worker panics or quietly closes
    with an error.
@@ -504,17 +504,23 @@ The function that merely creates the thread (`thread::spawn`) must not
 touch the node's slots — it is just a dispatcher. The slot is taken by
 **the worker itself from the inside**, once awake in the OS:
 
-> **Scope correction.** The PROBE path (`probe_erased_auto`, returning
-> `ErasedGuard<ProbeSlot>`) is an admission probe.
-> It is not a lease on the slot for the worker's lifetime: the probe is
-> committed at admission, so the
-> slot is free again while the worker keeps running. `max_in_flight(1)`
-> on the probe path therefore does NOT serialize two live erased workers
-> — it only bounds how many are being *admitted* at once. When the
-> ceiling MUST bound live transactions, use the HOLDING path
-> (`enter_erased_holding_auto`): the slot stays booked until `commit()`,
+> **The law, restated (0.8).** `enter_*` means ONE thing: you took a bulkhead
+> slot and you HOLD it until `commit()` / `abort()` / `Drop`. The PROBE path
+> is no longer an `enter_*` at all — it is `arm_probe_auto`, and the name
+> says what it did: the slot is RELEASED at admission, so that guard owns
+> the ROLLBACK only. It is not a lease on the slot for the worker's lifetime:
+> the probe is committed at admission, so the slot is free again while the
+> worker keeps running. `max_in_flight(1)` on the probe path bounds how many
+> workers are being ADMITTED at once, never how many are RUNNING — it does NOT
+> serialize two live erased workers; two daemons admitted one after the other
+> both keep working.
+>
+> When the ceiling MUST bound LIVE work, use the HOLDING path
+> (`enter_erased_auto`): the slot stays booked until `commit()`,
 > `abort()` or `Drop`, a second admission past the ceiling is refused
-> with `BulkheadFull`, and every settle releases exactly one slot. For a
+> with `BulkheadFull`, and every settle releases exactly one slot.
+> `spawn_guarded` follows the HOLDING law — it binds thread + slot +
+> leash in one call, so `max_in_flight(N)` bounds N LIVE workers. For a
 > lifetime slot without the heap box, keep the typed `TrackedGuard` alive
 > for the whole loop and commit in the epilogue.
 
@@ -522,7 +528,7 @@ touch the node's slots — it is just a dispatcher. The slot is taken by
 // Main thread just spawns, holding NO snubber slots:
 std::thread::spawn(move || {
     // The worker woke up and takes the probe admission for its own telemetry:
-    let guard = match worker_node.probe_erased_auto(|| emergency_release_all_hardware()) {
+    let guard = match worker_node.arm_probe_auto(|| emergency_release_all_hardware()) {
         Ok(g) => g,
         Err(_) => {
             // Bulkhead full, breaker open, rate limited, memory pressure —
@@ -539,7 +545,7 @@ std::thread::spawn(move || {
 });
 ```
 
-### Canonical recipe: `probe_erased_auto` + commit in the epilogue
+### Canonical recipe: `arm_probe_auto` + commit in the epilogue
 
 ```rust
 use snubber::{ErasedGuard, ProbeSlot, SnubberNode};
@@ -548,12 +554,12 @@ struct WorkerDaemon {
     // Nameable guard: lives in the struct field across awaits and loop
     // iterations. A generic `TrackedGuard<F>` cannot do this — every
     // closure is a different anonymous type.
-    hold: Option<ErasedGuard<ProbeSlot>>,
+    armed: Option<ErasedGuard<ProbeSlot>>,
 }
 
 fn spawn_worker(node: &SnubberNode) -> Result<(), snubber::EnterError> {
     // 1. Arm at spawn. Rollback = emergency hardware release.
-    let guard = node.probe_erased_auto(|| hardware::release_all())?;
+    let guard = node.arm_probe_auto(|| hardware::release_all())?;
     // 2. Run the loop (steps, polls, waits — whatever the daemon does).
     // 3. Settle EXACTLY once in the epilogue:
     //    clean stop  → guard.commit()   (disarm, no rollback)
@@ -574,14 +580,14 @@ Rules:
    `node.report(FaultKind::PoisonedPayload, epoch, task_id)` and start
    nothing — `total_started` stays untouched, no slot burned.
 
-### Holding recipe: `enter_erased_holding_auto` when the ceiling protects a resource
+### Holding recipe: `enter_erased_auto` when the ceiling protects a resource
 
 The probe path proves nothing about how many workers are alive. When
 `max_in_flight` is what stands between you and two writers on one serial
 port, use the holding entry — the slot is booked for the guard's whole life:
 
 ```rust
-let guard = node.enter_erased_holding_auto(|| hardware::release_all())?;
+let guard = node.enter_erased_auto(|| hardware::release_all())?;
 // Slot held here. A second admission past max_in_flight is refused with
 // BulkheadFull, exactly like `enter`, and the caller is the queue.
 guard.commit(); // or guard.abort("stop") / Drop — each releases exactly one slot
@@ -591,8 +597,8 @@ Everything else matches the probe recipe: one guard per run, settle once,
 validate before arming. The difference is only the ceiling.
 
 The ceiling is also in the type. Each admission returns the kind of slot it
-actually took — `ErasedGuard<ProbeSlot>` from `probe_erased`,
-`ErasedGuard<HoldingSlot>` from `enter_erased_holding` — so a function that
+actually took — `ErasedGuard<ProbeSlot>` from `arm_probe`,
+`ErasedGuard<HoldingSlot>` from `enter_erased` — so a function that
 must not receive a released slot can say so and let the compiler refuse the
 wrong guard:
 
@@ -601,8 +607,8 @@ use snubber::{ErasedGuard, HoldingSlot};
 
 fn keep_until_settle(_hold: ErasedGuard<HoldingSlot>) {}
 
-let probe = node.probe_erased_auto(|| {})?;         // ErasedGuard<ProbeSlot>
-let hold = node.enter_erased_holding_auto(|| {})?;  // ErasedGuard<HoldingSlot>
+let probe = node.arm_probe_auto(|| {})?;         // ErasedGuard<ProbeSlot>
+let hold = node.enter_erased_auto(|| {})?;  // ErasedGuard<HoldingSlot>
 keep_until_settle(hold);                            // compiles
 // keep_until_settle(probe);                        // does not: the slot is gone
 ```
@@ -635,7 +641,9 @@ let (join, handle) = node.spawn_guarded(
     || hardware::release_all(), // rollback if the worker dies
     0u64,                       // initial conduit state
     |conduit: TaskConduit<u64, ()>| {
-        // The worker armed probe_erased_auto FIRST (lane Normal),
+        // The worker armed `enter_erased_auto` FIRST (lane Normal) — it HOLDS
+// the bulkhead slot for the whole work, so `max_in_flight` bounds live
+// workers,
         // publishes liveness, parks cooperatively on directives:
         loop {
             match conduit.check_directive() {
@@ -978,14 +986,16 @@ match verdict {
   `MemoryTrend`, including the `Sawtooth` gap; `samples()` and `newest()` read
   the window's size and last count; `trip == 0` disables the verdict but
   keeps the window.
-* **Snapshot v7** carries `memory_used_kb`, `memory_peak_kb`,
+* **Snapshot v8** carries `memory_used_kb`, `memory_peak_kb`,
   `memory_soft_kb`, `memory_hard_kb`, `memory_rejections`, `memory_pressure`,
-  `queue_depth`, `queue_capacity`, and the flight tape: `len` + `next` +
-  six `TapeEntry` cells in 146 B starting at `SNAPSHOT_TAPE_OFFSET` (330).
-  Still 512 B (476/508 payload bytes used); the tape starts exactly where the
-  two flag bytes end, compile-asserted. The node leaves the ring empty — the
-  app records into `snap.tape` before `encode()`, because only the app knows
-  which events are worth the last six cells.
+  `queue_depth`, `queue_capacity`, the flight tape (`len` + `next` + six
+  `TapeEntry` cells in 146 B starting at `SNAPSHOT_TAPE_OFFSET` (330)) AND
+  the node NAME: 32 B at `SNAPSHOT_LABEL_OFFSET` (476) — length, a 23-byte
+  prefix and the FNV-1a hash of the full name. Still 512 B (508/508 payload
+  bytes used): the tape ends at 476 and the name fills 476..508 exactly,
+  compile-asserted. The node leaves the ring empty — the app records into
+  `snap.tape` before `encode()`, because only the app knows which events are
+  worth the last six cells.
 * **Anomalies**: `AnomalyKind::MemoryGrowth` fires on any pressured sample
   (ignores `min_sample`), `AnomalyKind::QueueSaturation` fires when
   `queue_depth / queue_capacity > bottleneck_pct`.
@@ -2110,7 +2120,7 @@ so they are deltas). Pure `Copy` math — no wire change.
 use snubber::write_triage;
 
 let mut card = String::new();
-write_triage(&mut card, "worker", &snap)?;
+write_triage(&mut card, &snubber::NodeLabel::new("worker"), &snap)?;
 // [PROTECTION TRIAGE] node="worker" verdict=OK
 //   breaker  CLOSED
 //   admits   124000 (committed 123858 / 99%)
@@ -2307,9 +2317,11 @@ let c = SnubberNode::builder(NodeName::owned("worker-3".to_string())).build();
 `node.name()` returns `NodeName` (clone: a fat-pointer copy for
 `Static`, one `Arc` increment for `Owned`). `FaultRecord::node` carries
 the same label. The `Copy` telemetry frames (`SnapshotV1`, `MetricSample`,
-`Anomaly`, wire headers) stay `&'static str`: metric rows and anomaly
-verdicts for an owned-name node export the marker `<owned>` — read
-`FaultRecord::node` or `node.name()` for the exact label.
+`Anomaly`) carry a `NodeLabel` — 32 bytes with the NAME INLINE: a
+23-byte prefix you can read (`"shard-07"`) plus the FNV-1a hash of the
+full name, so two names that share a prefix never collide. The old
+`<owned>` marker is GONE: a runtime-named node is visible in the anomaly
+rows, in the metric export and in the post-mortem dump.
 
 ### Mapped invariant gate
 
@@ -2467,7 +2479,7 @@ never disagree with the chapter map above.
 | `ExecutionEnvelope::{off, is_off, is_inside, has_underflow, has_overflow, time_verdict, payload_verdict}` | 4 / std | `const fn` header math on one `Copy` value | Inspect a corridor without admitting: `off()`/`is_off()` disable it, `is_inside()` answers the four-bound question, `time_verdict(wall_us)` / `payload_verdict(bytes)` classify one measurement into `TimeVerdict` / `PayloadVerdict` |
 | `ProfileHarness` + `HarnessReport` / `run_boundary_harness` | 4 / std | one `Vec` of samples + sort | Deterministic PRNG, min/median/max/jitter/burst matrix, `report.envelope(headroom)`; accessors: `HarnessReport::mean_us()`, `ProfileHarness::{samples, burst_len}`; `FastPrng` is the xorshift32 payload generator behind `run` |
 | `snapshot.diff(&later)` + `write_summary` | 5 / cold | pure `Copy` math | Counter deltas + memory/queue window (`SnapshotDiff`) |
-| `write_triage(&mut out, node, &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
+| `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
 | `node_passthrough_enter` | 2 / std canary | lock-free count + unstamped dummy guard | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough_scoped` | 2 / std canary | same transit as passthrough enter | Same transit through `scoped()` — work runs, books stay clean |
 | `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | MESI cache-line bouncing on node mutex; StaleEpoch losers bounded-retry (cap 64 + yield), same contract as `concurrency_stress` |

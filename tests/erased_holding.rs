@@ -23,7 +23,7 @@ fn holding_bounds_live_transactions() {
         .build();
 
     let first = node
-        .enter_erased_holding_auto(|| {})
+        .enter_erased_auto(|| {})
         .expect("first holding admission");
     assert_eq!(
         node.lane_in_flight(),
@@ -31,7 +31,7 @@ fn holding_bounds_live_transactions() {
         "the held slot is booked on the Normal lane"
     );
 
-    let second = node.enter_erased_holding_auto(|| {});
+    let second = node.enter_erased_auto(|| {});
     assert!(
         matches!(second, Err(EnterError::BulkheadFull)),
         "a second live erased transaction past the ceiling must be refused, got {second:?}"
@@ -45,7 +45,7 @@ fn holding_bounds_live_transactions() {
     first.commit();
     assert_eq!(node.lane_in_flight(), [0, 0, 0], "commit returned the slot");
 
-    node.enter_erased_holding_auto(|| {})
+    node.enter_erased_auto(|| {})
         .expect("admitted after the release")
         .commit();
     assert_eq!(node.stats().committed, 2);
@@ -61,8 +61,8 @@ fn holding_releases_once_on_commit() {
         .max_in_flight(2)
         .build();
 
-    let a = node.enter_erased_holding_auto(|| {}).expect("admit a");
-    let b = node.enter_erased_holding_auto(|| {}).expect("admit b");
+    let a = node.enter_erased_auto(|| {}).expect("admit a");
+    let b = node.enter_erased_auto(|| {}).expect("admit b");
     assert_eq!(node.lane_in_flight(), [0, 2, 0]);
 
     a.commit();
@@ -96,7 +96,7 @@ fn holding_releases_once_on_drop() {
 
     {
         let _g = node
-            .enter_erased_holding_auto(|| {
+            .enter_erased_auto(|| {
                 RELEASES.fetch_add(1, Ordering::SeqCst);
             })
             .expect("admit");
@@ -111,7 +111,7 @@ fn holding_releases_once_on_drop() {
     assert_eq!(stats.committed, 0);
     assert_eq!(stats.depth_at(4), 0, "no ghost pending work");
 
-    node.enter_erased_holding_auto(|| {})
+    node.enter_erased_auto(|| {})
         .expect("a dropped holding guard frees the ceiling")
         .commit();
 }
@@ -126,7 +126,7 @@ fn holding_releases_slot_on_panicking_rollback() {
         .build();
 
     let guard = node
-        .enter_erased_holding_auto(|| panic!("rollback explodes"))
+        .enter_erased_auto(|| panic!("rollback explodes"))
         .expect("admit");
     drop(guard); // panic swallowed inside ErasedGuard::drop
 
@@ -137,7 +137,7 @@ fn holding_releases_slot_on_panicking_rollback() {
     );
     assert_eq!(node.stats().explicit_aborts, 1);
 
-    node.enter_erased_holding_auto(|| {})
+    node.enter_erased_auto(|| {})
         .expect("ceiling usable after the panicking rollback")
         .commit();
 }
@@ -150,10 +150,10 @@ fn probe_still_releases_at_entry() {
         .max_in_flight(1)
         .build();
 
-    let a = node.probe_erased_auto(|| {}).expect("probe a");
+    let a = node.arm_probe_auto(|| {}).expect("probe a");
     assert_eq!(node.lane_in_flight(), [0, 0, 0], "probe released at entry");
     let b = node
-        .probe_erased_auto(|| {})
+        .arm_probe_auto(|| {})
         .expect("a live probe guard must not occupy the ceiling");
     assert_eq!(node.lane_in_flight(), [0, 0, 0], "both probes released");
 
@@ -175,20 +175,15 @@ fn holding_and_probe_conserve_every_attempt() {
         .max_in_flight(2)
         .build();
 
-    let probe = node.probe_erased_auto(|| {}).expect("probe");
-    let held = node.enter_erased_holding_auto(|| {}).expect("held");
+    let probe = node.arm_probe_auto(|| {}).expect("probe");
+    let held = node.enter_erased_auto(|| {}).expect("held");
     assert_eq!(node.lane_in_flight(), [0, 1, 0], "only the holding seat");
 
     // Fill the ceiling: the third holding admission is refused.
-    let held2 = node
-        .enter_erased_holding_auto(|| {})
-        .expect("second holding seat");
+    let held2 = node.enter_erased_auto(|| {}).expect("second holding seat");
     assert_eq!(node.lane_in_flight(), [0, 2, 0]);
     assert!(
-        matches!(
-            node.enter_erased_holding_auto(|| {}),
-            Err(EnterError::BulkheadFull)
-        ),
+        matches!(node.enter_erased_auto(|| {}), Err(EnterError::BulkheadFull)),
         "ceiling full"
     );
 

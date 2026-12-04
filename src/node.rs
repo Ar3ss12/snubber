@@ -22,7 +22,7 @@
 //! =========================================================================
 //!
 //! CANONICAL ENTRIES (take one of these two, ignore the rest):
-//!   1. Daemon/thread: `probe_erased_auto(rollback)` — nameable guard for
+//!   1. Daemon/thread: `arm_probe_auto(rollback)` — nameable guard for
 //!      a struct field (`Option<ErasedGuard>`), lives across awaits.
 //!   2. Micro-transaction: `scoped(rollback, work)` /
 //!      `scoped_checked(params, invariant, rollback, work)` — one call,
@@ -2813,7 +2813,11 @@ impl SnubberNode {
     /// Cold 512 B snapshot stamped with the supervisor generation.
     pub fn snapshot_v1_in(&self, generation: u64) -> crate::SnapshotV1 {
         let stats = self.stats();
-        crate::SnapshotV1::from_stats(&stats, generation)
+        let mut snap = crate::SnapshotV1::from_stats(&stats, generation);
+        // The NAME rides with the counters: a post-mortem dump says which
+        // node it came from, even for a runtime-named node.
+        snap.node_label = self.name().label();
+        snap
     }
 
     /// Record one missed `WorkerPulse` verdict (Front 4).
@@ -2911,13 +2915,13 @@ impl SnubberNode {
     /// SCOPE: exporters poll rarely — fine. Per-CPS polling belongs in
     /// cached snapshots, not here.
     ///
-    /// [`crate::MetricSample`] is `Copy` and `core`-only, so a node with a
-    /// runtime [`crate::NodeName::Owned`] label exports the marker
-    /// `<owned>` here; read `FaultRecord::node` or [`SnubberNode::name`]
-    /// for the exact label.
+    /// [`crate::MetricSample`] is `Copy` and `core`-only, and it carries
+    /// the node NAME inline as a [`crate::NodeLabel`] — a runtime-named
+    /// node (`NodeName::Owned`) exports its own name here, not a marker.
+    /// [`SnubberNode::name`] carries the full, uncut name.
     pub fn metric_samples(&self) -> Vec<crate::MetricSample> {
         let inner = self.lock();
-        let node = inner.name.as_static().unwrap_or("<owned>");
+        let node = inner.name.label();
         let mut out = Vec::new();
         for kind in FaultKind::ALL {
             let policy = inner.policies[kind.index()];
@@ -3102,7 +3106,7 @@ impl SnubberNode {
     // [ANCHOR: LOW_LEVEL_ENTRY] — thin low-level wrappers: explicit epoch /
     // explicit task-id / no_alloc flavours over the same enter_inner.
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a tracked guard: breaker + epoch + bulkhead checks, then arm.
     ///
@@ -3125,7 +3129,7 @@ impl SnubberNode {
     /// Arm a tracked guard on an explicit priority lane (Phase 1).
     ///
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Same breaker → epoch → bulkhead → queue → commit pipeline as
     /// [`enter`](Self::enter); the lane is stamped on the guard
@@ -3229,7 +3233,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a tracked guard in an EXPLICIT generation (Path-1 supervisor).
     ///
@@ -3267,7 +3271,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a NAMEABLE guard: same breaker + epoch + bulkhead pipeline as
     /// [`SnubberNode::enter`], but the rollback is boxed once at arming
@@ -3292,17 +3296,17 @@ impl SnubberNode {
     ///   downstream was NOT healthy).
     /// * The bulkhead ceiling applies at ADMISSION only: the slot is
     ///   released there, so LIVE erased guards are not bounded by
-    ///   `max_in_flight`. Use [`Self::enter_erased_holding`] when the
+    ///   `max_in_flight`. Use [`Self::enter_erased`] when the
     ///   ceiling must bound live transactions.
     ///
     /// Use `enter` when you need typed per-guard settle accounting; use
-    /// `probe_erased` when the guard must LIVE in a struct but must not
+    /// `arm_probe` when the guard must LIVE in a struct but must not
     /// hold a slot.
     ///
     /// Requires `alloc` (the box). Coordinates are THIS call site.
     #[track_caller]
     #[cfg(feature = "alloc")]
-    pub fn probe_erased<F: FnOnce() + Send + 'static>(
+    pub fn arm_probe<F: FnOnce() + Send + 'static>(
         &self,
         epoch: u64,
         task_id: u64,
@@ -3314,7 +3318,7 @@ impl SnubberNode {
     /// Arm a NAMEABLE guard that HOLDS its bulkhead slot until settle.
     ///
     /// Same breaker + epoch + bulkhead pipeline, same boxed rollback and
-    /// same deferred probe settlement as [`Self::probe_erased`] — the one
+    /// same deferred probe settlement as [`Self::arm_probe`] — the one
     /// difference is the slot: it is NOT released at entry. Consequences:
     /// * `max_in_flight` becomes a real ceiling for LIVE erased
     ///   transactions: a second admission past it is refused with
@@ -3330,7 +3334,7 @@ impl SnubberNode {
     /// Requires `alloc` (the box). Coordinates are THIS call site.
     #[track_caller]
     #[cfg(feature = "alloc")]
-    pub fn enter_erased_holding<F: FnOnce() + Send + 'static>(
+    pub fn enter_erased<F: FnOnce() + Send + 'static>(
         &self,
         epoch: u64,
         task_id: u64,
@@ -3414,7 +3418,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a tracked guard with automatic monotonic sequence minting.
     #[track_caller]
@@ -3483,7 +3487,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a checked guard with automatic monotonic sequence minting.
     #[track_caller]
@@ -3501,7 +3505,7 @@ impl SnubberNode {
     }
 
     // [ANCHOR: CANONICAL_ENTRY] — take one of these two, ignore the rest:
-    // daemon/thread → probe_erased_auto (or enter_erased_holding_auto),
+    // daemon/thread → arm_probe_auto (or enter_erased_auto),
     // micro-transaction → scoped(_checked).
     /// Execute fallible work within a protected transaction scope.
     ///
@@ -3789,43 +3793,55 @@ impl SnubberNode {
     ///
     /// Arm a nameable erased guard with automatic monotonic sequence minting.
     ///
-    /// Bulkhead scope: the admission probe is committed at entry, so the
-    /// slot is released immediately — `max_in_flight(N)` bounds concurrent
-    /// admissions, not live erased transactions. Use
-    /// [`Self::enter_erased_holding_auto`] when the ceiling must bound live
-    /// transactions. The scope law with its boundary spelled out:
+    /// NOT an `enter_*`: the bulkhead slot is RELEASED at admission. This
+    /// guard owns the ROLLBACK only — never the slot. `max_in_flight(N)`
+    /// bounds CONCURRENT ADMISSIONS, not live probe guards: two daemons
+    /// admitted one after the other both run, and no ceiling stops the
+    /// second one. If the ceiling must bound LIVE work, use
+    /// [`Self::enter_erased_auto`] — the law is that `enter_*` means you
+    /// took a slot and hold it until you settle. The scope law with its
+    /// boundary spelled out: `docs/USER_GUIDE.md`, "The iron law: WHO DOES
+    /// THE WORK TAKES THE SLOT".
+    ///
+    /// **Bulkhead scope:** the ceiling bounds CONCURRENT ADMISSIONS, never
+    /// live probe guards. The scope law with its boundary spelled out:
     /// `docs/USER_GUIDE.md`, "The iron law: WHO DOES THE WORK TAKES THE SLOT".
     #[track_caller]
     #[cfg(feature = "alloc")]
-    pub fn probe_erased_auto<F: FnOnce() + Send + 'static>(
+    pub fn arm_probe_auto<F: FnOnce() + Send + 'static>(
         &self,
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::ProbeSlot>, EnterError> {
         let seq = self.next_sequence();
-        self.probe_erased(seq, seq, rollback)
+        self.arm_probe(seq, seq, rollback)
     }
 
     /// HOLDING erased guard with automatic monotonic sequence minting.
     ///
-    /// Same as [`Self::enter_erased_holding`], but the `(epoch, task_id)`
+    /// THE LAW: `enter_*` means ONE thing — you took a bulkhead slot and
+    /// hold it until `commit()` / `abort()` / `Drop`. The slot is NEVER
+    /// released early by an `enter_*`, so `max_in_flight(N)` bounds N
+    /// LIVE transactions.
+    ///
+    /// Same as [`Self::enter_erased`], but the `(epoch, task_id)`
     /// pair is minted from the node's lock-free counter. The slot stays
     /// booked until `commit()` / `abort()` / `Drop`, so `max_in_flight`
     /// bounds LIVE erased transactions.
     #[track_caller]
     #[cfg(feature = "alloc")]
-    pub fn enter_erased_holding_auto<F: FnOnce() + Send + 'static>(
+    pub fn enter_erased_auto<F: FnOnce() + Send + 'static>(
         &self,
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::HoldingSlot>, EnterError> {
         let seq = self.next_sequence();
-        self.enter_erased_holding(seq, seq, rollback)
+        self.enter_erased(seq, seq, rollback)
     }
 
     /// Spawn a guarded worker: thread + guard + leash in ONE call.
     ///
     /// The anti-recipe killer: instead of `spawn` outside + `enter`
     /// inside remembered by heart, this binds all three at construction.
-    /// The worker arms `probe_erased_auto(rollback)` as its FIRST line
+    /// The worker arms `arm_probe_auto(rollback)` as its FIRST line
     /// (lane `Normal`), runs `work(conduit)` with the
     /// [`TaskConduit`](crate::TaskConduit) leash (checkpoints carry
     /// `Pause`/`Cancel`/`Preempted` from Phase 1), then `commit()`s.
@@ -3881,7 +3897,12 @@ impl SnubberNode {
         let (conduit, handle) = crate::TaskConduit::pair(initial_state);
         let node = self.clone();
         let join = std::thread::spawn(move || -> Result<(), SnubberError<()>> {
-            let guard = node.probe_erased_auto(rollback)?;
+            // The LAW: `spawn_guarded` HOLDS the bulkhead slot for the
+            // whole worker, so `max_in_flight(N)` really bounds N live
+            // workers. The old shape armed a PROBE here (the slot was
+            // released at entry), which let two workers run at once on a
+            // node configured for one.
+            let guard = node.enter_erased_auto(rollback)?;
             work(conduit);
             guard.commit();
             Ok(())
@@ -3890,7 +3911,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a nameable erased guard supervised across process boundaries.
     ///
@@ -3898,13 +3919,13 @@ impl SnubberNode {
     /// 2. If rollback runs (unwind/abort), notifies the supervisor via `ProcessToken::commit(seq)`.
     /// 3. If clean `commit()` is called, notifies the supervisor via `ProcessToken::commit(seq)`.
     ///
-    /// Same bulkhead note as [`Self::probe_erased`]: this is a
+    /// Same bulkhead note as [`Self::arm_probe`]: this is a
     /// [`ProbeSlot`](crate::ProbeSlot) admission, so LIVE supervised guards
     /// are not bounded by `max_in_flight` — enforce an in-flight ceiling in
     /// the daemon.
     #[track_caller]
     #[cfg(feature = "alloc")]
-    pub fn enter_supervised_erased<F>(
+    pub fn arm_supervised_probe<F>(
         &self,
         mut token: crate::ProcessToken,
         rollback: F,
@@ -3917,7 +3938,7 @@ impl SnubberNode {
         token.emit_if_supervised();
 
         // Probe settlement is DEFERRED to the erased guard's real
-        // outcome — see `probe_erased`. The supervised path stays a PROBE
+        // outcome — see `arm_probe`. The supervised path stays a PROBE
         // admission on purpose: a slot that outlives a process generation
         // change would block the replacement (see the scope law in
         // `docs/USER_GUIDE.md`).
@@ -3946,7 +3967,7 @@ impl SnubberNode {
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
-    /// daemon, prefer the canonical [`Self::probe_erased_auto`].
+    /// daemon, prefer the canonical [`Self::arm_probe_auto`].
     ///
     /// Arm a tracked guard behind an admission boundary invariant gate.
     ///
@@ -4592,7 +4613,7 @@ impl SnubberNode {
     }
 
     /// Success settlement for the erased admissions
-    /// ([`Self::probe_erased`] / [`Self::enter_supervised_erased`]):
+    /// ([`Self::arm_probe`] / [`Self::arm_supervised_probe`]):
     /// booked when the ERASED guard's `commit()` runs, never at
     /// admission. Mirrors the sync commit: `committed += 1`, one window
     /// outcome, failure streak reset, and a HalfOpen probe closes.

@@ -73,7 +73,11 @@ fn synthetic_anomaly_feed_triggers_preempt_storm_verdict() {
     for _ in 0..150 {
         node.report(snubber::FaultKind::Preempted, 1, 1);
     }
-    let hits = find_anomalies("preempt/storm", &node.stats(), &AnomalyPolicy::default());
+    let hits = find_anomalies(
+        &snubber::NodeLabel::new("preempt/storm"),
+        &node.stats(),
+        &AnomalyPolicy::default(),
+    );
     assert!(
         hits.iter().any(|h| h.kind == AnomalyKind::PreemptStorm),
         "critical preemption flood must trigger anomaly verdict, got {hits:?}"

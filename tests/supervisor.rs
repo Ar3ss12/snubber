@@ -333,7 +333,7 @@ fn supervised_erased_entry_recycles_single_flight_slot() {
 
     // Run 1: arm supervised, commit clean — no rollback, slot freed.
     let token = ProcessToken::tagged(13, 1);
-    node.enter_supervised_erased(token, {
+    node.arm_supervised_probe(token, {
         let c = Arc::clone(&rolled);
         move || {
             c.fetch_add(1, Ordering::SeqCst);
@@ -345,7 +345,7 @@ fn supervised_erased_entry_recycles_single_flight_slot() {
 
     // Run 2, immediate restart: must be admitted, not BulkheadFull.
     let token2 = ProcessToken::tagged(13, 2);
-    node.enter_supervised_erased(token2, {
+    node.arm_supervised_probe(token2, {
         let c = Arc::clone(&rolled);
         move || {
             c.fetch_add(1, Ordering::SeqCst);

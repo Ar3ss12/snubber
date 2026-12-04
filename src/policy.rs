@@ -335,7 +335,7 @@ pub struct MetricSample {
     /// Metric identifier tag.
     pub tag: &'static str,
     /// Originating node label.
-    pub node: &'static str,
+    pub node: crate::NodeLabel,
     /// Index corresponding to [`FaultKind::index`].
     pub kind: usize,
     /// Aggregated incident count.

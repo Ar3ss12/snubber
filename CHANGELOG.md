@@ -4,7 +4,7 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## 0.7.7 — unreleased
+## 0.8.0 — unreleased
 
 One library change, and it is a correctness fix: the rollback phase view is
 now PER BODY instead of per node (see Fixed). The pipe protocol is the
@@ -14,13 +14,68 @@ the release is about what the project can prove about itself: the bench
 suite got the rows that were missing, the storm harnesses got a declared
 report schema plus machine identity, and the doc gate got three new
 oracles — so a published number is now re-derived from a committed
-artifact instead of being asserted in prose. The public API grows
-additively (new methods and constants; no signature changed, nothing
-removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
-202 pass).
+artifact instead of being asserted in prose. The release BREAKS the public API on purpose — see *Breaking changes*
+below: `enter_*` now means one thing, and the telemetry frames carry the
+node NAME instead of a marker. The breaks are declared in the
+`<!-- api-breaks -->` block above, and the migration is mechanical.
+
+<!-- api-breaks
+SnubberNode::enter_erased_holding
+SnubberNode::enter_erased_holding_auto
+SnubberNode::probe_erased
+SnubberNode::probe_erased_auto
+SnubberNode::enter_supervised_erased
+NodeSet::register
+SnapshotV1.node_label
+-->
+
+### Breaking changes
+
+0.8 is the release where the crate stops pretending. Two families of
+public API changed shape, and every change is a REPAIR of a promise the
+docs used to make and the code used to break:
+
+- `enter_*` now means ONE thing — you took a bulkhead slot and hold it
+  until `commit()` / `abort()` / `Drop`. `SnubberNode::enter_erased_holding`
+  is now `SnubberNode::enter_erased`, and
+  `SnubberNode::enter_erased_holding_auto` is
+  `SnubberNode::enter_erased_auto`. The probe path is no longer an `enter_*`
+  at all: `SnubberNode::probe_erased` is now `SnubberNode::arm_probe` and
+  `SnubberNode::probe_erased_auto` is `SnubberNode::arm_probe_auto` (the
+  slot is RELEASED at admission — that guard owns the rollback, never the
+  slot). `SnubberNode::enter_supervised_erased` is now
+  `SnubberNode::arm_supervised_probe`.
+- `spawn_guarded` HOLDS the bulkhead slot for the whole worker. It used to
+  arm a probe and release the slot at entry, so a node configured with
+  `max_in_flight(1)` happily ran two workers at once. It now bounds LIVE
+  workers.
+- `Anomaly::node` and `MetricSample::node` are `NodeLabel` (was
+  `&'static str`), and the diagnostics entry points take `&NodeLabel`:
+  `diagnostics::find_anomalies`,
+  `diagnostics::find_anomalies_for_snapshot`,
+  `diagnostics::scan_anomalies_for_snapshot`, `diagnostics::write_health`,
+  `diagnostics::print_health`, `diagnostics::write_triage`,
+  `diagnostics::write_diagnostic_line`, `diagnostics::diagnostic_line` and
+  `diagnostics::diagnostic_hash`.
+- `diagnostics::NodeSet::register(name, node)` is now `register(node)`
+  (the label comes from the node itself); `register_as(label, node)` takes
+  an explicit one. `NodeSet::snapshots()` yields `(NodeLabel, SnapshotV1)`.
+- `SnapshotV1.node_label` is a new field and `SNAPSHOT_VERSION` is
+  now `8`: the frame carries the node NAME (32 B at 476..508) instead of
+  nothing. The frame is still exactly 512 bytes.
+
+The `<owned>` marker is gone for good: a runtime-named node is now visible
+in the anomaly rows, in the metric export and in the post-mortem dump.
 
 ### Added
 
+- `tests/node_labels.rs` — the node NAME rides the telemetry: the inline
+  label (23 visible bytes + a hash of the full name), the 32 bytes it takes
+  in the 512 B snapshot frame (476..508), and a runtime-named shard visible
+  in the anomaly row, the metric export and the frame — never a marker.
+- `tests/erased_slots.rs` — the law of the erased slot: a probe guard owns
+  the ROLLBACK, never the slot (`holds_slot()`), a holding guard holds it
+  until it settles, and `spawn_guarded` really bounds the LIVE workers.
 - `RollbackPhase::untracked` counts the rollback bodies that ran WITHOUT a
   registry slot: the node's live-body registry holds `max_in_flight + 4`
   bodies (at least 16), up to the new `snubber::ROLLBACK_BODY_SLOTS_MAX`

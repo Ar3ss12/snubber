@@ -52,9 +52,9 @@ pub trait SlotKind: sealed::Sealed + 'static {
 /// The bulkhead slot was released at ADMISSION: `max_in_flight` bounds
 /// admissions, not live probe guards.
 ///
-/// Returned by [`SnubberNode::probe_erased`](crate::SnubberNode::probe_erased),
-/// [`SnubberNode::probe_erased_auto`](crate::SnubberNode::probe_erased_auto)
-/// and [`SnubberNode::enter_supervised_erased`](crate::SnubberNode::enter_supervised_erased).
+/// Returned by [`SnubberNode::arm_probe`](crate::SnubberNode::arm_probe),
+/// [`SnubberNode::arm_probe_auto`](crate::SnubberNode::arm_probe_auto)
+/// and [`SnubberNode::arm_supervised_probe`](crate::SnubberNode::arm_supervised_probe).
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProbeSlot {}
@@ -72,8 +72,8 @@ impl SlotKind for ProbeSlot {
 /// `max_in_flight` is a real ceiling for live transactions.
 ///
 /// Returned by
-/// [`SnubberNode::enter_erased_holding`](crate::SnubberNode::enter_erased_holding)
-/// and [`SnubberNode::enter_erased_holding_auto`](crate::SnubberNode::enter_erased_holding_auto).
+/// [`SnubberNode::enter_erased`](crate::SnubberNode::enter_erased)
+/// and [`SnubberNode::enter_erased_auto`](crate::SnubberNode::enter_erased_auto).
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoldingSlot {}
@@ -141,16 +141,18 @@ impl core::fmt::Debug for ClosurePolicy {
 ///
 /// struct DaemonState {
 ///     // Feasible without a closure type: one nameable type, and the
-///     // parameter says what the admission did with the slot.
-///     hold: Option<ErasedGuard<ProbeSlot>>,
+///     // parameter says what the admission did with the slot. The field
+///     // is named `armed`, NOT `hold`: a probe guard owns the ROLLBACK,
+///     // never the bulkhead slot.
+///     armed: Option<ErasedGuard<ProbeSlot>>,
 /// }
 ///
 /// let node = SnubberNode::builder("worker").build();
-/// let mut state = DaemonState { hold: None };
+/// let mut state = DaemonState { armed: None };
 ///
-/// state.hold = Some(node.probe_erased(1, 1, || release_hardware()).unwrap());
+/// state.armed = Some(node.arm_probe(1, 1, || release_hardware()).unwrap());
 /// // If the task fails or drops here, hardware is released via Drop.
-/// state.hold.take().map(|g| g.commit()); // Clean completion
+/// state.armed.take().map(|g| g.commit()); // Clean completion
 ///
 /// # fn release_hardware() {}
 /// ```
@@ -169,7 +171,7 @@ impl core::fmt::Debug for ClosurePolicy {
 /// fn keep_until_settle(_hold: ErasedGuard<HoldingSlot>) {}
 ///
 /// let node = SnubberNode::builder("slots").build();
-/// let probe = node.probe_erased(1, 1, || {}).expect("admitted");
+/// let probe = node.arm_probe(1, 1, || {}).expect("admitted");
 /// keep_until_settle(probe);
 /// ```
 ///
@@ -181,7 +183,7 @@ impl core::fmt::Debug for ClosurePolicy {
 /// fn count_live_admissions(_probe: ErasedGuard<ProbeSlot>) {}
 ///
 /// let node = SnubberNode::builder("slots").build();
-/// let holding = node.enter_erased_holding(1, 1, || {}).expect("admitted");
+/// let holding = node.enter_erased(1, 1, || {}).expect("admitted");
 /// count_live_admissions(holding);
 /// ```
 #[cfg(feature = "alloc")]
@@ -293,6 +295,18 @@ impl<K: SlotKind> ErasedGuard<K> {
                 slots.rollback();
             }
         }
+    }
+
+    /// Does this guard HOLD the bulkhead slot?
+    ///
+    /// `true` for a holding admission (the slot is booked until settle),
+    /// `false` for a probe admission (the slot was released at admission
+    /// and this guard owns the ROLLBACK only). The question is worth
+    /// asking out loud: a probe guard in a field named `hold` is how a
+    /// bulkhead silently stopped bounding anything.
+    #[must_use]
+    pub fn holds_slot(&self) -> bool {
+        K::HOLDS_SLOT
     }
 
     /// Returns `true` if the guard has been settled.

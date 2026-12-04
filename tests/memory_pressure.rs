@@ -148,9 +148,9 @@ fn queue_gauges_ride_the_snapshot() {
     assert_eq!(snap.memory_rejections, 0);
 
     let bytes = snap.encode();
-    assert_eq!(SNAPSHOT_VERSION, 7);
-    assert_eq!(&bytes[4..8], &7u32.to_le_bytes());
-    assert_eq!(SnapshotV1::decode(&bytes).expect("v7 roundtrip"), snap);
+    assert_eq!(SNAPSHOT_VERSION, 8);
+    assert_eq!(&bytes[4..8], &8u32.to_le_bytes());
+    assert_eq!(SnapshotV1::decode(&bytes).expect("v8 roundtrip"), snap);
 
     holder.commit();
 }
@@ -167,7 +167,11 @@ fn memory_and_queue_anomalies_fire_without_min_sample() {
         queue_capacity: 10,
         ..SnapshotV1::default()
     };
-    let hits = find_anomalies_for_snapshot("mem", &snap, &AnomalyPolicy::default());
+    let hits = find_anomalies_for_snapshot(
+        &snubber::NodeLabel::new("mem"),
+        &snap,
+        &AnomalyPolicy::default(),
+    );
 
     let growth = hits
         .iter()
@@ -194,7 +198,12 @@ fn memory_and_queue_anomalies_fire_without_min_sample() {
         queue_capacity: 10,
         ..SnapshotV1::default()
     };
-    assert!(find_anomalies_for_snapshot("calm", &calm, &AnomalyPolicy::default()).is_empty());
+    assert!(find_anomalies_for_snapshot(
+        &snubber::NodeLabel::new("calm"),
+        &calm,
+        &AnomalyPolicy::default()
+    )
+    .is_empty());
 }
 
 #[test]
@@ -250,7 +259,7 @@ fn triage_card_carries_memory_and_queue_lines() {
         ..SnapshotV1::default()
     };
     let mut text = String::new();
-    write_triage(&mut text, "pressured", &snap).expect("fmt::Write");
+    write_triage(&mut text, &snubber::NodeLabel::new("pressured"), &snap).expect("fmt::Write");
     assert!(text.contains("verdict=WARN"));
     assert!(text.contains("memory   used=150kb peak=160kb soft=100kb hard=200kb"));
     assert!(text.contains("pressure=PRESSURE rejects=4"));

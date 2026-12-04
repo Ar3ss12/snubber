@@ -207,11 +207,9 @@ pub mod protect;
 #[cfg(feature = "alloc")]
 pub mod erased;
 
-#[cfg(feature = "alloc")]
 pub mod name;
 
-#[cfg(feature = "alloc")]
-pub use name::NodeName;
+pub use name::{NodeLabel, NodeName, NODE_LABEL_PREFIX};
 
 pub use policy::{
     jitter_ms, AimdLimit, Backpressure, BackpressurePolicy, FaultAction, FaultDetail, FaultKind,
@@ -251,8 +249,9 @@ pub use node::{
 #[cfg(feature = "std")]
 pub use diagnostics::{
     diagnostic_line, find_anomalies, print_health, Anomaly, AnomalyKind, AnomalyPolicy, NodeSet,
-    SnapshotDiff, SnapshotError, SnapshotV1, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_MAGIC,
-    SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION,
+    SnapshotDiff, SnapshotError, SnapshotV1, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
+    SNAPSHOT_LABEL_OFFSET, SNAPSHOT_LEN, SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET,
+    SNAPSHOT_VERSION,
 };
 
 #[cfg(not(feature = "std"))]

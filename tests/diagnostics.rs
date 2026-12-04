@@ -166,7 +166,11 @@ fn snapshot_v1_codec_roundtrip_with_catastrophic_anomalies() {
     assert_eq!(decoded.generation, 42);
 
     // Verify diagnostic report generation with standardized terminology:
-    let anomalies = find_anomalies_for_snapshot("worker", &decoded, &AnomalyPolicy::default());
+    let anomalies = find_anomalies_for_snapshot(
+        &snubber::NodeLabel::new("worker"),
+        &decoded,
+        &AnomalyPolicy::default(),
+    );
     assert!(anomalies
         .iter()
         .any(|a| a.kind == AnomalyKind::Catastrophic));
@@ -183,7 +187,11 @@ fn anomalies_pin_each_verdict() {
     }
     drop(_held);
     let policy = AnomalyPolicy::default();
-    let hits = find_anomalies("bulk_wall", &bulk.stats(), &policy);
+    let hits = find_anomalies(
+        &snubber::NodeLabel::new("bulk_wall"),
+        &bulk.stats(),
+        &policy,
+    );
     assert!(
         hits.iter().any(|h| h.kind == AnomalyKind::Bottleneck),
         "expected bottleneck, got {hits:?}"
@@ -197,7 +205,7 @@ fn anomalies_pin_each_verdict() {
     for i in 1..=200u64 {
         let _ = spam.enter(i, i, || {});
     }
-    let hits = find_anomalies("spam", &spam.stats(), &policy);
+    let hits = find_anomalies(&snubber::NodeLabel::new("spam"), &spam.stats(), &policy);
     assert!(
         hits.iter().any(|h| h.kind == AnomalyKind::Flood),
         "expected flood, got {hits:?}"
@@ -206,20 +214,24 @@ fn anomalies_pin_each_verdict() {
     // Desync: stale epoch packet.
     let stale = SnubberNode::builder("stale").build();
     stale.report(FaultKind::StaleEpoch, 1, 1);
-    let hits = find_anomalies("stale", &stale.stats(), &policy);
+    let hits = find_anomalies(&snubber::NodeLabel::new("stale"), &stale.stats(), &policy);
     assert!(hits.iter().any(|h| h.kind == AnomalyKind::Desync));
 
     // Catastrophic: panic fault.
     let cat_node = SnubberNode::builder("cat_node").build();
     cat_node.report(FaultKind::Panic, 1, 1);
-    let hits = find_anomalies("cat_node", &cat_node.stats(), &policy);
+    let hits = find_anomalies(
+        &snubber::NodeLabel::new("cat_node"),
+        &cat_node.stats(),
+        &policy,
+    );
     assert!(hits.iter().any(|h| h.kind == AnomalyKind::Catastrophic));
 
     // Silence: no verdicts on a quiet node.
     let quiet = SnubberNode::builder("quiet").build();
     let g = quiet.enter(1, 1, || {}).expect("admit");
     g.commit();
-    assert!(find_anomalies("quiet", &quiet.stats(), &policy).is_empty());
+    assert!(find_anomalies(&snubber::NodeLabel::new("quiet"), &quiet.stats(), &policy).is_empty());
 }
 
 #[test]
@@ -229,11 +241,16 @@ fn streaming_anomaly_scan_matches_the_vec_wrapper() {
     let snap = node.snapshot_v1();
     let policy = AnomalyPolicy::default();
 
-    let collected = find_anomalies_for_snapshot("stream", &snap, &policy);
+    let collected = find_anomalies_for_snapshot(&snubber::NodeLabel::new("stream"), &snap, &policy);
     let mut streamed = Vec::new();
-    snubber::scan_anomalies_for_snapshot("stream", &snap, &policy, |anomaly| {
-        streamed.push(anomaly);
-    });
+    snubber::scan_anomalies_for_snapshot(
+        &snubber::NodeLabel::new("stream"),
+        &snap,
+        &policy,
+        |anomaly| {
+            streamed.push(anomaly);
+        },
+    );
     assert!(!collected.is_empty(), "the panic must produce a verdict");
     assert_eq!(streamed, collected);
 }
@@ -244,22 +261,22 @@ fn diagnostic_line_and_health_render() {
     node.report(FaultKind::Panic, 1, 1);
     let snap = node.snapshot_v1();
     let policy = AnomalyPolicy::default();
-    let hits = find_anomalies_for_snapshot("worker", &snap, &policy);
+    let hits = find_anomalies_for_snapshot(&snubber::NodeLabel::new("worker"), &snap, &policy);
     let cat = hits
         .iter()
         .find(|h| h.kind == AnomalyKind::Catastrophic)
         .expect("catastrophic");
-    let line = diagnostic_line("worker", cat, &snap);
+    let line = diagnostic_line(&snubber::NodeLabel::new("worker"), cat, &snap);
     assert!(line.starts_with("[DIAG 0x"), "got {line}");
     assert!(line.contains("catastrophic_fault"));
 
     let mut buf = String::new();
-    write_health(&mut buf, "worker", &snap, &policy).expect("render");
+    write_health(&mut buf, &snubber::NodeLabel::new("worker"), &snap, &policy).expect("render");
     assert!(buf.contains("[PROTECTION PULSE]"));
     assert!(buf.contains("CRITICAL: 1 breaches"));
 
     let mut diag = String::new();
-    write_diagnostic_line(&mut diag, "worker", cat, &snap).expect("diag");
+    write_diagnostic_line(&mut diag, &snubber::NodeLabel::new("worker"), cat, &snap).expect("diag");
     assert_eq!(diag, line);
 }
 
@@ -270,15 +287,15 @@ fn registry_boards_explicit_handles() {
     faulty.report(FaultKind::Panic, 1, 1);
     let mut board = NodeSet::new();
     assert!(board.is_empty());
-    board.register("quiet", &quiet);
-    board.register("faulty", &faulty);
+    board.register(&quiet);
+    board.register(&faulty);
     assert_eq!(board.len(), 2);
     let snaps = board.snapshots();
     assert_eq!(snaps.len(), 2);
-    assert_eq!(snaps[0].0, "quiet");
+    assert_eq!(snaps[0].0.as_str(), "quiet");
     let policy = AnomalyPolicy::default();
     let hits = board.find_all_anomalies(&policy);
-    assert!(hits.iter().any(|h| h.node == "faulty"));
+    assert!(hits.iter().any(|h| h.node.as_str() == "faulty"));
     board.clear();
     assert!(board.is_empty());
 }
@@ -372,7 +389,11 @@ fn pulse_stall_lands_in_snapshot_and_anomaly() {
     assert_eq!(back, snap);
 
     // Anomaly scan fires PulseStall even on an idle node (no min_sample).
-    let hits = find_anomalies_for_snapshot("pulse_watch", &back, &AnomalyPolicy::default());
+    let hits = find_anomalies_for_snapshot(
+        &snubber::NodeLabel::new("pulse_watch"),
+        &back,
+        &AnomalyPolicy::default(),
+    );
     let stall = hits
         .iter()
         .find(|h| h.kind == AnomalyKind::PulseStall)
@@ -436,7 +457,7 @@ fn snapshot_diff_is_saturating_and_classified() {
 fn triage_card_renders_verdicts() {
     let clean = SnapshotV1::default();
     let mut text = String::new();
-    write_triage(&mut text, "idle", &clean).expect("fmt::Write");
+    write_triage(&mut text, &snubber::NodeLabel::new("idle"), &clean).expect("fmt::Write");
     assert!(text.contains("verdict=OK"));
     assert!(text.contains("breaker  CLOSED"));
 
@@ -449,7 +470,7 @@ fn triage_card_renders_verdicts() {
         ..SnapshotV1::default()
     };
     text.clear();
-    write_triage(&mut text, "hot", &hot).expect("fmt::Write");
+    write_triage(&mut text, &snubber::NodeLabel::new("hot"), &hot).expect("fmt::Write");
     assert!(text.contains("verdict=WARN"));
     assert!(text.contains("breaker  OPEN"));
     assert!(text.contains("admits   105"));
@@ -460,7 +481,7 @@ fn triage_card_renders_verdicts() {
         ..SnapshotV1::default()
     };
     text.clear();
-    write_triage(&mut text, "burned", &burned).expect("fmt::Write");
+    write_triage(&mut text, &snubber::NodeLabel::new("burned"), &burned).expect("fmt::Write");
     assert!(text.contains("verdict=CRIT"));
     assert!(text.contains("drops=3"));
 }
@@ -470,11 +491,16 @@ fn triage_card_shows_the_flight_tape_tail() {
     let mut snap = SnapshotV1::default();
     snap.tape.record_code(4, 77, 12);
     let mut text = String::new();
-    write_triage(&mut text, "tape", &snap).expect("fmt::Write");
+    write_triage(&mut text, &snubber::NodeLabel::new("tape"), &snap).expect("fmt::Write");
     assert!(text.contains("tape     events=1 last=4/77@12"), "{text}");
 
     text.clear();
-    write_triage(&mut text, "tape", &SnapshotV1::default()).expect("fmt::Write");
+    write_triage(
+        &mut text,
+        &snubber::NodeLabel::new("tape"),
+        &SnapshotV1::default(),
+    )
+    .expect("fmt::Write");
     assert!(text.contains("tape     events=0 last=none"), "{text}");
 }
 
@@ -488,8 +514,18 @@ fn print_health_smoke_does_not_panic_and_matches_write_health() {
     node.report(FaultKind::Panic, 1, 1);
     let snap = node.snapshot_v1();
     let policy = AnomalyPolicy::default();
-    print_health("print_health_probe", &snap, &policy);
+    print_health(
+        &snubber::NodeLabel::new("print_health_probe"),
+        &snap,
+        &policy,
+    );
     let mut expected = String::new();
-    write_health(&mut expected, "print_health_probe", &snap, &policy).expect("render");
+    write_health(
+        &mut expected,
+        &snubber::NodeLabel::new("print_health_probe"),
+        &snap,
+        &policy,
+    )
+    .expect("render");
     assert!(expected.contains("[PROTECTION PULSE]"));
 }

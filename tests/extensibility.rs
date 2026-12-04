@@ -107,7 +107,7 @@ fn dynamic_node_name_reaches_records() {
     let _g = node.enter(1, 1, || {}).expect("admit");
     node.report(FaultKind::Panic, 2, 2);
     let fault = node.stats().last_fault.expect("panic recorded");
-    assert_eq!(fault.node, "shard-7");
+    assert_eq!(fault.node.as_str(), "shard-7");
     assert!(!fault.node.is_static());
 
     let static_node = SnubberNode::builder("static/node").build();

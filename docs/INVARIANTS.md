@@ -367,9 +367,10 @@ The public verdict surface evolves additively and honestly:
   without deadlock.
 - Node identity is dynamic without touching the `Copy` telemetry frames:
   `NodeName::{Static, Owned}` clones as a fat-pointer copy or one `Arc`
-  increment; `SnapshotV1`, `MetricSample`, `Anomaly` and the wire
-  headers keep `&'static str` (owned labels export the `<owned>`
-  marker there).
+  increment; `SnapshotV1`, `MetricSample` and `Anomaly` carry a
+  `NodeLabel` — the node NAME inline (23 visible bytes + a hash of the
+  full name), so a runtime-named node is visible in the export instead of
+  a marker. The wire headers keep `&'static str`.
 - Format ceilings are published constants, not accidents:
   `Priority::COUNT` (3), `FaultKind::COUNT` (14),
   `PROFILE_STAGES` (4), `ISR_RING_CAP` (16),
@@ -724,6 +725,40 @@ becomes a suggestion.
 Verification: `cargo test --test async_fairness` (the steal window, the
 FIFO order, the cancelled grant, the disabled queue, the horizon split),
 `cargo test --test queue_horizon` (the gauge stays telemetry-only).
+
+### Invariant 23: `enter_*` Means You Hold the Slot
+
+`enter_*` has ONE meaning in the bulkhead: the caller took a slot and holds
+it until `commit()` / `abort()` / `Drop`. No `enter_*` releases the slot
+early, so `max_in_flight(N)` bounds N LIVE transactions.
+
+- The probe path is NOT an `enter_*`: it is `arm_probe*`, and the slot is
+  RELEASED at admission — that guard owns the ROLLBACK only. The
+  distinction is in the type (`ErasedGuard<ProbeSlot>` vs
+  `ErasedGuard<HoldingSlot>`) and in the name.
+- `spawn_guarded` holds the slot for the whole worker, so a node with
+  `max_in_flight(1)` really runs one worker at a time.
+- `ErasedGuard::holds_slot()` answers the question out loud, so a caller
+  can never be unsure which kind it holds.
+
+Verification: `cargo test --test erased_slots` (the kind of the guard, the
+slot accounting, the spawn ceiling).
+
+### Invariant 24: A Node Names Itself
+
+The telemetry frames carry the node NAME, inline — never a marker.
+
+- `Anomaly`, `MetricSample` and `SnapshotV1` carry a `NodeLabel`: 32 bytes
+  with a 23-byte readable prefix plus the FNV-1a hash of the FULL name.
+  A runtime-named node (`NodeName::Owned`) is visible in the anomaly rows,
+  in the metric export and in the post-mortem dump.
+- The name rides in the 512 B frame: the flight tape ends at 476 and the
+  label fills 476..508 exactly. The frame did not grow.
+- Two names that share the visible prefix are different nodes: the hash
+  covers the full name.
+
+Verification: `cargo test --test node_labels` (the label round-trip, the
+truncation, the snapshot v8 frame).
 
 ## 2. Verification Protocol
 

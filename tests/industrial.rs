@@ -120,7 +120,7 @@ fn metric_samples_export_tags() {
         .expect("stale tag exported");
     assert_eq!(stale.count, 2);
     assert_eq!(stale.kind, FaultKind::StaleEpoch.index());
-    assert_eq!(stale.node, "export");
+    assert_eq!(stale.node.as_str(), "export");
 }
 
 #[test]

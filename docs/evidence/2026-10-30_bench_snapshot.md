@@ -32,7 +32,7 @@ test skips those tokens by rule.
 
 | Operation | Average Latency | Notes |
 |---|---|---|
-| `enter_erased_holding_auto + commit (6 threads)` | **1.25 us** | contended_multithreaded bench |
+| `enter_erased_auto + commit (6 threads)` | **1.25 us** | contended_multithreaded bench |
 | `gateway send (6 threads)` | **217.2 ns** | contended_multithreaded bench |
 | `node.enter + commit (6 threads)` | **1.03 us** | contended_multithreaded bench |
 | `node.scoped (6 threads)` | **1.04 us** | contended_multithreaded bench |
@@ -66,7 +66,7 @@ test skips those tokens by rule.
 | `jitter_ms (20 % spread)` | **10.5 ns** | layer2_watchdogs bench |
 | `MemoryTrend<10>::sample` | **9.6 ns** | layer2_watchdogs bench |
 | `MemoryTrend<10>::verdict` | **13.9 ns** | layer2_watchdogs bench |
-| `probe_erased_auto + commit` | **168.2 ns** | layer3_alloc bench |
+| `arm_probe_auto + commit` | **168.2 ns** | layer3_alloc bench |
 | `PipeDrain::feed (256 frames)` | **10.82 us** | layer4_drain_feed bench |
 | `PipeDrain::feed (one frame)` | **97.3 ns** | layer4_drain_feed bench |
 | `friction_fn handler call (Arc<dyn Fn>)` | **1.8 ns** | layer4_extensibility bench |

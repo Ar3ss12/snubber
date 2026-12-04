@@ -30,7 +30,11 @@ fn main() -> std::io::Result<()> {
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "short frame"))?;
     let back = SnapshotV1::decode(&bytes).expect("stored frame verifies");
     assert_eq!(back.committed, 1);
-    let hits = find_anomalies("persist_demo", &node.stats(), &AnomalyPolicy::default());
+    let hits = find_anomalies(
+        &snubber::NodeLabel::new("persist_demo"),
+        &node.stats(),
+        &AnomalyPolicy::default(),
+    );
     assert!(hits.is_empty());
     println!(
         "persist_snapshot: OK committed={} anomalies=0",

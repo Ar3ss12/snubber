@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// One full worker run: arm at spawn, settle exactly once in the epilogue.
 /// Mirrors the Level 2.5 canonical recipe from `docs/USER_GUIDE.md`.
 fn run_worker(node: &SnubberNode, runs: &Arc<AtomicU32>) -> Result<(), EnterError> {
-    // `probe_erased_auto` needs `Send + 'static`: clone the Arc in.
+    // `arm_probe_auto` needs `Send + 'static`: clone the Arc in.
     let rescue = Arc::clone(runs);
-    let guard = node.probe_erased_auto(move || {
+    let guard = node.arm_probe_auto(move || {
         // Emergency rollback: would release hardware in a real daemon.
         rescue.fetch_add(1000, Ordering::SeqCst);
     })?;
@@ -57,13 +57,13 @@ fn worker_panic_rolls_back_and_frees_the_slot() {
     let rolled = Arc::new(AtomicU32::new(0));
 
     // A run that dies mid-flight: Drop runs the USER rollback (hardware
-    // released). Honest snubber semantics (see `probe_erased` docs): the
+    // released). Honest snubber semantics (see `arm_probe` docs): the
     // node books were settled clean by the admission probe, so NO phantom
     // `implicit_drop` is counted — but the SLOT is free for the next run.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let c = Arc::clone(&rolled);
         let _guard = node
-            .probe_erased_auto(move || {
+            .arm_probe_auto(move || {
                 c.fetch_add(1, Ordering::SeqCst);
             })
             .expect("panic-run must be admitted");

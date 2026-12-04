@@ -17,6 +17,7 @@ use core::fmt;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+use crate::name::{NodeLabel, NODE_LABEL_PREFIX};
 use crate::tape::{FlightTape, TapeEntry};
 
 #[cfg(feature = "std")]
@@ -30,6 +31,10 @@ pub const SNAPSHOT_LEN: usize = 512;
 
 const _: () = assert!(SNAPSHOT_LEN == 512, "snapshot frame is a 512 B contract");
 /// Snapshot format version (bytes 4..8, LE).
+/// v8: the node NAME rides in the frame (32 B at 476..508: length, a
+/// 23-byte prefix and the FNV-1a hash of the FULL name) — a post-mortem
+/// dump names the node it came from instead of exporting a `<owned>`
+/// marker.
 /// v7: carries the flight tape after the flag bytes (offset 330: `len`
 /// u8, `next` u8, then six `TapeEntry` cells) — the frame now holds the
 /// order events happened in, not only their totals.
@@ -39,7 +44,7 @@ const _: () = assert!(SNAPSHOT_LEN == 512, "snapshot frame is a 512 B contract")
 /// bounds/sample/peak/rejections + waiter queue gauges (Phase 2 memory
 /// control); v3 added `pulse_stalls` + `max_pulse_lag_ms`. Older
 /// frames refuse as `BadVersion`, never half-parse.
-pub const SNAPSHOT_VERSION: u32 = 7;
+pub const SNAPSHOT_VERSION: u32 = 8;
 /// Snapshot magic: `b"SNAP"` (bytes 0..4).
 ///
 /// DISTINCT from the token wire magic on purpose: the 512 B snapshot frame
@@ -74,6 +79,16 @@ pub const SNAPSHOT_TAPE_OFFSET: usize = 330;
 /// Wire bytes per tape cell. Fixed on every target: the encoder writes the
 /// three fields plus zero padding, never a `memcpy` of the Rust layout.
 const SNAPSHOT_TAPE_CELL: usize = 24;
+
+/// Byte offset of the node-label block: the node NAME, inline.
+///
+/// `len` u8, [`NODE_LABEL_PREFIX`] prefix bytes,
+/// then the FNV-1a 64 of the FULL name. It starts exactly where the tape
+/// ends and ends exactly where the CRC starts — the frame did not grow.
+pub const SNAPSHOT_LABEL_OFFSET: usize = 476;
+
+/// Wire bytes of the node-label block (1 + 23 + 8).
+pub const SNAPSHOT_LABEL_LEN: usize = 32;
 
 // COMPILE-TIME GATES (cold-frame wire math, always compiled):
 // the 512 B frame = 508 B payload + 4 B CRC; the `reported` tail must
@@ -112,9 +127,27 @@ const _: () = {
     // The struct layout is NOT the wire contract (only `encode()`'s 512 B
     // output is), but a struct that outgrew the payload means a field was
     // added without touching the frame math above.
+    // The WIRE math is the contract: the tape ends at 476 and the node
+    // label fills 476..508 exactly — the 512 B frame did not grow. The
+    // STRUCT is a Rust layout with alignment padding the wire does not
+    // have, so it is bounded by the frame (512 B), not the payload (508 B).
     assert!(
-        core::mem::size_of::<SnapshotV1>() <= SNAPSHOT_CRC_RANGE,
-        "CRITICAL: SnapshotV1 outgrew the 508 B payload — bump SNAPSHOT_LEN and SNAPSHOT_VERSION"
+        SNAPSHOT_TAPE_OFFSET + 2 + SNAPSHOT_TAPE_CAP * SNAPSHOT_TAPE_CELL == SNAPSHOT_LABEL_OFFSET,
+        "CRITICAL: the node label must start where the flight tape ends"
+    );
+    assert!(
+        SNAPSHOT_LABEL_OFFSET + SNAPSHOT_LABEL_LEN == SNAPSHOT_CRC_RANGE,
+        "CRITICAL: the node label must fill the frame exactly up to the CRC"
+    );
+    // The STRUCT is fatter than the WIRE by design: the tape keeps
+    // `next`/`len` as `usize` where the frame carries two `u8`s, and a
+    // Rust layout carries alignment padding the frame does not. The
+    // frame math above is the contract; this bound only catches a struct
+    // that grew while the frame math stayed put.
+    assert!(
+        core::mem::size_of::<SnapshotV1>()
+            <= SNAPSHOT_CRC_RANGE + core::mem::size_of::<usize>() * 2,
+        "CRITICAL: SnapshotV1 outgrew the frame plus the tape counters — bump SNAPSHOT_LEN and SNAPSHOT_VERSION"
     );
 };
 
@@ -189,6 +222,13 @@ pub struct SnapshotV1 {
     /// keeps its own recorder behind `std`); the frame carries it so a
     /// post-mortem file shows the sequence, not only the totals.
     pub tape: FlightTape<SNAPSHOT_TAPE_CAP>,
+    /// The node NAME, inline: length, a 23-byte prefix and the FNV-1a
+    /// hash of the full name.
+    ///
+    /// The frame used to carry no identity at all, so a post-mortem dump
+    /// could not say WHICH node it came from. The name rides with the
+    /// counters — no allocation, no extra bytes in the frame.
+    pub node_label: NodeLabel,
 }
 
 impl SnapshotV1 {
@@ -307,6 +347,12 @@ impl SnapshotV1 {
             out[t + 16..t + 20].copy_from_slice(&cell.code.to_le_bytes());
             t += SNAPSHOT_TAPE_CELL;
         }
+        // The node NAME fills the gap between the tape and the CRC.
+        out[SNAPSHOT_LABEL_OFFSET] = self.node_label.prefix_len();
+        out[SNAPSHOT_LABEL_OFFSET + 1..SNAPSHOT_LABEL_OFFSET + 1 + NODE_LABEL_PREFIX]
+            .copy_from_slice(self.node_label.prefix());
+        out[SNAPSHOT_LABEL_OFFSET + 1 + NODE_LABEL_PREFIX..SNAPSHOT_CRC_RANGE]
+            .copy_from_slice(&self.node_label.hash().to_le_bytes());
         let crc = crc32_ieee(&out[..SNAPSHOT_CRC_RANGE]);
         out[SNAPSHOT_CRC_RANGE..SNAPSHOT_LEN].copy_from_slice(&crc.to_le_bytes());
         out
@@ -383,6 +429,7 @@ impl SnapshotV1 {
             breaker_state: 0,
             memory_pressure: 0,
             tape: FlightTape::new(),
+            node_label: NodeLabel::default(),
         };
         for v in snap.reported.iter_mut() {
             *v = r64!();
@@ -412,6 +459,15 @@ impl SnapshotV1 {
             cells,
             usize::from(bytes[SNAPSHOT_TAPE_OFFSET + 1]),
             usize::from(bytes[SNAPSHOT_TAPE_OFFSET]),
+        );
+        let mut label_prefix = [0u8; NODE_LABEL_PREFIX];
+        label_prefix.copy_from_slice(
+            &bytes[SNAPSHOT_LABEL_OFFSET + 1..SNAPSHOT_LABEL_OFFSET + 1 + NODE_LABEL_PREFIX],
+        );
+        snap.node_label = NodeLabel::from_raw(
+            bytes[SNAPSHOT_LABEL_OFFSET],
+            label_prefix,
+            read_u64(bytes, SNAPSHOT_LABEL_OFFSET + 1 + NODE_LABEL_PREFIX),
         );
         Ok(snap)
     }
@@ -458,6 +514,7 @@ impl SnapshotV1 {
             },
             memory_pressure: u8::from(stats.memory_pressure),
             tape: FlightTape::new(),
+            node_label: NodeLabel::default(),
         }
     }
 }
@@ -524,13 +581,18 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 /// FNV-1a 32-bit over node name + snapshot counters: the one-line
 /// diagnosis hash for bug reports (`[DIAG 0x8FA3 ...]`). `core`-only.
 #[must_use]
-pub fn diagnostic_hash(node: &str, snap: &SnapshotV1) -> u32 {
+pub fn diagnostic_hash(node: &NodeLabel, snap: &SnapshotV1) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     let mut mix = |b: u8| {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     };
     for &b in node.as_bytes() {
+        mix(b);
+    }
+    // The visible prefix is not the identity: two names that share it are
+    // different nodes. The full-name hash goes into the mix too.
+    for &b in &node.hash().to_le_bytes() {
         mix(b);
     }
     for &w in &[
@@ -600,8 +662,8 @@ impl AnomalyKind {
 pub struct Anomaly {
     /// Verdict class.
     pub kind: AnomalyKind,
-    /// Node that fired.
-    pub node: &'static str,
+    /// Node that fired (the node NAME, inline).
+    pub node: NodeLabel,
     /// Guilty share in percent (catastrophic/desync carry 100/1 as markers).
     pub pct: u8,
     /// Raw guilty counter.
@@ -692,7 +754,7 @@ fn percent_of(n: u64, ceiling: u64) -> u8 {
 /// for the anomalies it actually sees. [`find_anomalies_for_snapshot`]
 /// is the `alloc` convenience wrapper.
 pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
-    node: &'static str,
+    node: &NodeLabel,
     snap: &SnapshotV1,
     policy: &AnomalyPolicy,
     mut sink: F,
@@ -701,7 +763,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
     if catastrophic > 0 {
         sink(Anomaly {
             kind: AnomalyKind::Catastrophic,
-            node,
+            node: *node,
             pct: 100,
             count: catastrophic,
         });
@@ -709,7 +771,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
     if snap.shed_stale() > 0 {
         sink(Anomaly {
             kind: AnomalyKind::Desync,
-            node,
+            node: *node,
             pct: 1,
             count: snap.shed_stale(),
         });
@@ -719,7 +781,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
     if snap.pulse_stalls > 0 {
         sink(Anomaly {
             kind: AnomalyKind::PulseStall,
-            node,
+            node: *node,
             pct: snap.max_pulse_lag_ms.min(100) as u8,
             count: snap.pulse_stalls,
         });
@@ -738,7 +800,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
         let pct = percent_of(snap.memory_used_kb, ceiling);
         sink(Anomaly {
             kind: AnomalyKind::MemoryGrowth,
-            node,
+            node: *node,
             pct,
             count: snap.memory_used_kb,
         });
@@ -749,7 +811,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
         if pct > policy.bottleneck_pct {
             sink(Anomaly {
                 kind: AnomalyKind::QueueSaturation,
-                node,
+                node: *node,
                 pct,
                 count: snap.queue_depth,
             });
@@ -762,7 +824,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
         if bulk > 0 && pct_of(bulk) > policy.bottleneck_pct {
             sink(Anomaly {
                 kind: AnomalyKind::Bottleneck,
-                node,
+                node: *node,
                 pct: pct_of(bulk),
                 count: bulk,
             });
@@ -771,7 +833,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
         if rate > 0 && pct_of(rate) > policy.flood_pct {
             sink(Anomaly {
                 kind: AnomalyKind::Flood,
-                node,
+                node: *node,
                 pct: pct_of(rate),
                 count: rate,
             });
@@ -780,7 +842,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
         if preempted > 0 && pct_of(preempted) > policy.flood_pct {
             sink(Anomaly {
                 kind: AnomalyKind::PreemptStorm,
-                node,
+                node: *node,
                 pct: pct_of(preempted),
                 count: preempted,
             });
@@ -792,7 +854,7 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
 #[cfg(feature = "alloc")]
 #[must_use]
 pub fn find_anomalies_for_snapshot(
-    node: &'static str,
+    node: &NodeLabel,
     snap: &SnapshotV1,
     policy: &AnomalyPolicy,
 ) -> Vec<Anomaly> {
@@ -806,7 +868,7 @@ pub fn find_anomalies_for_snapshot(
 #[cfg(feature = "std")]
 #[must_use]
 pub fn find_anomalies(
-    node: &'static str,
+    node: &NodeLabel,
     stats: &SnubberStats,
     policy: &AnomalyPolicy,
 ) -> Vec<Anomaly> {
@@ -817,7 +879,7 @@ pub fn find_anomalies(
 /// usable on firmware / in `no_std`). Percent math is `u128`, guarded.
 pub fn write_health<W: fmt::Write>(
     w: &mut W,
-    node: &str,
+    node: &NodeLabel,
     snap: &SnapshotV1,
     policy: &AnomalyPolicy,
 ) -> fmt::Result {
@@ -1093,7 +1155,7 @@ fn pressure_name(code: u8) -> &'static str {
 /// faults, shed, pulse, memory, queue, tape. Safe to `fmt::Write` into a
 /// stack buffer or a log sink on a cold path. Percentages use `u128`
 /// and a `total == 0` guard.
-pub fn write_triage(w: &mut impl fmt::Write, node: &str, snap: &SnapshotV1) -> fmt::Result {
+pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1) -> fmt::Result {
     let total = snap.admission_total();
     let commit_pct = if total == 0 {
         0
@@ -1179,7 +1241,7 @@ pub fn write_triage(w: &mut impl fmt::Write, node: &str, snap: &SnapshotV1) -> f
 /// Std convenience: print the pulse table to stderr (dev shortcut /
 /// telemetry console trigger). Cold path — snapshot first, render outside the lock.
 #[cfg(feature = "std")]
-pub fn print_health(node: &'static str, snap: &SnapshotV1, policy: &AnomalyPolicy) {
+pub fn print_health(node: &NodeLabel, snap: &SnapshotV1, policy: &AnomalyPolicy) {
     let mut buf = StdBuf;
     let _ = write_health(&mut buf, node, snap, policy);
 }
@@ -1200,7 +1262,7 @@ impl fmt::Write for StdBuf {
 /// Pure + `String`-free core: renders into `fmt::Write`.
 pub fn write_diagnostic_line<W: fmt::Write>(
     w: &mut W,
-    node: &'static str,
+    node: &NodeLabel,
     anomaly: &Anomaly,
     snap: &SnapshotV1,
 ) -> fmt::Result {
@@ -1217,7 +1279,7 @@ pub fn write_diagnostic_line<W: fmt::Write>(
 /// Std convenience: the diagnostic line as a `String` (issue text).
 #[cfg(feature = "std")]
 #[must_use]
-pub fn diagnostic_line(node: &'static str, anomaly: &Anomaly, snap: &SnapshotV1) -> String {
+pub fn diagnostic_line(node: &NodeLabel, anomaly: &Anomaly, snap: &SnapshotV1) -> String {
     format!(
         "[DIAG 0x{:04X} {} {} {}%]",
         diagnostic_hash(node, snap) & 0xFFFF,
@@ -1234,7 +1296,7 @@ pub fn diagnostic_line(node: &'static str, anomaly: &Anomaly, snap: &SnapshotV1)
 #[cfg(feature = "std")]
 #[derive(Default)]
 pub struct NodeSet<'a> {
-    nodes: Vec<(&'static str, &'a SnubberNode)>,
+    nodes: Vec<(NodeLabel, &'a SnubberNode)>,
 }
 
 #[cfg(feature = "std")]
@@ -1246,8 +1308,18 @@ impl<'a> NodeSet<'a> {
     }
 
     /// Register one node handle (explicit, reversible via `clear`).
-    pub fn register(&mut self, name: &'static str, node: &'a SnubberNode) {
-        self.nodes.push((name, node));
+    ///
+    /// The label comes from the NODE ITSELF, so a runtime-named node
+    /// (`NodeName::Owned`) is visible in the anomaly rows instead of a
+    /// `<owned>` marker.
+    pub fn register(&mut self, node: &'a SnubberNode) {
+        let label = node.name().label();
+        self.nodes.push((label, node));
+    }
+
+    /// Register one node handle under an explicit label.
+    pub fn register_as(&mut self, label: NodeLabel, node: &'a SnubberNode) {
+        self.nodes.push((label, node));
     }
 
     /// Forget all handles (nodes keep living; only the set clears).
@@ -1269,10 +1341,10 @@ impl<'a> NodeSet<'a> {
 
     /// Cold snapshots of every member node (oldest registration first).
     #[must_use]
-    pub fn snapshots(&self) -> Vec<(&'static str, SnapshotV1)> {
+    pub fn snapshots(&self) -> Vec<(NodeLabel, SnapshotV1)> {
         self.nodes
             .iter()
-            .map(|(name, node)| (*name, node.snapshot_v1()))
+            .map(|(label, node)| (*label, node.snapshot_v1()))
             .collect()
     }
 
@@ -1280,8 +1352,8 @@ impl<'a> NodeSet<'a> {
     #[must_use]
     pub fn find_all_anomalies(&self, policy: &AnomalyPolicy) -> Vec<Anomaly> {
         let mut out = Vec::new();
-        for (name, node) in &self.nodes {
-            out.extend(find_anomalies(name, &node.stats(), policy));
+        for (label, node) in &self.nodes {
+            out.extend(find_anomalies(label, &node.stats(), policy));
         }
         out
     }
@@ -1362,10 +1434,10 @@ macro_rules! assert_no_anomalies {
     ($node:expr, $policy:expr) => {{
         let __stats = $node.stats();
         let __name = $node.name();
-        // `Anomaly` is `Copy` and `core`-only: owned names export the
-        // marker, exact label stays on `$node.name()`.
-        let __label = __name.as_static().unwrap_or("<owned>");
-        let __hits = $crate::find_anomalies(__label, &__stats, $policy);
+        // `Anomaly` is `Copy` and `core`-only: the label rides INLINE, so
+        // even a runtime-named node is visible in the verdict.
+        let __label = __name.label();
+        let __hits = $crate::find_anomalies(&__label, &__stats, $policy);
         assert!(
             __hits.is_empty(),
             "protection anomalies on node {:?}: {:?} (stats: {:?})",

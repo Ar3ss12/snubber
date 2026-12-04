@@ -164,10 +164,13 @@ if [ "${SEMVER_RC}" -eq 100 ] || grep -q '^--- failure ' "${SEMVER_LOG}"; then
     # field of an exhaustively constructible struct is printed in a third
     # shape — `field SnapshotV1.tape in <path>:<line>` — with no
     # "previously" clause at all.
+    # A changed ARITY arrives in a fourth shape -- `Type::method takes N
+    # parameters in <path>:<line>, but now takes M parameters in ...`.
     REPORTED="$(
         {
             sed -nE 's/^  (\S.*), previously in file .*$/\1/p' "${SEMVER_LOG}"
             sed -nE 's/^  (field \S+) in .*\.rs:[0-9]+$/\1/p' "${SEMVER_LOG}"
+            sed -nE 's/^  (\S+) takes [0-9]+ parameters in .*$/\1/p' "${SEMVER_LOG}"
         } | sed -E 's/^[a-z_]+ //' | sort -u
     )"
     if [ -z "${REPORTED}" ]; then

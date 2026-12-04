@@ -46,7 +46,7 @@ and `layer5_cold_evidence` (`FlightTape`, `snapshot_v1.decode`,
 `snapshot_v1.diff`, `write_triage`, `RankedSet::insert`), which took the
 exporter label map from 52 keys to 64 and the table from 53 rows to 64.
 Five rows also moved enough to be more than noise against the 2026-10-26
-artifact: `probe_erased_auto + commit` 205.4 → 168.2 ns (the admission
+artifact: `arm_probe_auto + commit` 205.4 → 168.2 ns (the admission
 kind moved into the guard's type in `79c396e`, so the probe path no
 longer branches on it), `static_node.enter + commit` 125.1 → 89.8 ns,
 `guard.commit_enveloped(64 B)` 142.5 → 116.6 ns, `enter_async_auto`
@@ -82,7 +82,7 @@ reads as an operation rather than a Criterion key. Differences below
 | `node.enter_with_priority(Critical)` | Layer 2 (`std`) | **~93 ns** | Priority lane; same band as plain enter (1.9 ns apart, inside noise) |
 | `node.transition` | Layer 2 (`std`) | **~93 ns** | ONE-enum state machine, zero flag drift |
 | `node.transition_checked` + `LegalMove` | Layer 2 (`std`) | same path, no extra work | Compile-time only: the `LegalMove` proof erases to the same `transition` call; illegal moves fail at compile (E0277) |
-| `probe_erased_auto` + `commit` | Layer 2 (`alloc`) | **~168 ns** | ONE boxed transaction (rollback + commit hook + node clone in a single allocation; 0.6.8 moved the breaker outcome onto the guard's real `commit`). The admission kind is in the guard's type since `79c396e`, so the probe path no longer branches on it: 301.6 ns (0.6.8) → 205.4 ns (2026-10-26 artifact) → 168.2 ns now |
+| `arm_probe_auto` + `commit` | Layer 2 (`alloc`) | **~168 ns** | ONE boxed transaction (rollback + commit hook + node clone in a single allocation; 0.6.8 moved the breaker outcome onto the guard's real `commit`). The admission kind is in the guard's type since `79c396e`, so the probe path no longer branches on it: 301.6 ns (0.6.8) → 205.4 ns (2026-10-26 artifact) → 168.2 ns now |
 | `node_passthrough.enter + commit` | Layer 2 (`std` canary) | **~56 ns** | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough.scoped + commit` | Layer 2 (`std` canary) | **~51 ns** | Same transit through `scoped()` — work runs, books stay clean |
 | `ConflateSender::publish + take_latest` | Layer 2 (`std`) | **~21.4 ns** | One-slot latest wins, no allocation, no `Clone` bound |
@@ -162,7 +162,7 @@ Measured with 6 concurrent OS threads under contention (no CPU affinity pinning)
 |---|---|---|---|
 | `contended_node_enter_threads_6` | 6 threads | **~1.03 µs** | Mutex contention: cache-line transfer between threads |
 | `contended_node_scoped_threads_6` | 6 threads | **~1.04 µs** | Full transactional cycle under contention (entry + work + auto-commit) |
-| `enter_erased_holding_auto + commit (6 threads)` | 6 threads | **~1.25 µs** | Holding erased admission: slot booked until `commit`, so each iteration pays admission + boxed transaction + release; the probe path beside it frees at entry and never shows this cost |
+| `enter_erased_auto + commit (6 threads)` | 6 threads | **~1.25 µs** | Holding erased admission: slot booked until `commit`, so each iteration pays admission + boxed transaction + release; the probe path beside it frees at entry and never shows this cost |
 | `contended_gateway_mpsc_threads_6` | 6 threads | **~217 ns** | Bounded multi-producer channel write under parallel thread load |
 | `cross_thread_isr_bridge_push_pop` | 2 threads | **~31 ns** | Lock-free SPSC ring: cache-line handoff between threads |
 

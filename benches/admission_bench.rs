@@ -285,7 +285,7 @@ fn bench_layer3(c: &mut Criterion) {
 
     g.bench_function("erased_enter_auto_commit", |b| {
         b.iter(|| {
-            let guard = node.probe_erased_auto(|| {}).expect("a");
+            let guard = node.arm_probe_auto(|| {}).expect("a");
             guard.commit();
         });
     });
@@ -805,7 +805,7 @@ fn bench_contended(c: &mut Criterion) {
                         for _ in 0..iters_per_thread {
                             let mut entered = false;
                             for _ in 0..64 {
-                                match n.enter_erased_holding_auto(|| {}) {
+                                match n.enter_erased_auto(|| {}) {
                                     Ok(guard) => {
                                         guard.commit();
                                         a.fetch_add(1, Ordering::Relaxed);
@@ -1202,7 +1202,12 @@ fn bench_cold_evidence(c: &mut Criterion) {
         let mut card = String::with_capacity(SNAPSHOT_LEN * 4);
         b.iter(|| {
             card.clear();
-            black_box(write_triage(&mut card, "bench/triage", &snap)).is_ok()
+            black_box(write_triage(
+                &mut card,
+                &snubber::NodeLabel::new("bench/triage"),
+                &snap,
+            ))
+            .is_ok()
         });
     });
 

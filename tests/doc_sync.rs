@@ -56,7 +56,7 @@ fn test_node_floor_map_anchors_exist() {
 
 /// Every low-level entry must carry the Canonical Indirection Warning pointing at the
 /// canonical worker entry. A newcomer hovering over `enter` in an IDE must
-/// see "prefer probe_erased_auto" before invoking low-level primitives.
+/// see "prefer arm_probe_auto" before invoking low-level primitives.
 #[test]
 fn test_low_level_entries_point_at_canonical() {
     let source =
@@ -66,14 +66,14 @@ fn test_low_level_entries_point_at_canonical() {
         "pub fn enter<F: FnOnce()>(",
         "pub fn enter_with_priority<F: FnOnce()>(",
         "pub fn enter_with_generation<F: FnOnce()>(",
-        "pub fn probe_erased<F: FnOnce() + Send + 'static>(",
+        "pub fn arm_probe<F: FnOnce() + Send + 'static>(",
         "pub fn enter_auto<F: FnOnce()>(",
         "pub fn enter_checked_auto<P, V, F: FnOnce()>(",
         "pub fn enter_checked<P, V, F: FnOnce()>(",
-        "pub fn enter_supervised_erased<F>(",
+        "pub fn arm_supervised_probe<F>(",
     ];
 
-    let warning = "prefer the canonical [`Self::probe_erased_auto`]";
+    let warning = "prefer the canonical [`Self::arm_probe_auto`]";
 
     for method in LOW_LEVEL_METHODS {
         let pos = source
@@ -86,9 +86,9 @@ fn test_low_level_entries_point_at_canonical() {
         );
     }
 
-    // `probe_erased_auto` is the canonical target and must NOT carry the redirection itself.
+    // `arm_probe_auto` is the canonical target and must NOT carry the redirection itself.
     let canonical_pos = source
-        .find("pub fn probe_erased_auto<")
+        .find("pub fn arm_probe_auto<")
         .expect("Canonical entry missing");
     let canonical_doc = &source[canonical_pos.saturating_sub(600)..canonical_pos];
 
@@ -100,24 +100,24 @@ fn test_low_level_entries_point_at_canonical() {
     // The canonical entry advertises itself with the canonical header.
     assert!(
         source.contains("# 🟢 CANONICAL APPLICATION ENTRY"),
-        "TRIPWIRE FIRED: canonical header missing from probe_erased_auto.",
+        "TRIPWIRE FIRED: canonical header missing from arm_probe_auto.",
     );
 }
 
 /// The erased-guard bulkhead boundary must stay documented: the erased PROBE
 /// path releases its slot at admission, so `max_in_flight` bounds admissions,
 /// not live erased transactions — a ceiling over live transactions belongs to
-/// `enter_erased_holding_auto`.
+/// `enter_erased_auto`.
 ///
 /// Home of the statement: `docs/USER_GUIDE.md` (Layer 2, "Scope correction")
-/// and the `probe_erased_auto` doc comment — NOT the README. On 2026-10-27 the
+/// and the `arm_probe_auto` doc comment — NOT the README. On 2026-10-27 the
 /// owner had the six-line caveat deleted from the README's guarantee list,
 /// where it read as a legal disclaimer at the end of the wins; the pin moved
 /// with the text instead of being dropped, so the correction is still guarded.
 ///
 /// On 2026-12-03 the README's `### Bulkhead Scope` section went the same way:
 /// the README is a showcase, and the scope law belongs where a reader who
-/// looks up `probe_erased_auto` actually is — the API doc, plus the guide it
+/// looks up `arm_probe_auto` actually is — the API doc, plus the guide it
 /// names. This tripwire now holds the law in those two homes AND keeps the
 /// internals out of the README.
 #[test]
@@ -136,9 +136,9 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
          boundary statement."
     );
     assert!(
-        guide.contains("enter_erased_holding_auto"),
+        guide.contains("enter_erased_auto"),
         "TRIPWIRE FIRED: the User Guide stopped naming the HOLDING entry \
-         (`enter_erased_holding_auto`) as the ceiling over live transactions."
+         (`enter_erased_auto`) as the ceiling over live transactions."
     );
     assert!(
         guide.contains("### The iron law: WHO DOES THE WORK TAKES THE SLOT"),
@@ -148,16 +148,16 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
     let source = std::fs::read_to_string("src/node.rs")
         .expect("Failed to read src/node.rs for bulkhead-scope audit");
     let pos = source
-        .find("pub fn probe_erased_auto<")
+        .find("pub fn arm_probe_auto<")
         .expect("Canonical entry missing");
     let doc_window = &source[pos.saturating_sub(1200)..pos];
     assert!(
         doc_window.contains("Bulkhead scope"),
-        "TRIPWIRE FIRED: probe_erased_auto doc lost the bulkhead-scope note."
+        "TRIPWIRE FIRED: arm_probe_auto doc lost the bulkhead-scope note."
     );
     assert!(
         doc_window.contains("docs/USER_GUIDE.md"),
-        "TRIPWIRE FIRED: probe_erased_auto doc must point at the scope law in \
+        "TRIPWIRE FIRED: arm_probe_auto doc must point at the scope law in \
          the User Guide — the README no longer carries that section."
     );
     let readme = std::fs::read_to_string("README.md")
@@ -165,7 +165,7 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
     assert!(
         !readme.contains("### Bulkhead Scope"),
         "TRIPWIRE FIRED: README carries the 'Bulkhead Scope' section again — the \
-         scope law lives in the API doc of `probe_erased_auto` and in the User \
+         scope law lives in the API doc of `arm_probe_auto` and in the User \
          Guide; the README is a showcase, not the manual."
     );
 }
@@ -247,7 +247,7 @@ fn test_rollback_reentry_law_matches_the_code() {
         "holds its slot until it returns",
         "Poll::Pending",
         "re-locking a mutex",
-        "probe_erased_auto",
+        "arm_probe_auto",
     ] {
         assert!(
             rule.contains(token),
@@ -666,7 +666,10 @@ fn test_quick_ref_layer_column_matches_chapters() {
             "FlightTape<N>::record_code(epoch, task_id, code)",
             "5 / core",
         ),
-        ("write_triage(&mut out, node, &snap)", "5 / cold"),
+        (
+            "write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)",
+            "5 / cold",
+        ),
     ];
 
     for (prefix, want) in required {
@@ -1010,21 +1013,21 @@ fn test_bench_rows_quote_their_own_measurement() {
 /// above matches VALUES only, so a renamed API leaves a stale label that no
 /// test notices: measured 2026-10-28 the erased row still said
 /// `enter_erased_auto` while `benches/admission_bench.rs` calls
-/// `probe_erased_auto` — same ~205 ns, opposite lifetime (the probe releases
+/// `arm_probe_auto` — same ~205 ns, opposite lifetime (the probe releases
 /// its admission slot at entry; the holding path keeps it until settle).
 #[test]
 fn test_bench_erased_row_names_the_api_the_bench_calls() {
     let bench_doc = read_doc("BENCHMARKS.md");
     let bench_src = read_doc("benches/admission_bench.rs");
     assert!(
-        bench_src.contains("probe_erased_auto"),
-        "the erased bench no longer calls probe_erased_auto — update this pin \
+        bench_src.contains("arm_probe_auto"),
+        "the erased bench no longer calls arm_probe_auto — update this pin \
          together with the bench, never the doc alone"
     );
     assert!(
-        bench_doc.contains("| `probe_erased_auto` + `commit` |"),
+        bench_doc.contains("| `arm_probe_auto` + `commit` |"),
         "TRIPWIRE FIRED: the erased row must be labelled with the API the \
-         bench calls (`probe_erased_auto`), not a sync/holding namesake"
+         bench calls (`arm_probe_auto`), not a sync/holding namesake"
     );
     for stale in ["`enter_erased_auto`", "`enter_holding_auto`"] {
         assert!(
@@ -1109,7 +1112,7 @@ fn test_bench_labels_name_what_the_bench_calls() {
             "TRIPWIRE FIRED: bench `{key}` is labelled {label:?}, but its closure \
              calls only {calls:?} — the row names an API the bench never runs \
              (measured 2026-10-28: the erased row said `enter_erased_auto` while \
-             the bench called `probe_erased_auto`)"
+             the bench called `arm_probe_auto`)"
         );
     }
 

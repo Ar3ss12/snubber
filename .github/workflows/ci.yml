@@ -486,6 +486,12 @@ jobs:
           # The admission horizon is a separate knob from the async queue
           # ceiling: two limits that used to be one must both be proven.
           cargo miri test --locked --test queue_horizon
+          # The NODE NAME rides the telemetry frames: the inline label, the
+          # 32 B slot in the snapshot frame and the slot law behind the
+          # erased guards. A wrong byte offset or a probe guard holding a
+          # slot passes every other gate, so both must run under Miri.
+          cargo miri test --locked --test node_labels
+          cargo miri test --locked --test erased_slots
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
