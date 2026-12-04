@@ -855,8 +855,12 @@ the settle sees the announcement and hands the slot over.
 Verification: `tests/lock_free_settle.rs` (a source gate that the
 announcement sits between the branch's first occupancy read and the
 re-read that decides to park, that the settle reads the depth AFTER the
-release, and a behavioural check that a waiter parking during a settle is
-always woken).
+release; a behavioural check that a waiter parking during a settle is
+always woken; the waiter DEPTH chain — three waiters, one slot, every
+hand-off pops exactly one waiter and the gauge ends at zero; the
+self-admit arm — a waiter that finds the slot free admits itself and
+withdraws its announcement; the breaker position read from the book;
+and the fault settle booking a fault and NOT a commit).
 
 
 ## 2. Verification Protocol

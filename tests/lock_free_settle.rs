@@ -311,6 +311,207 @@ fn the_park_handshake_announces_before_the_occupancy_re_read() {
     );
 }
 
+/// The waiter depth is a GAUGE, not a second copy of the queue: it must
+/// come home exactly. N waiters park on a one-slot node; every settle
+/// hands the freed slot to the NEXT waiter (the slot travels with the
+/// woken one), so the depth falls by one per hand-off and ends at zero,
+/// and every waiter is admitted exactly once.
+#[test]
+fn the_waiter_depth_returns_to_zero_after_a_hand_off_chain() {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct CountingWake(AtomicU64);
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const WAITERS: usize = 3;
+    let node = SnubberNode::builder("settle/depth")
+        .max_in_flight(1)
+        .queue_capacity(8)
+        .build();
+    let holder = node.enter_auto(|| {}).expect("slot 1");
+
+    let wakes: Vec<Arc<CountingWake>> = (0..WAITERS)
+        .map(|_| Arc::new(CountingWake(AtomicU64::new(0))))
+        .collect();
+    let mut wakers: Vec<Waker> = Vec::new();
+    let mut futures = Vec::new();
+    for (i, counter) in wakes.iter().enumerate() {
+        // The waker outlives the context that borrows it: it lives in the
+        // Vec next to the future it wakes.
+        wakers.push(Waker::from(Arc::clone(counter)));
+        let mut future = Box::pin(node.enter_async(2 + i as u64, 2 + i as u64, || {}));
+        {
+            let mut cx = Context::from_waker(&wakers[i]);
+            assert!(
+                future.as_mut().poll(&mut cx).is_pending(),
+                "waiter {i} parks"
+            );
+        }
+        futures.push(future);
+    }
+    assert_eq!(node.queue_depth(), WAITERS, "every waiter is queued");
+    assert_eq!(node.waiter_len(), WAITERS, "the depth gauge agrees");
+
+    // The slot comes home: it travels to the FIRST waiter.
+    holder.commit();
+    assert_eq!(
+        node.queue_depth(),
+        WAITERS - 1,
+        "the hand-off popped one waiter"
+    );
+    assert_eq!(
+        node.in_flight(),
+        1,
+        "the slot is reserved for the woken waiter"
+    );
+
+    let mut admitted = 0usize;
+    for (i, future) in futures.iter_mut().enumerate() {
+        let mut cx = Context::from_waker(&wakers[i]);
+        let guard = match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(guard)) => guard,
+            Poll::Ready(Err(err)) => panic!("waiter {i} was refused, got {err:?}"),
+            Poll::Pending => panic!("waiter {i} was not handed the slot"),
+        };
+        admitted += 1;
+        assert_eq!(
+            wakes[i].0.load(Ordering::SeqCst),
+            1,
+            "waiter {i} was woken exactly once"
+        );
+        // The settle hands the slot to the NEXT waiter.
+        guard.commit();
+    }
+    assert_eq!(admitted, WAITERS, "every waiter was admitted");
+    assert_eq!(node.queue_depth(), 0, "the depth gauge came home");
+    assert_eq!(node.in_flight(), 0, "every slot came home");
+    assert_eq!(
+        node.stats().committed,
+        (WAITERS + 1) as u64,
+        "the holder and the three waiters all booked a commit"
+    );
+}
+
+/// The other arm of the handshake: the slot is already free when the
+/// waiter polls, so it admits ITSELF -- no park, no wake, and the
+/// announce it made is withdrawn (the depth gauge stays at zero).
+#[test]
+fn a_waiter_that_finds_the_slot_free_admits_itself() {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+
+    struct CountingWake(AtomicU64);
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let node = SnubberNode::builder("settle/self_admit")
+        .max_in_flight(1)
+        .queue_capacity(4)
+        .build();
+    let holder = node.enter_auto(|| {}).expect("slot 1");
+    // The slot comes home BEFORE the waiter polls: the waiter must take
+    // it on its own, without a wake.
+    holder.commit();
+
+    let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = Box::pin(node.enter_async(2, 2, || {}));
+    let guard = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(guard)) => guard,
+        Poll::Ready(Err(err)) => panic!("the waiter was refused, got {err:?}"),
+        Poll::Pending => panic!("the waiter parked although the slot was free"),
+    };
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "the waiter admitted itself -- nobody had to wake it"
+    );
+    assert_eq!(
+        node.queue_depth(),
+        0,
+        "the withdrawn announce left no residue"
+    );
+    guard.commit();
+    assert_eq!(node.in_flight(), 0, "every slot came home");
+    assert_eq!(node.stats().committed, 2, "both settles booked the column");
+}
+
+/// The stats card is a SNAPSHOT of the book, never a second copy: the
+/// breaker position the card publishes is the position the book holds,
+/// and `reset_breaker` clears BOTH (the streak included, so the next
+/// failure starts from zero).
+#[test]
+fn the_breaker_position_is_read_from_the_book() {
+    let node = SnubberNode::builder("settle/breaker")
+        .trip_after_failures(2)
+        .policy(
+            FaultKind::Panic,
+            snubber::FaultPolicy::arm(
+                snubber::FaultAction::DiscardSilently,
+                snubber::LogLevel::Warn,
+                "panic",
+                "panic_total",
+            ),
+        )
+        .build();
+    node.report(FaultKind::Panic, 1, 1);
+    node.report(FaultKind::Panic, 2, 2);
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::HalfOpen,
+        "two consecutive failures tripped the breaker"
+    );
+    node.reset_breaker();
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::Closed,
+        "the reset reached the book the card reads"
+    );
+    // The streak was reset too: one failure is not a trip any more.
+    node.report(FaultKind::Panic, 3, 3);
+    assert_eq!(
+        node.stats().breaker_state,
+        snubber::BreakerState::Closed,
+        "the reset wiped the streak -- one failure is not a trip"
+    );
+}
+
+/// The FAULT settle still books under the mutex: an abort is a fault,
+/// not a commit. The column stays, the fault counter moves, and the
+/// slot comes home.
+#[test]
+fn a_fault_settle_books_the_fault_and_not_a_commit() {
+    let node = SnubberNode::builder("settle/fault")
+        .max_in_flight(4)
+        .build();
+    let guard = node.enter_auto(|| {}).expect("admitted");
+    guard.abort("the caller changed its mind");
+    let s = node.stats();
+    assert_eq!(s.committed, 0, "an abort is not a commit");
+    assert_eq!(s.explicit_aborts, 1, "the fault was booked");
+    assert_eq!(node.in_flight(), 0, "the slot came home");
+    assert_eq!(
+        node.stats().poison_recoveries,
+        0,
+        "the ledger never poisoned"
+    );
+}
+
 /// SOURCE GATE: the success settle books the slot and the outcome in
 /// the BOOK, and reaches the mutex only through the waiter check. The
 /// gate cannot go vacuous -- it fails if the two lock-free settles

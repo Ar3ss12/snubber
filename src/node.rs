@@ -1652,10 +1652,10 @@ impl AdmissionBook {
         // order — the same order the old clamp used.
         let aggregate = (self.word.load(Ordering::Acquire) & SLOT_MASK) as usize;
         let mut budget = aggregate;
-        for lane in 0..Priority::COUNT {
-            let keep = (self.lanes[lane].load(Ordering::Relaxed) as usize).min(budget);
+        for cell in self.lanes.iter() {
+            let keep = (cell.load(Ordering::Relaxed) as usize).min(budget);
             budget -= keep;
-            update_cell(&self.lanes[lane], |v| {
+            update_cell(cell, |v| {
                 if v as usize > keep {
                     Some(keep as u32)
                 } else {
