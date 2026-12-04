@@ -8,8 +8,8 @@ use snubber::{
     assert_no_anomalies, crc32_ieee, diagnostic_line, find_anomalies, find_anomalies_for_snapshot,
     print_health, write_diagnostic_line, write_health, write_triage, AnomalyKind, AnomalyPolicy,
     FaultKind, FaultPolicy, FaultRecord, NodeSet, SnapshotError, SnapshotV1, SnubberNode,
-    SnubberStats, TelemetrySink, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_TAPE_CAP,
-    SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION,
+    SnubberStats, TelemetrySink, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_MAGIC,
+    SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION, TOKEN_MAGIC,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -40,7 +40,12 @@ fn snapshot_codec_round_trips() {
     assert_eq!(snap.generation, 4);
     let bytes = snap.encode();
     assert_eq!(bytes.len(), SNAPSHOT_LEN);
-    assert_eq!(&bytes[0..4], b"SNUB");
+    assert_eq!(&bytes[0..4], &SNAPSHOT_MAGIC);
+    assert_ne!(
+        &bytes[0..4],
+        &TOKEN_MAGIC,
+        "the snapshot frame must not share the token magic"
+    );
     let back = SnapshotV1::decode(&bytes).expect("decode own frame");
     assert_eq!(back, snap);
 }
@@ -123,6 +128,17 @@ fn snapshot_rejects_tampering() {
         Err(SnapshotError::BadMagic) => {}
         other => panic!("expected BadMagic for a magic flip, got {other:?}"),
     }
+    // The LEGACY magic (a snapshot written before the split) still decodes:
+    // the read side keeps the old frames loadable. The CRC covers the
+    // magic, so the frame is re-sealed after the swap.
+    let mut legacy = snap.encode();
+    legacy[0..4].copy_from_slice(b"SNUB");
+    let crc = crc32_ieee(&legacy[..SNAPSHOT_CRC_RANGE]);
+    legacy[SNAPSHOT_CRC_RANGE..].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        SnapshotV1::decode(&legacy).is_ok(),
+        "a pre-split snapshot must still load"
+    );
     // Bump the version word: refusal named `BadVersion` (carries the read version).
     let mut newer = snap.encode();
     newer[4] = newer[4].wrapping_add(1);

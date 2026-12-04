@@ -40,8 +40,22 @@ const _: () = assert!(SNAPSHOT_LEN == 512, "snapshot frame is a 512 B contract")
 /// control); v3 added `pulse_stalls` + `max_pulse_lag_ms`. Older
 /// frames refuse as `BadVersion`, never half-parse.
 pub const SNAPSHOT_VERSION: u32 = 7;
-/// Snapshot magic: `b"SNUB"` (bytes 0..4).
-pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SNUB";
+/// Snapshot magic: `b"SNAP"` (bytes 0..4).
+///
+/// DISTINCT from the token wire magic on purpose: the 512 B snapshot frame
+/// and the 44 B token frame are two formats, and a frame that carries one
+/// magic can never be mistaken for the other. Before this split they
+/// shared `b"SNUB"`, so a snapshot landing in the token pipe parsed as a
+/// token (see `tests/wire_seal.rs`).
+pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SNAP";
+
+/// The magic snapshots carried before the split (`b"SNUB"`).
+///
+/// READ-side compatibility only: a snapshot written by an older crate
+/// still decodes. It is never written, and it never reaches the token
+/// pipe — the token scanner looks for `b"SNUB"`, and a snapshot frame
+/// now starts with `b"SNAP"`.
+const SNAPSHOT_MAGIC_LEGACY: [u8; 4] = *b"SNUB";
 /// CRC covers bytes `0..508`; stored LE at `508..512`.
 pub const SNAPSHOT_CRC_RANGE: usize = 508;
 
@@ -300,8 +314,11 @@ impl SnapshotV1 {
 
     /// Decode + verify: magic, version, CRC. Any mismatch is a hard
     /// refusal — never a half-parsed snapshot.
+    ///
+    /// The magic may be the current one or the legacy one (`b"SNUB"`),
+    /// so a snapshot written before the split still loads.
     pub fn decode(bytes: &[u8; SNAPSHOT_LEN]) -> Result<Self, SnapshotError> {
-        if bytes[0..4] != SNAPSHOT_MAGIC {
+        if bytes[0..4] != SNAPSHOT_MAGIC && bytes[0..4] != SNAPSHOT_MAGIC_LEGACY {
             return Err(SnapshotError::BadMagic);
         }
         let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -467,7 +484,8 @@ fn read_u64(bytes: &[u8; SNAPSHOT_LEN], at: usize) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SnapshotError {
-    /// First 4 bytes are not `b"SNUB"`.
+    /// First 4 bytes are neither the current nor the legacy snapshot
+    /// magic.
     BadMagic,
     /// Version mismatch (carries the found version).
     BadVersion(u32),
@@ -483,7 +501,7 @@ pub enum SnapshotError {
 impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::BadMagic => write!(f, "snapshot: bad magic (not SNUB)"),
+            Self::BadMagic => write!(f, "snapshot: bad magic (not SNAP)"),
             Self::BadVersion(v) => write!(f, "snapshot: bad version {v}"),
             Self::BadCrc { want, got } => {
                 write!(f, "snapshot: bad crc want={want:08x} got={got:08x}")

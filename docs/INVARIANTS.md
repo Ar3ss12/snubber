@@ -256,6 +256,14 @@ outlives every transaction.
   `a_lone_commit_neither_arms_nor_settles`,
   `two_arms_on_one_pipe_are_both_rescuable`,
   `a_foreign_commit_cannot_turn_an_ambush_into_an_escape`.
+- The two wire formats carry DIFFERENT magics: `TOKEN_MAGIC` (`b"SNUB"`)
+  for the 44 B token frame and `SNAPSHOT_MAGIC` (`b"SNAP"`) for the 512 B
+  snapshot. They shared one literal once, and a snapshot landing in the
+  token pipe parsed as a token — a forged commit, and (with an unknown
+  opcode) a forged arm. The read side still accepts the legacy snapshot
+  magic, so a snapshot written by an older crate loads. Tripwires:
+  `the_snapshot_magic_is_not_the_token_magic`,
+  `a_snapshot_frame_in_the_token_pipe_never_arms`.
 - Every wire frame carries a SEAL: the last four payload bytes hold a CRC32
   over the rest of the body. A frame whose seal does not match is NOT a
   frame — it is dropped and counted (`crc_failures()`), so ordinary output

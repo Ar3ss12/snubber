@@ -29,8 +29,8 @@ fn a_log_line_carrying_the_magic_never_arms() {
     );
 }
 
-/// The crate's OWN 512 B snapshot frame shares the magic — and must not
-/// arm the drain when it lands in the token pipe.
+/// The crate's OWN 512 B snapshot frame carries its OWN magic — the token
+/// scanner does not even see it as a frame candidate.
 #[test]
 fn a_snapshot_frame_in_the_token_pipe_never_arms() {
     let snap = SnapshotV1 {
@@ -41,16 +41,32 @@ fn a_snapshot_frame_in_the_token_pipe_never_arms() {
     let bytes = snap.encode();
 
     let drain = PipeDrain::manual();
-    drain.feed(&bytes);
+    assert_eq!(drain.feed(&bytes), 0, "a snapshot is not a token frame");
+    assert_eq!(
+        drain.crc_failures(),
+        0,
+        "the scanner never even formed a frame: the magics differ"
+    );
     assert_eq!(drain.counters().arms, 0, "nothing armed");
     assert!(!drain.armed(), "the drain holds no rescue token");
 }
 
-/// In a REAL pipe the child speaks the sealed wire, and the wire version
-/// is learned from the first frame — so a snapshot that lands later is
-/// dropped outright, not counted as a legacy commit.
+/// The structural tripwire: the two wire formats must NEVER share a magic.
+/// They did once, and a snapshot landing in the token pipe parsed as a
+/// token (a forged commit, a fake arm).
 #[test]
-fn a_snapshot_frame_after_a_sealed_frame_is_dropped() {
+fn the_snapshot_magic_is_not_the_token_magic() {
+    assert_ne!(
+        snubber::SNAPSHOT_MAGIC,
+        snubber::TOKEN_MAGIC,
+        "the 512 B snapshot frame and the 44 B token frame must not share a magic"
+    );
+}
+
+/// A snapshot that lands AFTER a sealed token frame changes nothing: the
+/// real frame is the only frame.
+#[test]
+fn a_snapshot_frame_after_a_sealed_frame_changes_nothing() {
     let snap = SnapshotV1 {
         total_started: 1234,
         committed: 1200,
@@ -63,12 +79,8 @@ fn a_snapshot_frame_after_a_sealed_frame_is_dropped() {
         1,
         "the child speaks the sealed wire"
     );
-    assert_eq!(
-        drain.feed(&snap.encode()),
-        0,
-        "the snapshot is not a frame on this wire"
-    );
-    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
+    assert_eq!(drain.feed(&snap.encode()), 0, "the snapshot is not a frame");
+    assert_eq!(drain.crc_failures(), 0);
     assert_eq!(drain.counters().arms, 1, "only the real frame armed");
     assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
 }

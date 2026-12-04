@@ -166,6 +166,18 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   census: how many frames were dropped for a bad seal, and how many
   unsealed (legacy) frames were accepted.
 
+### Changed
+
+- The snapshot frame carries its OWN magic. `snubber::SNAPSHOT_MAGIC` is
+  now `b"SNAP"`; it used to be `b"SNUB"` — the token wire magic. Two wire
+  formats that share a magic can be mistaken for each other: a 512 B
+  snapshot landing in the token pipe parsed as a 44 B token (a forged
+  commit, and with an unknown opcode a forged arm). The READ side still
+  accepts the legacy magic, so a snapshot written by an older crate still
+  loads; the WRITE side only ever writes the new one. A reader that
+  hard-codes `b"SNUB"` must be updated — `SnapshotV1::decode` is the
+  supported path.
+
 ### Fixed
 
 - The pipe protocol could be FORGED by ordinary output. The framing magic
