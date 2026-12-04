@@ -1451,6 +1451,33 @@ impl EnterError {
     }
 }
 
+/// Which epoch space an admission's coordinates live in.
+///
+/// The [`EpochGate`](crate::EpochGate) is the WIRE's gate: it cuts late or
+/// replayed packets that carry the producer's own epoch, in the producer's
+/// own sequence. A crate-MINTED ticket is not a packet -- it is fresh by
+/// construction -- and putting it in the wire's epoch space made TWO
+/// producers share ONE counter.
+///
+/// Before this split the minted ticket went through the gate, so a thread
+/// that minted 100 and lost the race to a thread that minted 101 was
+/// refused with [`EnterError::StaleEpoch`] for a transaction that was born
+/// fresh: a live HTTP request silently discarded (the app maps the refusal
+/// to `Ignore` and answers 200 OK).
+///
+/// The minted ticket keeps its job -- a unique, monotonic coordinate for
+/// the flight tape and the fault records -- and stops pretending to be a
+/// wire epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoordSpace {
+    /// The caller's coordinates: the wire's epoch space. The gate polices
+    /// them (replay / reorder).
+    Caller,
+    /// Crate-minted coordinates: fresh by construction, so the gate is
+    /// skipped entirely.
+    Minted,
+}
+
 /// Unified error type for scoped transactions under a [`SnubberNode`].
 ///
 /// Distinguishes between admission rejections at the perimeter boundary (where protected
@@ -2489,7 +2516,7 @@ impl SnubberNode {
             Self::emit(outcome, record);
             return Err(EnterError::PayloadBudgetExceeded(payload_size));
         }
-        self.enter_inner(epoch, task_id, None, rollback)
+        self.enter_inner(epoch, task_id, CoordSpace::Caller, None, rollback)
     }
 
     /// Friction wait under the CURRENT load, ms (same spring as the sync
@@ -2540,7 +2567,14 @@ impl SnubberNode {
         rollback: F,
     ) -> crate::EnterFuture<F> {
         let loc = core::panic::Location::caller();
-        crate::EnterFuture::new(self.clone(), epoch, task_id, rollback, loc)
+        crate::EnterFuture::new(
+            self.clone(),
+            epoch,
+            task_id,
+            CoordSpace::Caller,
+            rollback,
+            loc,
+        )
     }
 
     /// Async admission with automatically minted monotonic sequence coordinates.
@@ -2548,7 +2582,7 @@ impl SnubberNode {
     pub fn enter_async_auto<F: FnOnce()>(&self, rollback: F) -> crate::EnterFuture<F> {
         let seq = self.next_sequence();
         let loc = core::panic::Location::caller();
-        crate::EnterFuture::new(self.clone(), seq, seq, rollback, loc)
+        crate::EnterFuture::new(self.clone(), seq, seq, CoordSpace::Minted, rollback, loc)
     }
 
     /// Admit with an async pace: compute the friction wait, sleep in YOUR
@@ -3123,7 +3157,7 @@ impl SnubberNode {
         task_id: u64,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
-        self.enter_inner(epoch, task_id, None, rollback)
+        self.enter_inner(epoch, task_id, CoordSpace::Caller, None, rollback)
     }
 
     /// Arm a tracked guard on an explicit priority lane (Phase 1).
@@ -3164,7 +3198,7 @@ impl SnubberNode {
             elapsed_ms: 0,
             retry_count: 0,
         };
-        self.enter_armed_with_priority(arming, priority, rollback)
+        self.enter_armed_with_priority(arming, priority, CoordSpace::Caller, rollback)
     }
 
     /// Cooperative preempt request pending? (Phase 1 diagnostics.)
@@ -3267,7 +3301,7 @@ impl SnubberNode {
             elapsed_ms: 0,
             retry_count: 0,
         };
-        self.enter_armed(arming, rollback)
+        self.enter_armed(arming, CoordSpace::Caller, rollback)
     }
 
     /// ⚠️ *Low-level primitive.* If you are building a background worker or
@@ -3312,7 +3346,7 @@ impl SnubberNode {
         task_id: u64,
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::ProbeSlot>, EnterError> {
-        self.arm_erased::<crate::ProbeSlot, _>(epoch, task_id, rollback)
+        self.arm_erased::<crate::ProbeSlot, _>(epoch, task_id, CoordSpace::Caller, rollback)
     }
 
     /// Arm a NAMEABLE guard that HOLDS its bulkhead slot until settle.
@@ -3340,7 +3374,7 @@ impl SnubberNode {
         task_id: u64,
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::HoldingSlot>, EnterError> {
-        self.arm_erased::<crate::HoldingSlot, _>(epoch, task_id, rollback)
+        self.arm_erased::<crate::HoldingSlot, _>(epoch, task_id, CoordSpace::Caller, rollback)
     }
 
     /// Shared admission for both erased flavours: the [`SlotKind`] decides
@@ -3354,6 +3388,7 @@ impl SnubberNode {
         &self,
         epoch: u64,
         task_id: u64,
+        space: CoordSpace,
         rollback: F,
     ) -> Result<crate::ErasedGuard<K>, EnterError> {
         let hold = K::HOLDS_SLOT;
@@ -3375,7 +3410,7 @@ impl SnubberNode {
         // the real transaction's outcome is still unknown. The erased
         // guard settles the breaker when ITS outcome lands (commit →
         // Closed, drop/abort → Open — a failed probe re-opens).
-        let probed = self.enter_inner(epoch, task_id, None, || {})?;
+        let probed = self.enter_inner(epoch, task_id, space, None, || {})?;
         let (was_probe, held_lane) = {
             let mut g = probed;
             let was_probe = g.is_probe;
@@ -3410,8 +3445,15 @@ impl SnubberNode {
     /// from one total modification order, which is all the ticket needs.
     /// Two threads may call it in a different order than their admissions
     /// reach the node — no memory ordering can turn a ticket into a
-    /// wall-clock stamp, and `EpochGate` sheds the older coordinates,
-    /// which is the documented contract.
+    /// wall-clock stamp.
+    ///
+    /// The ticket is a COORDINATE, not a wire epoch: it names one
+    /// transaction in the flight tape and the fault records. It lives in
+    /// the crate's own space and is NOT policed by the [`EpochGate`] —
+    /// the gate is the WIRE's gate, and two producers sharing one counter
+    /// is what used to shed live transactions as stale.
+    ///
+    /// [`EpochGate`]: crate::EpochGate
     #[inline]
     pub fn next_sequence(&self) -> u64 {
         self.auto_seq.fetch_add(1, Ordering::Relaxed)
@@ -3424,7 +3466,7 @@ impl SnubberNode {
     #[track_caller]
     pub fn enter_auto<F: FnOnce()>(&self, rollback: F) -> Result<TrackedGuard<F>, EnterError> {
         let seq = self.next_sequence();
-        self.enter(seq, seq, rollback)
+        self.enter_inner(seq, seq, CoordSpace::Minted, None, rollback)
     }
 
     /// Arm a guard with an execution profile, auto sequence IDs, `std` clock.
@@ -3450,7 +3492,14 @@ impl SnubberNode {
         task_id: u64,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
-        self.attach_profile(epoch, task_id, std_mono_ns, None, rollback)
+        self.attach_profile(
+            epoch,
+            task_id,
+            CoordSpace::Caller,
+            std_mono_ns,
+            None,
+            rollback,
+        )
     }
 
     /// Arm a profiled guard with injected nanosecond clocks.
@@ -3466,7 +3515,7 @@ impl SnubberNode {
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
         let seq = self.next_sequence();
-        self.attach_profile(seq, seq, wall, cpu, rollback)
+        self.attach_profile(seq, seq, CoordSpace::Minted, wall, cpu, rollback)
     }
 
     #[track_caller]
@@ -3474,13 +3523,14 @@ impl SnubberNode {
         &self,
         epoch: u64,
         task_id: u64,
+        space: CoordSpace,
         wall: NanoClock,
         cpu: Option<NanoClock>,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
         let t_enter = wall();
         let cpu_admit = cpu.map(|f| f()).unwrap_or(0);
-        let mut guard = self.enter(epoch, task_id, rollback)?;
+        let mut guard = self.enter_inner(epoch, task_id, space, None, rollback)?;
         let t_admit = wall();
         guard.arm_profile(wall, cpu, t_enter, t_admit, cpu_admit);
         Ok(guard)
@@ -3501,7 +3551,7 @@ impl SnubberNode {
         V: FnOnce(&P) -> Result<(), &'static str>,
     {
         let seq = self.next_sequence();
-        self.enter_checked(seq, seq, params, invariant, rollback)
+        self.enter_checked_in(seq, seq, CoordSpace::Minted, params, invariant, rollback)
     }
 
     // [ANCHOR: CANONICAL_ENTRY] — take one of these two, ignore the rest:
@@ -3813,7 +3863,7 @@ impl SnubberNode {
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::ProbeSlot>, EnterError> {
         let seq = self.next_sequence();
-        self.arm_probe(seq, seq, rollback)
+        self.arm_erased::<crate::ProbeSlot, _>(seq, seq, CoordSpace::Minted, rollback)
     }
 
     /// HOLDING erased guard with automatic monotonic sequence minting.
@@ -3834,7 +3884,7 @@ impl SnubberNode {
         rollback: F,
     ) -> Result<crate::ErasedGuard<crate::HoldingSlot>, EnterError> {
         let seq = self.next_sequence();
-        self.enter_erased(seq, seq, rollback)
+        self.arm_erased::<crate::HoldingSlot, _>(seq, seq, CoordSpace::Minted, rollback)
     }
 
     /// Spawn a guarded worker: thread + guard + leash in ONE call.
@@ -3942,7 +3992,7 @@ impl SnubberNode {
         // admission on purpose: a slot that outlives a process generation
         // change would block the replacement (see the scope law in
         // `docs/USER_GUIDE.md`).
-        let probed = self.enter_inner(seq, seq, None, || {})?;
+        let probed = self.enter_inner(seq, seq, CoordSpace::Minted, None, || {})?;
         let was_probe = {
             let mut g = probed;
             let was_probe = g.is_probe;
@@ -4011,8 +4061,33 @@ impl SnubberNode {
     where
         V: FnOnce(&P) -> Result<(), &'static str>,
     {
+        self.enter_checked_in(
+            epoch,
+            task_id,
+            CoordSpace::Caller,
+            params,
+            invariant,
+            rollback,
+        )
+    }
+
+    /// Shared checked admission: the invariant runs first, then the normal
+    /// pipeline. `space` says whose epoch space the coordinates live in.
+    #[track_caller]
+    fn enter_checked_in<P, V, F: FnOnce()>(
+        &self,
+        epoch: u64,
+        task_id: u64,
+        space: CoordSpace,
+        params: &P,
+        invariant: V,
+        rollback: F,
+    ) -> Result<TrackedGuard<F>, EnterError>
+    where
+        V: FnOnce(&P) -> Result<(), &'static str>,
+    {
         match invariant(params) {
-            Ok(()) => self.enter_inner(epoch, task_id, None, rollback),
+            Ok(()) => self.enter_inner(epoch, task_id, space, None, rollback),
             Err(reason) => {
                 let loc = core::panic::Location::caller();
                 let mut inner = self.lock();
@@ -4065,6 +4140,7 @@ impl SnubberNode {
         &self,
         epoch: u64,
         task_id: u64,
+        space: CoordSpace,
         detail: Option<FaultDetail>,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
@@ -4089,7 +4165,7 @@ impl SnubberNode {
             elapsed_ms: 0,
             retry_count: 0,
         };
-        self.enter_armed(arming, rollback)
+        self.enter_armed(arming, space, rollback)
     }
 
     /// Shared admission core: breaker → epoch → bulkhead → queue → commit.
@@ -4100,9 +4176,10 @@ impl SnubberNode {
     fn enter_armed<F: FnOnce()>(
         &self,
         arming: FaultRecord,
+        space: CoordSpace,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
-        self.enter_armed_with_priority(arming, Priority::Normal, rollback)
+        self.enter_armed_with_priority(arming, Priority::Normal, space, rollback)
     }
 
     /// Shared admission core with an explicit priority lane (Phase 1).
@@ -4117,6 +4194,7 @@ impl SnubberNode {
         &self,
         arming: FaultRecord,
         priority: Priority,
+        space: CoordSpace,
         rollback: F,
     ) -> Result<TrackedGuard<F>, EnterError> {
         // Pass-through transit (canary law, sealed at build): open doors —
@@ -4194,7 +4272,13 @@ impl SnubberNode {
         // BulkheadFull/RateLimited rejection leaves the caller's epoch
         // free — the retry with the same header stays fresh. Mirrors the
         // async attempt (observe at slot commit).
-        if !inner.gate.peek(&header) {
+        //
+        // The gate polices the CALLER's coordinates only (`CoordSpace::Caller`):
+        // it is the wire's gate, one producer, one epoch sequence. A MINTED
+        // ticket is fresh by construction and lives in the crate's own space
+        // — comparing it against the wire's epoch is what used to shed live
+        // transactions (a minted 100 that lost the race to a minted 101).
+        if space == CoordSpace::Caller && !inner.gate.peek(&header) {
             if inner.breaker == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -4512,7 +4596,7 @@ impl SnubberNode {
         // park/shed, rate limit) left it free. If a racing call with a
         // higher epoch armed first, this header is genuinely late —
         // reject as StaleEpoch without burning a slot.
-        if !inner.gate.observe(&header) {
+        if space == CoordSpace::Caller && !inner.gate.observe(&header) {
             if inner.breaker == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -4740,6 +4824,7 @@ impl SnubberNode {
         let AsyncAttempt {
             epoch,
             task_id,
+            space,
             loc,
             rollback,
             waker,
@@ -4873,7 +4958,7 @@ impl SnubberNode {
         // adopted the generation. Mirrors `EpochGate::observe`. The
         // epoch itself is adopted at slot commit (step 5) — a queue
         // rejection here must not burn the caller's coordinates.
-        if !inner.gate.peek(&header) {
+        if space == CoordSpace::Caller && !inner.gate.peek(&header) {
             if inner.breaker == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -5073,7 +5158,7 @@ impl SnubberNode {
         // rejection above never burns the caller's coordinates; a header
         // that lost the race to a higher epoch is shed as stale, exactly
         // like the sync path (never silently admitted).
-        if !inner.gate.observe(&header) {
+        if space == CoordSpace::Caller && !inner.gate.observe(&header) {
             if inner.breaker == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
@@ -5620,6 +5705,8 @@ fn lock_ledger(ledger: &NodeLedger) -> std::sync::MutexGuard<'_, NodeInner> {
 pub(crate) struct AsyncAttempt<'a, F: FnOnce()> {
     pub epoch: u64,
     pub task_id: u64,
+    /// Which epoch space the coordinates live in (see [`CoordSpace`]).
+    pub space: CoordSpace,
     pub loc: &'static core::panic::Location<'static>,
     pub rollback: &'a mut Option<F>,
     pub waker: &'a core::task::Waker,

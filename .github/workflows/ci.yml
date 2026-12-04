@@ -492,6 +492,11 @@ jobs:
           # slot passes every other gate, so both must run under Miri.
           cargo miri test --locked --test node_labels
           cargo miri test --locked --test erased_slots
+          # The minted ticket and the wire's gate are TWO epoch spaces:
+          # a crate-minted ticket must never be shed as a stale packet, and
+          # a replayed CALLER epoch must still be. The split is hand-written
+          # coordination, so it runs under Miri.
+          cargo miri test --locked --test minted_epoch_space
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap

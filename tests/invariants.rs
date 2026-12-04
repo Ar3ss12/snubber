@@ -255,8 +255,9 @@ fn verify_slot_containment_and_single_shot_rollback() {
         "every attempt must land in exactly one of the seven admission terms: {s:?}"
     );
     // This node has no rate limit, breaker trip or memory ceiling, so a
-    // refusal can only be a bulkhead slot shortage or a stale epoch (auto
-    // entries race the shared EpochGate by design and the caller retries).
+    // refusal can only be a bulkhead slot shortage. A MINTED ticket is
+    // never stale (the EpochGate is the wire's gate — see
+    // `tests/minted_epoch_space.rs`), so the stale column must stay empty.
     // Enumerating the buckets proves no refusal hides in a fifth counter.
     assert_eq!(
         s.bulkhead_rejections

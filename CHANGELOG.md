@@ -342,6 +342,20 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
 
 ### Fixed
 
+- A MINTED ticket could be shed as a stale packet — a live request
+  silently discarded. `enter_auto` (and every other auto-minted
+  admission) minted its ticket OUTSIDE the node's lock and then let the
+  `EpochGate` compare it against the wire's epoch space. Two threads
+  racing on one node therefore had a loser: the thread that minted 100
+  and arrived second saw a gate that had already adopted 101, and its
+  OWN fresh transaction was refused with `EnterError::StaleEpoch`. On
+  the async path that refusal is `Refusal::Ignore` — the app answered
+  HTTP 200 OK and the request never ran. The gate is the WIRE's gate
+  (one producer, one epoch sequence), so it now polices the CALLER's
+  coordinates only; a minted ticket is a coordinate, not a wire epoch,
+  and it is fresh by construction. A replayed caller epoch is still cut
+  HARD (no hidden retry), and a minted ticket never burns the wire's
+  epoch space. Tests: `tests/minted_epoch_space.rs`.
 - A FALSE magic could swallow a REAL frame. The scanner reads a fixed
   number of bytes after a magic, so a genuine frame whose own magic sat
   inside those bytes was consumed and thrown away: one line of garbage

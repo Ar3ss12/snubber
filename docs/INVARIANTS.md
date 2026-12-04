@@ -759,6 +759,27 @@ The telemetry frames carry the node NAME, inline — never a marker.
 
 Verification: `cargo test --test node_labels` (the label round-trip, the
 truncation, the snapshot v8 frame).
+### Invariant 25: The gate polices the WIRE; a minted ticket is fresh by construction
+
+Two producers must not share one epoch counter.
+
+- The `EpochGate` is the WIRE's gate: one producer, one epoch sequence.
+  It cuts a late or replayed CALLER packet and refuses it HARD (no hidden
+  retry in-crate).
+- A crate-MINTED ticket (`enter_auto` and friends) is a coordinate, not a
+  wire epoch: unique, monotonic, and FRESH BY CONSTRUCTION. It never
+  enters the gate, and it never burns the wire's epoch space.
+
+Before this split the minted ticket went through the gate, so a thread
+that minted 100 and lost the race to a thread that minted 101 was refused
+with `StaleEpoch` for a transaction that was born fresh. On the async
+path that refusal is `Refusal::Ignore` — a live HTTP request answered
+200 OK and never executed.
+
+Verification: `tests/minted_epoch_space.rs` (minted tickets are never
+stale, sync and async; a replayed CALLER epoch is still shed; a minted
+ticket does not burn the wire's epoch).
+
 
 ## 2. Verification Protocol
 

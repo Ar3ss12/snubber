@@ -393,6 +393,8 @@ match node.enter_auto(|| release_locks()) {
     }
     Err(EnterError::StaleEpoch) => {
         // Late or reordered packet from the past — skip safely.
+        // Only a CALLER's epoch reaches this arm: a minted ticket
+        // (`enter_auto`) is fresh by construction and never stale.
     }
     Err(EnterError::RateLimited) => {
         // Over the per-second rate budget — slow down.
@@ -771,6 +773,61 @@ into any `core::fmt::Write`.
 
 ---
 
+### One node is ONE lock (scale by sharding, not by hoping)
+
+A `SnubberNode` is one mutex around one set of books. One admission takes
+it once; the settle takes it again. That is cheap while the cache line
+stays in one core's L1, and it stops being cheap the moment several
+cores want the same line.
+
+Measured by the crate's own bench (release, Criterion): the uncontended
+row and the 6-thread contended row are both in
+[BENCHMARKS.md](../BENCHMARKS.md) — the guide quotes no latency figure of
+its own. Read them side by side: the contended row is an ORDER OF
+MAGNITUDE slower per operation than the uncontended one, and the whole
+delta is the node's mutex.
+
+That is physics, not a bug: the admission writes `in_flight` and the
+breaker, so every core's write invalidates the other cores' copy of that
+line (MESI), the line ping-pongs between cores (tens to hundreds of
+nanoseconds per transfer, worse across CCDs and sockets), and the waiters
+fall into the OS futex queue — a lock convoy. The bulkhead never even
+gets to do its job: the ceiling is not the bottleneck, the LOCK is. Six
+threads sharing one node deliver far LESS than one thread on its own
+node: the convoy turns a parallel workload into a queue.
+
+**The law: shard the node. One node per worker, per DB shard, per driver.**
+
+```rust
+// WRONG: one lock for the whole server.
+let node = SnubberNode::builder("http").max_in_flight(1024).build();
+
+// RIGHT: one node per shard. The ceiling is per shard, and every core
+// touches its own line.
+let shards: Vec<SnubberNode> = (0..shard_count)
+    .map(|id| {
+        SnubberNode::builder(format!("shard-{id}"))
+            .max_in_flight(64)
+            .build()
+    })
+    .collect();
+```
+
+`NodeSet` (Layer 5) is the board that keeps them all: register every
+shard and the snapshot says WHICH shard died (the node NAME rides the
+frame).
+
+**What the crate does not do:** the admission is not lock-free and does
+not pretend to be. A CAS-only fast path for `in_flight` would mean a
+second source of truth for the books (the mutex's `in_flight` and an
+atomic mirror), and every settle would have to reconcile the two — a
+redesign of the node's core, not a patch. Until that exists, the ceiling
+you configure is a ceiling PER NODE: make the node small enough to be a
+shard.
+
+
+---
+
 ## Layer 3: Runtime-Agnostic Async (Tokio, Axum, gRPC)
 
 One parked waker per wait; any executor drives it, with no runtime dependency.
@@ -1029,7 +1086,10 @@ match gate.admit_auto(|| rollback()) {
         // Invariant breached -> HTTP 400 Bad Request
     }
     Err(Refusal::Ignore) => {
-        // Stale epoch -> HTTP 200 OK (silent discard)
+        // Stale epoch -> HTTP 200 OK (silent discard).
+        // ONLY a CALLER's epoch can land here (a replayed or reordered
+        // packet). `admit_auto` mints its own ticket, and a minted ticket
+        // is never stale -- a live request cannot be discarded this way.
     }
 }
 ```
@@ -2482,7 +2542,7 @@ never disagree with the chapter map above.
 | `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
 | `node_passthrough_enter` | 2 / std canary | lock-free count + unstamped dummy guard | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough_scoped` | 2 / std canary | same transit as passthrough enter | Same transit through `scoped()` — work runs, books stay clean |
-| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | MESI cache-line bouncing on node mutex; StaleEpoch losers bounded-retry (cap 64 + yield), same contract as `concurrency_stress` |
+| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | MESI cache-line bouncing on the node mutex: ONE node is ONE lock. Six threads on one shared node deliver an ORDER OF MAGNITUDE less than one thread on its own node — shard the node (see "One node is ONE lock") |
 | `contended_node_scoped_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | Full transactional cycle under contention (entry + work + auto-commit) |
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |

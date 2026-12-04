@@ -33,7 +33,9 @@
 //! admission reserves the slot and only consumes the rollback on success —
 //! no lost wakeup, no burnt `FnOnce`.
 
-use crate::node::{self, EnterError, NanoClock, SnubberNode, TrackedGuard, WaiterState};
+use crate::node::{
+    self, CoordSpace, EnterError, NanoClock, SnubberNode, TrackedGuard, WaiterState,
+};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -45,6 +47,8 @@ pub struct EnterFuture<F: FnOnce()> {
     node: SnubberNode,
     epoch: u64,
     task_id: u64,
+    /// Which epoch space the coordinates live in (see [`CoordSpace`]).
+    space: CoordSpace,
     rollback: Option<F>,
     loc: &'static core::panic::Location<'static>,
     /// TTL clock: stamped when the future first PARKS (first `waiters`
@@ -70,6 +74,7 @@ impl<F: FnOnce()> EnterFuture<F> {
         node: SnubberNode,
         epoch: u64,
         task_id: u64,
+        space: CoordSpace,
         rollback: F,
         loc: &'static core::panic::Location<'static>,
     ) -> Self {
@@ -77,6 +82,7 @@ impl<F: FnOnce()> EnterFuture<F> {
             node,
             epoch,
             task_id,
+            space,
             rollback: Some(rollback),
             loc,
             enqueued_at_ms: None,
@@ -113,6 +119,7 @@ impl<F: FnOnce() + Unpin> Future for EnterFuture<F> {
         let attempt = this.node.enter_async_attempt(crate::node::AsyncAttempt {
             epoch: this.epoch,
             task_id: this.task_id,
+            space: this.space,
             loc: this.loc,
             rollback: &mut this.rollback,
             waker: cx.waker(),
@@ -219,8 +226,7 @@ impl SnubberNode {
         &self,
         rollback: F,
     ) -> ProfiledEnterFuture<F> {
-        let seq = self.next_sequence();
-        self.enter_async_profiled(seq, seq, rollback)
+        self.enter_async_auto_profiled_with_clock(node::std_mono_ns, None, rollback)
     }
 
     /// Async admission with injected nanosecond clocks (fake-clock tests).
@@ -234,7 +240,31 @@ impl SnubberNode {
         rollback: F,
     ) -> ProfiledEnterFuture<F> {
         let loc = core::panic::Location::caller();
-        let inner = EnterFuture::new(self.clone(), epoch, task_id, rollback, loc);
+        let inner = EnterFuture::new(
+            self.clone(),
+            epoch,
+            task_id,
+            CoordSpace::Caller,
+            rollback,
+            loc,
+        );
+        ProfiledEnterFuture::new(inner, wall, cpu)
+    }
+
+    /// Async admission with an execution profile and auto sequence ids.
+    ///
+    /// The coordinates are MINTED, so they live in the crate's own space:
+    /// the EpochGate (the wire's gate) has nothing to say about them.
+    #[track_caller]
+    pub fn enter_async_auto_profiled_with_clock<F: FnOnce() + Unpin>(
+        &self,
+        wall: NanoClock,
+        cpu: Option<NanoClock>,
+        rollback: F,
+    ) -> ProfiledEnterFuture<F> {
+        let seq = self.next_sequence();
+        let loc = core::panic::Location::caller();
+        let inner = EnterFuture::new(self.clone(), seq, seq, CoordSpace::Minted, rollback, loc);
         ProfiledEnterFuture::new(inner, wall, cpu)
     }
 }
