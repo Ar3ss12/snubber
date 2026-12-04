@@ -751,10 +751,11 @@ impl RestartTracker {
 // Token wire types + the frame scanner live in the core-only `drain`
 // module (reachable from no_std); re-exported here so every historical
 // `supervisor::` path keeps resolving.
+use crate::auth::AuthKey;
 use crate::drain::SnubScanner as IngestState;
 pub use crate::drain::{
-    ProcessToken, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_LEN, TOKEN_MAGIC,
-    TOKEN_PAYLOAD_LEN,
+    ProcessToken, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_AUTH_LEN,
+    TOKEN_BODY_LEN, TOKEN_FRAME_AUTH_LEN, TOKEN_MAGIC, TOKEN_MAGIC_AUTH, TOKEN_PAYLOAD_LEN,
 };
 
 impl ProcessToken {
@@ -790,6 +791,22 @@ impl ProcessToken {
     /// Whatever `out` returns.
     pub fn write_to<W: std::io::Write>(self, out: &mut W) -> std::io::Result<()> {
         out.write_all(&self.to_bytes())
+    }
+
+    /// Write the 48 AUTHENTICATED wire bytes to any sink.
+    ///
+    /// The frame carries a keyed tag, so a pipe that also carries log
+    /// lines cannot be used to forge a token: the supervisor verifies the
+    /// tag before the frame arms anything.
+    ///
+    /// # Errors
+    /// Whatever `out` returns.
+    pub fn write_to_authenticated<W: std::io::Write>(
+        self,
+        out: &mut W,
+        key: &AuthKey,
+    ) -> std::io::Result<()> {
+        out.write_all(&self.to_bytes_authenticated(key))
     }
 }
 
@@ -934,6 +951,26 @@ impl StateDigest {
     pub fn write_to<W: std::io::Write>(self, out: &mut W) -> std::io::Result<()> {
         for frame in self.to_frames() {
             frame.write_to(out)?;
+        }
+        Ok(())
+    }
+
+    /// Write the three `OP_STATE` frames AUTHENTICATED to any sink.
+    ///
+    /// Each frame carries a keyed tag, so a state digest cannot be
+    /// POISONED through a shared pipe: a third party that can write into
+    /// the stream cannot forge a chunk the supervisor would reassemble
+    /// into a digest.
+    ///
+    /// # Errors
+    /// Whatever `out` returns.
+    pub fn write_to_authenticated<W: std::io::Write>(
+        self,
+        out: &mut W,
+        key: &AuthKey,
+    ) -> std::io::Result<()> {
+        for frame in self.to_frames() {
+            frame.write_to_authenticated(out, key)?;
         }
         Ok(())
     }
@@ -1106,10 +1143,33 @@ impl PipeDrain {
     /// ```
     #[must_use]
     pub fn manual_with_clock(clock: ClockFn) -> Self {
+        Self::manual_inner(clock, IngestState::default())
+    }
+
+    /// Empty `feed`-driven drain that DEMANDS the authenticated wire.
+    ///
+    /// The key is the crate's answer to a log line that carries the magic:
+    /// a plain CRC frame is refused (its checksum is public, so anyone
+    /// could have written it) and only a frame whose keyed tag verifies
+    /// is a token. The producer signs with
+    /// [`ProcessToken::to_bytes_authenticated`].
+    #[must_use]
+    pub fn manual_with_key(key: AuthKey) -> Self {
+        Self::manual_with_clock_and_key(now_ms, key)
+    }
+
+    /// [`PipeDrain::manual_with_clock`] plus a key.
+    #[must_use]
+    pub fn manual_with_clock_and_key(clock: ClockFn, key: AuthKey) -> Self {
+        Self::manual_inner(clock, IngestState::with_key(key))
+    }
+
+    /// The shared construction path: one inner state, one scanner.
+    fn manual_inner(clock: ClockFn, ingest: IngestState) -> Self {
         Self {
             inner: Arc::new(DrainInner {
                 state: Mutex::new(DrainState::default()),
-                ingest: Mutex::new(IngestState::default()),
+                ingest: Mutex::new(ingest),
             }),
             done: Arc::new(AtomicU64::new(0)),
             feeds_after_eof: Arc::new(AtomicU64::new(0)),
@@ -1126,7 +1186,32 @@ impl PipeDrain {
     /// [`PipeDrain::spawn`] with an injected clock.
     #[must_use]
     pub fn spawn_with_clock<R: Read + Send + 'static>(reader: R, clock: ClockFn) -> Self {
-        let drain = Self::manual_with_clock(clock);
+        Self::spawn_inner(reader, clock, IngestState::default())
+    }
+
+    /// [`PipeDrain::spawn`] that DEMANDS the authenticated wire.
+    #[must_use]
+    pub fn spawn_with_key<R: Read + Send + 'static>(reader: R, key: AuthKey) -> Self {
+        Self::spawn_with_clock_and_key(reader, now_ms, key)
+    }
+
+    /// [`PipeDrain::spawn`] with an injected clock and a key.
+    #[must_use]
+    pub fn spawn_with_clock_and_key<R: Read + Send + 'static>(
+        reader: R,
+        clock: ClockFn,
+        key: AuthKey,
+    ) -> Self {
+        Self::spawn_inner(reader, clock, IngestState::with_key(key))
+    }
+
+    /// The shared spawn path: one inner state, one scanner, one reader thread.
+    fn spawn_inner<R: Read + Send + 'static>(
+        reader: R,
+        clock: ClockFn,
+        ingest: IngestState,
+    ) -> Self {
+        let drain = Self::manual_inner(clock, ingest);
         let worker = drain.clone();
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::with_capacity(4096, reader);
@@ -1155,8 +1240,25 @@ impl PipeDrain {
 
     /// [`PipeDrain::drain_sync`] with an injected clock.
     #[must_use]
-    pub fn drain_sync_with_clock<R: Read>(mut reader: R, clock: ClockFn) -> Self {
-        let drain = Self::manual_with_clock(clock);
+    pub fn drain_sync_with_clock<R: Read>(reader: R, clock: ClockFn) -> Self {
+        Self::drain_sync_inner(reader, clock, IngestState::default())
+    }
+
+    /// [`PipeDrain::drain_sync`] that DEMANDS the authenticated wire.
+    #[must_use]
+    pub fn drain_sync_with_key<R: Read>(reader: R, key: AuthKey) -> Self {
+        Self::drain_sync_with_clock_and_key(reader, now_ms, key)
+    }
+
+    /// [`PipeDrain::drain_sync`] with an injected clock and a key.
+    #[must_use]
+    pub fn drain_sync_with_clock_and_key<R: Read>(reader: R, clock: ClockFn, key: AuthKey) -> Self {
+        Self::drain_sync_inner(reader, clock, IngestState::with_key(key))
+    }
+
+    /// The shared synchronous path: one inner state, one scanner, read to EOF.
+    fn drain_sync_inner<R: Read>(mut reader: R, clock: ClockFn, ingest: IngestState) -> Self {
+        let drain = Self::manual_inner(clock, ingest);
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
@@ -1303,17 +1405,31 @@ impl PipeDrain {
         }
     }
 
-    /// Frames DROPPED because the frame seal did not verify.
+    /// Frames DROPPED because their seal did not verify.
     ///
     /// Non-zero means non-token bytes reached the token pipe (a log line
-    /// carrying the magic, a snapshot frame, corruption). The dropped
-    /// frame never armed anything — the counter is telemetry, not a
-    /// failure.
+    /// carrying the magic, a snapshot frame, corruption) or a frame
+    /// arrived whose keyed tag did not match. The dropped frame never
+    /// armed anything — the counter is telemetry, not a failure.
     #[must_use]
-    pub fn crc_failures(&self) -> u64 {
+    pub fn seal_failures(&self) -> u64 {
         match self.inner.ingest.lock() {
-            Ok(ingest) => ingest.crc_failures(),
-            Err(poisoned) => poisoned.into_inner().crc_failures(),
+            Ok(ingest) => ingest.seal_failures(),
+            Err(poisoned) => poisoned.into_inner().seal_failures(),
+        }
+    }
+
+    /// Frames DROPPED because they arrived on the wrong wire.
+    ///
+    /// Non-zero means the two ends disagree: a keyed drain saw a plain
+    /// CRC frame, or a keyless drain saw an authenticated one. The frame
+    /// never armed anything — the counter names a configuration fault the
+    /// app can see.
+    #[must_use]
+    pub fn auth_failures(&self) -> u64 {
+        match self.inner.ingest.lock() {
+            Ok(ingest) => ingest.auth_failures(),
+            Err(poisoned) => poisoned.into_inner().auth_failures(),
         }
     }
 

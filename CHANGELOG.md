@@ -162,9 +162,35 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   ceiling. `await_post_mortem_all()` is the post-mortem twin, and
   `PoolLane::take_rescued_tokens()` hands back the tokens that did not fit
   in `PoolReap::token`.
-- `PipeDrain::crc_failures()` and `PipeDrain::legacy_frames()` — the wire
+- `PipeDrain::seal_failures()` and `PipeDrain::legacy_frames()` — the wire
   census: how many frames were dropped for a bad seal, and how many
-  unsealed (legacy) frames were accepted.
+  unsealed (legacy) frames were accepted. (The counter was named
+  `crc_failures()` earlier in this unreleased cycle; it is
+  `seal_failures()` now, because the wire it counts carries a keyed tag as
+  well as a CRC — see Added.)
+- `snubber::auth` — the crate's keyed primitive: `AuthKey` (128 bits) and
+  SipHash-2-4 under it (`sip_hash_2_4`, `SipHasher` for a streamed payload,
+  `ct_eq` for the constant-time comparison). The crate never MINTS a key — std has
+  no CSPRNG and a homebrew PRNG is not a key — so the app mints one with the
+  OS and hands the same 16 bytes to both ends (`AuthKey::from_hex` / `write_hex`
+  carry it as 32 hex digits). The key's `Debug` prints a fingerprint, never the
+  bytes.
+- The AUTHENTICATED wire: `TOKEN_MAGIC_AUTH` (`SNUK`), `TOKEN_FRAME_AUTH_LEN`
+  (48), `TOKEN_BODY_AUTH_LEN` (44), `ProcessToken::to_bytes_authenticated` /
+  `authenticated_tag_ok` / `from_authenticated_bytes`,
+  `ProcessToken::write_to_authenticated`, `StateDigest::write_to_authenticated`,
+  `SnubScanner::with_key` and `PipeDrain::{manual, spawn, drain_sync}_with_key`
+  (plus the `_with_clock_and_key` twins). A frame is a token only if its keyed tag
+  verifies; a plain CRC frame on a keyed drain is REFUSED, because the CRC is
+  public and accepting it would hand the attacker back the hole the key
+  closed. The two failure kinds are counted apart: `seal_failures()` (a tag
+  that did not verify) and `auth_failures()` (the wire did not match).
+- `PoolLane::take_refused_tokens()` and `PoolLane::foreign_tokens()` — the
+  authorization census: a token naming another lane's namespace is refused,
+  counted and kept, never executed.
+- `tests/wire_auth.rs` — the tripwires for the authenticated wire: a forged
+  frame, a wrong key, the wrong wire in both directions, a torn frame, a
+  poisoned state digest, and a log line carrying the magic.
 
 ### Changed
 
@@ -180,6 +206,24 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
 
 ### Fixed
 
+- A broken (or hijacked) child could make the supervisor release ANOTHER
+  lineage's hardware. A rescued token carries only `(task, opcode, payload)`, and
+  the lane executed whatever it found: a token naming another lane's
+  resource namespace was executed like its own. The namespace is now the
+  authorization — a token is executed by the lane it NAMES (the claim must
+  equal the lane index; a legacy un-namespaced id claims lane 0) — and a
+  refused token is counted (`PoolLane::foreign_tokens()`), kept
+  (`PoolLane::take_refused_tokens()`) and never mixed into the rescue table.
+  The reap stays an `Ambush` when every token was refused: the hardware is
+  still held, so the death is not a clean escape.
+- The frame seal was a CHECKSUM where the protocol needed an IDENTITY.
+  CRC32 is public, so a third party in the token pipe could recompute it
+  and forge a frame that verifies: the seal closed accidental corruption,
+  not the injection vector it was meant to close. The crate now also
+  speaks an AUTHENTICATED wire (48 B, keyed SipHash-2-4 tag) — and the
+  same primitive MACs a state file on disk (`app.snub`, `SNBK`): the app
+  signs the bytes it writes and verifies them before it loads them, with
+  the key kept OUTSIDE the file.
 - The pipe protocol could be FORGED by ordinary output. The framing magic
   `SNUB` is a public literal and the 44 B frame carried NO checksum, so the
   literal bytes `SNUB` inside a worker's stdout (a log line, a dump)
@@ -188,10 +232,11 @@ removed); nothing breaks (`cargo semver-checks` against v0.7.6: 202 checks,
   supervisor — and the real frame was swallowed. The crate's own 512 B
   snapshot frame shares the magic, so the collision was reachable with no
   attacker at all. Every frame now carries a CRC32 seal over the body; the
-  scanner drops what does not match (`crc_failures()`), and the wire version
+  scanner drops what does not match (`seal_failures()`), and the wire version
   is learned from the FIRST frame, so an older child keeps working
   (`legacy_frames()`). The seal is error detection, not authentication: a
-  producer that recomputes the CRC still forges a frame.
+  producer that recomputes the CRC still forges a frame — which is why the
+  crate now also speaks an AUTHENTICATED wire (see Added).
 - A second arm ERASED the first one's rescue. The drain kept exactly ONE
   armed slot, so two transactions armed on one pipe at the same time left
   only the last one rescuable; the reap then reported a genuine ambush as a

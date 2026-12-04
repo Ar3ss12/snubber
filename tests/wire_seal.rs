@@ -23,7 +23,7 @@ fn a_log_line_carrying_the_magic_never_arms() {
     assert_eq!(drain.counters().arms, 0, "nothing armed");
     assert!(!drain.armed(), "the drain holds no rescue token");
     assert_eq!(
-        drain.crc_failures(),
+        drain.seal_failures(),
         1,
         "the fake frame was dropped and counted"
     );
@@ -43,7 +43,7 @@ fn a_snapshot_frame_in_the_token_pipe_never_arms() {
     let drain = PipeDrain::manual();
     assert_eq!(drain.feed(&bytes), 0, "a snapshot is not a token frame");
     assert_eq!(
-        drain.crc_failures(),
+        drain.seal_failures(),
         0,
         "the scanner never even formed a frame: the magics differ"
     );
@@ -80,7 +80,7 @@ fn a_snapshot_frame_after_a_sealed_frame_changes_nothing() {
         "the child speaks the sealed wire"
     );
     assert_eq!(drain.feed(&snap.encode()), 0, "the snapshot is not a frame");
-    assert_eq!(drain.crc_failures(), 0);
+    assert_eq!(drain.seal_failures(), 0);
     assert_eq!(drain.counters().arms, 1, "only the real frame armed");
     assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
 }
@@ -94,7 +94,7 @@ fn a_frame_with_a_broken_seal_is_dropped() {
     broken[20] ^= 0xFF; // the app data changed, the seal did not
 
     assert_eq!(drain.feed(&broken), 0, "a broken seal is not a frame");
-    assert_eq!(drain.crc_failures(), 1);
+    assert_eq!(drain.seal_failures(), 1);
     assert_eq!(drain.counters().arms, 0, "nothing armed");
     assert!(!drain.armed());
 }
@@ -111,7 +111,7 @@ fn a_sealed_frame_after_a_broken_one_still_arrives() {
     let mut chunk = broken.to_vec();
     chunk.extend_from_slice(&good);
     assert_eq!(drain.feed(&chunk), 1, "only the sealed frame is delivered");
-    assert_eq!(drain.crc_failures(), 1);
+    assert_eq!(drain.seal_failures(), 1);
     assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
 }
 
@@ -125,7 +125,7 @@ fn a_legacy_frame_is_accepted_and_counted() {
 
     assert_eq!(drain.feed(&legacy), 1, "the legacy frame is accepted");
     assert_eq!(drain.legacy_frames(), 1, "and counted");
-    assert_eq!(drain.crc_failures(), 0);
+    assert_eq!(drain.seal_failures(), 0);
     assert_eq!(drain.take_armed().map(|t| t.task), Some(31));
 }
 
@@ -142,7 +142,7 @@ fn a_sealed_stream_drops_a_later_zero_seal_frame() {
     let mut chunk = good.to_vec();
     chunk.extend_from_slice(&legacy);
     assert_eq!(drain.feed(&chunk), 1, "only the sealed frame is delivered");
-    assert_eq!(drain.crc_failures(), 1, "the zero-seal frame is dropped");
+    assert_eq!(drain.seal_failures(), 1, "the zero-seal frame is dropped");
     assert_eq!(drain.legacy_frames(), 0);
     assert_eq!(drain.take_armed().map(|t| t.task), Some(9));
 }

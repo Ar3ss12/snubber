@@ -178,7 +178,7 @@ fn bytes_inserted_inside_a_body_break_the_seal_and_drop_the_frame() {
         0,
         "the mutated frame fails the seal"
     );
-    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
+    assert_eq!(drain.seal_failures(), 1, "the drop is counted");
     assert!(drain.take_armed().is_none(), "a broken frame never arms");
 
     let next = ProcessToken::simple(43, 5, 1).to_bytes();
@@ -360,7 +360,7 @@ fn state_chunks_do_not_arm_and_corrupt_chunks_are_dropped() {
         0,
         "a frame whose seal fails is not a frame"
     );
-    assert_eq!(drain.crc_failures(), 1, "the drop is counted");
+    assert_eq!(drain.seal_failures(), 1, "the drop is counted");
     assert_eq!(drain.feed(&frames[1].to_bytes()), 1);
     assert_eq!(drain.feed(&frames[2].to_bytes()), 1);
 

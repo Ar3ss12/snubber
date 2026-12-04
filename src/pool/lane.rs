@@ -14,6 +14,7 @@ use crate::supervisor::{
 };
 
 use super::report::LaneSnapshot;
+use super::task::task_lane;
 use super::{PoolConfig, PoolError};
 
 /// How a reaped child is classified from ITS OWN drain.
@@ -46,9 +47,14 @@ pub struct PoolReap {
     pub exit_code: Option<i32>,
     /// Rescue classification.
     pub class: ReapClass,
-    /// The OLDEST un-settled token (`Some` only for [`ReapClass::Ambush`]); the
+    /// The OLDEST un-settled token (`Some` for [`ReapClass::Ambush`]); the
     /// APP runs the rollback, the crate only hands the bytes back. Further
     /// open transactions come from [`PoolLane::take_rescued_tokens`].
+    ///
+    /// `None` for an Ambush whose tokens were all REFUSED as foreign
+    /// (another lane's namespace): the hardware is still held, but this
+    /// supervisor must not release it — the bytes are in
+    /// [`PoolLane::take_refused_tokens`].
     pub token: Option<ProcessToken>,
     /// Last verified `StateDigest` offered by this child (handoff payload).
     pub state: Option<StateDigest>,
@@ -91,6 +97,13 @@ struct LaneState {
     /// Armed tokens that did NOT fit in [`PoolReap::token`] — the rest of
     /// the table, oldest first.
     rescued_tokens: Vec<ProcessToken>,
+    /// Armed tokens this lane REFUSED: they name another lane's resource
+    /// namespace. Kept, never executed — the app can read them
+    /// (`take_refused_tokens`) instead of losing them silently.
+    refused_tokens: Vec<ProcessToken>,
+    /// How many armed tokens this lane refused (see
+    /// `refused_tokens`).
+    foreign_tokens: u64,
     ambush: u64,
     escape: u64,
     stillborn: u64,
@@ -126,6 +139,8 @@ impl PoolLane {
                 reaps: 0,
                 rescued: 0,
                 rescued_tokens: Vec::new(),
+                refused_tokens: Vec::new(),
+                foreign_tokens: 0,
                 ambush: 0,
                 escape: 0,
                 stillborn: 0,
@@ -151,6 +166,36 @@ impl PoolLane {
     pub fn take_rescued_tokens(&self) -> Vec<ProcessToken> {
         let mut state = self.state();
         core::mem::take(&mut state.rescued_tokens)
+    }
+
+    /// Take the armed tokens this lane REFUSED (foreign namespace).
+    ///
+    /// A token whose task id names ANOTHER lane's resource namespace is
+    /// not this lane's to execute: the hardware it releases belongs to a
+    /// different lineage. The lane refuses it, counts it, and keeps the
+    /// bytes here — so the refusal is visible, not a silent loss.
+    ///
+    /// The rule is strict: the claim must equal the lane index, so a
+    /// legacy un-namespaced task id (which claims lane 0) belongs to
+    /// lane 0 alone. A multi-lane app namespaces its ids with
+    /// [`namespace_task`](crate::pool::namespace_task).
+    #[must_use]
+    pub fn take_refused_tokens(&self) -> Vec<ProcessToken> {
+        let mut state = self.state();
+        core::mem::take(&mut state.refused_tokens)
+    }
+
+    /// How many armed tokens this lane refused as foreign.
+    ///
+    /// Non-zero means a child emitted a token naming another lane's
+    /// namespace — a broken or hostile child, or a misconfigured app
+    /// that namespaces its task ids wrongly (a legacy un-namespaced id
+    /// claims lane 0, so a lane above 0 refuses it). It is telemetry,
+    /// not a failure: the refused token never armed anything this lane
+    /// owns.
+    #[must_use]
+    pub fn foreign_tokens(&self) -> u64 {
+        self.state().foreign_tokens
     }
 
     /// Lane index, stamped on every [`PoolReap`] and report row.
@@ -318,6 +363,31 @@ impl PoolLane {
         } else {
             drain.take_armed_all()
         };
+        // AUTHORIZATION: a token is executed by the lane it NAMES, and
+        // by no other. The hardware a rollback releases belongs to one
+        // lineage; a broken (or hijacked) child must not make this
+        // supervisor release another lane's. A refused token is COUNTED
+        // (`foreign_tokens`) and KEPT (`take_refused_tokens`), never
+        // dropped silently.
+        //
+        // The rule is strict: the claim must EQUAL the lane index. An
+        // un-namespaced legacy id claims lane 0 (the packing gives
+        // `task_lane` 0 for every id below 2^48), so it belongs to
+        // lane 0 — a multi-lane app must namespace its task ids
+        // (`namespace_task`), and a lane that refuses a token says so
+        // instead of executing it.
+        let own = u16::try_from(self.index).unwrap_or(u16::MAX);
+        let mut refused = Vec::new();
+        tokens.retain(|token| {
+            let claimed = task_lane(token.task);
+            if claimed == own {
+                true
+            } else {
+                refused.push(*token);
+                false
+            }
+        });
+        let foreign = refused.len() as u64;
         let token = if tokens.is_empty() {
             None
         } else {
@@ -326,7 +396,11 @@ impl PoolLane {
         let state_digest = drain.take_state();
         let class = if deadlock {
             ReapClass::Deadlocked
-        } else if token.is_some() {
+        } else if token.is_some() || foreign > 0 {
+            // An armed frame was left at death even when every token was
+            // REFUSED as foreign: the lane still holds hardware it could
+            // not release, so this is NOT a clean escape. The refused
+            // bytes travel in `take_refused_tokens`.
             ReapClass::Ambush
         } else if counters.commits > 0 {
             ReapClass::Escape
@@ -336,6 +410,8 @@ impl PoolLane {
 
         let mut state = self.state();
         state.rescued_tokens = tokens;
+        state.foreign_tokens = state.foreign_tokens.saturating_add(foreign);
+        state.refused_tokens.extend(refused);
         let decision = state.tracker.note_death(exit_code, now_ms);
         state.reaps = state.reaps.saturating_add(1);
         match class {

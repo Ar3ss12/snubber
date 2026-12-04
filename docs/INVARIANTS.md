@@ -555,6 +555,60 @@ exactly what the retired child published — no more.
 Verification: `cargo test --test rotation` (fake clock for the window, a
 real successor process re-exec for the stdin handoff).
 
+### Invariant 17: A Frame Is a Frame Only If Its Producer Is Known
+
+A CRC32 detects ACCIDENTS. It cannot detect a HOSTILE producer: the
+checksum is public, so anyone who can write into the token pipe
+recomputes it and writes a frame that verifies. A checksum is not an
+identity, and a supervisor that treats one as the other executes hardware
+on behalf of a stranger.
+
+- The crate therefore has TWO wires and never mixes them. The sealed wire
+  (`SNUB`, 44 B) carries a CRC32 in the payload tail; the
+  authenticated wire (`SNUK`, 48 B) carries an 8-byte SipHash-2-4 tag
+  under a 128-bit key. The magic alone says which body follows, so a frame
+  is never parsed under the wrong layout.
+- A keyed drain REFUSES a plain frame (`auth_failures()`) and a keyless drain
+  REFUSES an authenticated frame: a frame nobody can verify is not a frame.
+  The two failure kinds are counted apart — `seal_failures()` (the tag did
+  not verify) and `auth_failures()` (the wire did not match) — because
+  they are different faults: one is a forgery, the other is a
+  misconfiguration.
+- The tag comparison is CONSTANT TIME (`ct_eq`): a MAC must not leak how
+  many leading bytes matched.
+- The key is the APP's business. The crate never mints one (std has no
+  CSPRNG, and a homebrew PRNG is not a key); it provides the primitive
+  (`AuthKey`, `from_hex` / `write_hex`) and the honest limit: a key does
+  not help against a COMPROMISED producer, and it does not replace a
+  private channel.
+
+Verification: `cargo test --test wire_auth` (forged frame, wrong key, wrong
+wire, poisoned state digest), `cargo test --lib auth` (the reference
+SipHash vectors).
+
+### Invariant 18: A Lane Executes Only the Tokens It Names
+
+The hardware a rollback releases belongs to ONE lineage. A supervisor
+that executes a token naming another lane's resource releases somebody
+else's hardware — on the word of a child that may be broken, hijacked or
+simply misconfigured.
+
+- The namespace is the authorization: a task id packs `lane << 48 | local`,
+  and a token is executed by the lane its task NAMES — the claim must
+  equal the lane index. A legacy un-namespaced id claims lane 0 (the
+  packing gives `task_lane` 0 for every id below 2^48), so it belongs to
+  lane 0 alone; a multi-lane app namespaces its ids with
+  `namespace_task`.
+- A refused token is never executed, never dropped and never mixed into
+  the rescue table: it is COUNTED (`foreign_tokens()`) and KEPT
+  (`take_refused_tokens()`), so the app sees it and can decide.
+- A reap whose tokens were all refused stays an `Ambush`: the hardware is
+  still held, so the death is not a clean escape. The reap carries no
+  token in that case — the bytes travel in `take_refused_tokens()`.
+
+Verification: `cargo test --test supervisor_pool` (a foreign token, a mixed
+pipe, the legacy un-namespaced form).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

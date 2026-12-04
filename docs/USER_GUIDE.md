@@ -1083,8 +1083,9 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 
 1. **Generation Clock (`GenerationClock`):** The supervisor starts workers with `gen=N`. If the worker dies, the supervisor increments to `gen=N+1`. Any delayed zombie packets from the dead worker are cut off at the gate.
 2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a SEALED frame is a token: text that happens to carry the magic is dropped, never armed.
-3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`crc_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
+3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`seal_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
 4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a TABLE of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are BOTH rescued: `take_armed_all()` hands back every open transaction, oldest first.
+5. **Authorization:** a rescued token is executed by the lane it NAMES. A child that emits a token for another lineage's resource is REFUSED, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the AUTHENTICATED wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below.
 
 ### Single-Line Supervised Wire-Up:
 ```rust
@@ -1136,6 +1137,88 @@ frames to any `std::io::Write` (socket, UART bridge, buffer).
 `emit_if_supervised` is only a stdout wrapper over `write_to` plus the
 `SNUBBER_SUPERVISED` check. On bare metal there is no `Write`: use
 `to_bytes() -> [u8; 44]` and feed your own register/DMA/transport.
+
+### 4.4 The authenticated wire (keyed frames)
+
+The frame seal is a CRC32. It detects ACCIDENTS — a bit flip, a text line
+that happens to carry the magic. It does not AUTHENTICATE the producer:
+CRC32 is public, so anyone who can write into the token pipe recomputes
+it and forges a frame that verifies. When the channel is shared (a log
+stream, a file another process can write, a third party with access to
+the pipe), the seal is a checksum, not a promise.
+
+The crate therefore has a second wire with a KEYED tag:
+
+| Wire | Magic | Frame | Who may write a frame that verifies |
+|---|---|---|---|
+| sealed | `SNUB` | 44 B (40 B body + a CRC32 seal) | anyone who can write into the pipe |
+| authenticated | `SNUK` | 48 B (44 B body + an 8 B keyed tag) | only a holder of the key |
+
+`snubber::auth` holds the primitive: `AuthKey` (128 bits) and SipHash-2-4 under it
+(`sip_hash_2_4`, `SipHasher` for a streamed payload, `ct_eq` for the
+constant-time comparison). The crate never MINTS a key: std has no CSPRNG
+and a homebrew PRNG is not a key. The app mints one with the OS
+(getrandom, BCryptGenRandom, /dev/urandom) and hands the same 16 bytes to
+both ends. `AuthKey::from_hex` / `write_hex` carry it as 32 hex digits — the
+provisioning path (an env var, a mode-0600 file, the OS key store). The
+key's `Debug` prints a fingerprint, never the bytes.
+
+Worker side (sign) and supervisor side (verify):
+
+```rust
+use snubber::{AuthKey, PipeDrain, ProcessToken};
+
+// The app minted this with the OS CSPRNG; both ends read the same 32 hex
+// digits from the provisioning path.
+let key = AuthKey::from_hex(&std::env::var("SNUBBER_KEY")?).expect("32 hex digits");
+
+// Worker: sign the frame instead of writing the plain one.
+ProcessToken::simple(task_id, OP_HARDWARE_RELEASE, tag)
+    .write_to_authenticated(&mut stdout, &key)?;
+
+// Supervisor: demand the signed wire.
+let drain = PipeDrain::spawn_with_key(child.stdout.take().unwrap(), key);
+```
+
+The two ends must agree on the wire, and the counters say so when they do
+not:
+
+| Counter | Meaning |
+|---|---|
+| `seal_failures()` | a frame arrived whose tag did not verify (a forgery or a corruption) |
+| `auth_failures()` | a frame arrived on the WRONG wire (a plain frame on a keyed drain, or an authenticated frame on a keyless one) |
+
+A keyed drain REFUSES a plain CRC frame on purpose: its checksum is
+public, so accepting it would hand the attacker back the exact hole the
+key closed.
+
+**Files on disk are the same problem.** A state file (`app.snub`, an
+`SNBK` snapshot, any app-side checkpoint) that only carries a CRC
+can be edited by anyone who can write the file — the CRC is public. MAC it
+with the same primitive and keep the key OUTSIDE the file:
+
+```rust
+use snubber::AuthKey;
+
+// Read the file, tag it, compare in constant time — the key never sits
+// in the file it protects.
+let key = load_key_from_the_os();          // NOT from the state file
+let mut hasher = key.hasher();             // a streamed file, no big buffer
+hasher.update(&file_bytes);
+let mut want = [0u8; 8];
+want.copy_from_slice(&stored_tag);
+if !key.verify(&file_bytes, &want) {
+    return Err("the state file was edited");
+}
+```
+
+**What a key does NOT buy.** It does not help against a COMPROMISED
+producer: that producer knows the key and signs its own frames. It does
+not help if the attacker can read the key. It does not replace transport
+separation — a private channel is still the cleanest answer, and the
+authenticated wire is what you use when the channel cannot be private.
+Give the child its own pipe (its stdout carries the protocol, its logs go
+to stderr) when you can; sign the frames when you cannot.
 
 ### Out-of-Process Hard Termination Harness (10,000 OS Kills):
 The architecture has been verified against **10,000 real Windows `TerminateProcess` executions** without a single pipe deadlock or lost token. Every reap is classified: **true ambush** (an armed token was still pending at death), **clean escape** (at least one commit was observed) or **stillborn** (no commit and no armed token, typically a kill during process startup). The three counters sum to `reaped` on every run.
@@ -1534,6 +1617,17 @@ files; the crate owns the classification, the per-lane restart math and
 the aggregated `PoolReport` (ASCII card + totals). Task ids can be
 namespaced (`task = lane << 48 | local`) so a rescued token names its
 lineage: `namespace_task`, `task_lane`, `task_local`, `MAX_LANES = 2^16`.
+
+**A lane executes only the tokens it NAMES.** The namespace is not
+decoration — it is the authorization. A child that emits a token for
+another lineage's resource (a broken child, a hijacked child, a
+misconfigured app) must not make this supervisor release hardware it does
+not own: such a token is REFUSED, counted (`lane.foreign_tokens()`) and
+kept (`lane.take_refused_tokens()`), and the reap stays an
+`Ambush` because the hardware is still held. The rule is strict: the
+claim must equal the lane index, so a legacy un-namespaced id (which
+claims lane 0) belongs to lane 0 — a multi-lane app MUST namespace its
+ids, and a lane that refuses a token says so instead of executing it.
 
 A thread blocked in `child.wait()` sees only its own lane, so one app-side
 monitor calls `pool.expired_lanes(lease_ms) -> Vec<(lane, idle_ms)>` on a
@@ -2210,6 +2304,10 @@ never disagree with the chapter map above.
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |
 | `PipeDrain` + `ProcessToken` | 4 / std | 44-byte stream | Hardware rollback across process death (`kill -9`) |
+| `AuthKey` / `sip_hash_2_4` / `SipHasher` / `ct_eq` | 4 / core | 16 B key + 8 B tag, no allocation | Keyed authentication for a channel that is NOT private: SipHash-2-4 under a 128-bit key the APP mints with the OS CSPRNG (the crate never mints one); `ct_eq` compares tags in constant time; `from_hex` / `write_hex` carry the key as 32 hex digits |
+| `PipeDrain::manual_with_key` / `spawn_with_key` / `drain_sync_with_key` | 4 / std | one key per drain | The AUTHENTICATED wire (`SNUK`, 48 B): a frame is a token only if its keyed tag verifies. A plain CRC frame on a keyed drain is REFUSED (`auth_failures()`) — its checksum is public — and an authenticated frame on a keyless drain is refused too (`seal_failures()` counts a tag that did not verify) |
+| `ProcessToken::to_bytes_authenticated` / `write_to_authenticated` | 4 / core / std | 48-byte frame, 8 B tag | Sign a frame instead of writing the plain one; the tag covers task + opcode + payload data, the comparison is constant time, and the same primitive MACs a state file on disk |
+| `PoolLane::take_refused_tokens` / `foreign_tokens` | 4 / std | one lane lock each | Authorization: a token naming ANOTHER lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware; a multi-lane app namespaces its ids with `namespace_task` |
 | `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
 | `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |

@@ -852,3 +852,110 @@ fn reaper_without_successor_still_stamps_last_telemetry() {
     assert_eq!(snap.last_class, Some(ReapClass::Deadlocked));
     assert_eq!(snap.last_exit, Some(3));
 }
+
+/// AUTHORIZATION: a token is executed by the lane it NAMES. A child that
+/// emits a token for another lineage's resource must not make this
+/// supervisor release that hardware — the token is refused, counted and
+/// kept, and the reap stays an AMBUSH because the hardware is still held.
+#[test]
+fn a_token_naming_another_lane_is_refused() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+    let foreign = namespace_task(5, 7);
+
+    lane.attach(3_001, armed(foreign)).expect("attach lane 1");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+
+    assert!(
+        reap.token.is_none(),
+        "a token naming another lane must not be executed here"
+    );
+    assert_eq!(
+        reap.class,
+        ReapClass::Ambush,
+        "the hardware is still held, so this is not a clean escape"
+    );
+    assert_eq!(lane.foreign_tokens(), 1, "the refusal is counted");
+    let refused = lane.take_refused_tokens();
+    assert_eq!(refused.len(), 1, "and the bytes are kept, not dropped");
+    assert_eq!(refused[0].task, foreign);
+    assert!(
+        lane.take_rescued_tokens().is_empty(),
+        "a refused token never enters the rescue table"
+    );
+}
+
+/// The other half of the law: a lane DOES rescue the tokens it owns.
+#[test]
+fn a_lane_rescues_only_its_own_tokens() {
+    let pool = WorkerPool::new(PoolConfig::new(3)).expect("three lanes");
+    let lane = pool.lane(2).expect("lane 2");
+    let own = namespace_task(2, 11);
+
+    lane.attach(3_002, armed(own)).expect("attach lane 2");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 2");
+
+    assert_eq!(reap.class, ReapClass::Ambush);
+    assert_eq!(reap.token.map(|token| token.task), Some(own));
+    assert_eq!(lane.foreign_tokens(), 0, "nothing was refused");
+    assert!(lane.take_refused_tokens().is_empty());
+}
+
+/// The legacy form: an un-namespaced task id claims lane 0 (the packing
+/// gives `task_lane` 0 for every id below 2^48). It belongs to lane 0 —
+/// a lane above 0 refuses it, loudly, instead of executing another
+/// lineage's transaction.
+#[test]
+fn an_un_namespaced_task_id_belongs_to_lane_zero() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane_zero = pool.lane(0).expect("lane 0");
+    let lane_one = pool.lane(1).expect("lane 1");
+
+    lane_zero.attach(4_001, armed(7)).expect("attach lane 0");
+    let reap_zero = lane_zero.note_death(None, 1_000).expect("reap lane 0");
+    assert_eq!(
+        reap_zero.token.map(|token| token.task),
+        Some(7),
+        "lane 0 owns the un-namespaced form"
+    );
+
+    lane_one.attach(4_002, armed(7)).expect("attach lane 1");
+    let reap_one = lane_one.note_death(None, 1_000).expect("reap lane 1");
+    assert!(
+        reap_one.token.is_none(),
+        "lane 1 must not execute a token that claims lane 0"
+    );
+    assert_eq!(lane_one.foreign_tokens(), 1);
+}
+
+/// A mixed pipe: the lane keeps its own token and refuses the foreign
+/// one. The rescue table holds ONLY the lane's own bytes.
+#[test]
+fn a_mixed_pipe_rescues_the_own_token_and_refuses_the_foreign_one() {
+    let pool = WorkerPool::new(PoolConfig::new(2)).expect("two lanes");
+    let lane = pool.lane(1).expect("lane 1");
+    let own = namespace_task(1, 3);
+    let foreign = namespace_task(4, 3);
+
+    let drain = drain_of(&[
+        ProcessToken::simple(own, 9, 1),
+        ProcessToken::simple(foreign, 9, 2),
+    ]);
+    lane.attach(5_001, drain).expect("attach lane 1");
+    let reap = lane.note_death(None, 1_000).expect("reap lane 1");
+
+    assert_eq!(reap.class, ReapClass::Ambush);
+    assert_eq!(
+        reap.token.map(|token| token.task),
+        Some(own),
+        "the oldest OWN token rides in the reap"
+    );
+    assert_eq!(lane.foreign_tokens(), 1);
+    let refused = lane.take_refused_tokens();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].task, foreign, "the foreign bytes are kept aside");
+    assert!(
+        lane.take_rescued_tokens().is_empty(),
+        "the rescue table holds nothing foreign"
+    );
+}

@@ -14,9 +14,18 @@
 //! INTEGRITY: the last four payload bytes carry the frame SEAL — a CRC32
 //! over the body up to that field. The scanner verifies the seal and
 //! DROPS a frame whose seal does not match, counting it
-//! ([`SnubScanner::crc_failures`]). Without the seal, a plain log line
+//! ([`SnubScanner::seal_failures`]). Without the seal, a plain log line
 //! (or a 512 B snapshot frame) sharing the pipe could arm a garbage
 //! emergency token; with it, only a real frame survives.
+//!
+//! AUTHENTICATION: a CRC detects ACCIDENTS, not a hostile producer — CRC32
+//! is public, so anyone who can write into the pipe recomputes it. The
+//! AUTHENTICATED wire (`SNUK`, [`TOKEN_MAGIC_AUTH`]) carries a keyed
+//! 8-byte tag instead: a producer without the key cannot write a frame
+//! that verifies. Two magics, two frame lengths — the magic alone says
+//! which body follows.
+
+use crate::auth::AuthKey;
 
 /// Payload bytes carried by one [`ProcessToken`] frame.
 ///
@@ -36,6 +45,26 @@ pub const TOKEN_DATA_LEN: usize = 24;
 /// Offset of the frame seal inside the payload (== [`TOKEN_DATA_LEN`]).
 pub const TOKEN_CRC_OFFSET: usize = TOKEN_DATA_LEN;
 
+/// Magic of the AUTHENTICATED token frame (`SNUK`).
+///
+/// A second magic, not a flag: the authenticated frame is 48 B (the body
+/// plus an 8-byte keyed tag) and the sealed frame is 44 B, so the magic
+/// alone tells the scanner which body follows. Use this wire when the
+/// channel is NOT isolated — a shared log pipe, an untrusted file, a third
+/// party that can write into the stream.
+pub const TOKEN_MAGIC_AUTH: [u8; 4] = *b"SNUK";
+
+/// Wire size of the authenticated frame: magic (4) + task (8) + opcode (4)
+/// + payload data (24) + keyed tag (8).
+pub const TOKEN_FRAME_AUTH_LEN: usize = 48;
+
+/// Body bytes that follow the magic on the AUTHENTICATED wire: task (8) +
+/// opcode (4) + payload data (24) + keyed tag (8).
+///
+/// The sealed wire carries 40 body bytes after its magic; the
+/// authenticated wire carries 44. The magic alone says which.
+pub const TOKEN_BODY_AUTH_LEN: usize = TOKEN_FRAME_AUTH_LEN - 4;
+
 /// One token body: payload plus `task`/`opcode` fields, bytes.
 pub const TOKEN_BODY_LEN: usize = core::mem::size_of::<ProcessToken>();
 
@@ -51,6 +80,14 @@ const _: () = assert!(TOKEN_BODY_LEN == 40, "token body is a 40 B format contrac
 const _: () = assert!(
     TOKEN_DATA_LEN + 4 == TOKEN_PAYLOAD_LEN,
     "the payload is app data + a 4 B seal"
+);
+const _: () = assert!(
+    TOKEN_FRAME_AUTH_LEN == 4 + 12 + TOKEN_DATA_LEN + 8,
+    "CRITICAL: the authenticated frame is magic + body + an 8 B keyed tag"
+);
+const _: () = assert!(
+    TOKEN_BODY_AUTH_LEN == 12 + TOKEN_DATA_LEN + 8,
+    "CRITICAL: the authenticated BODY is task + opcode + data + an 8 B tag"
 );
 
 /// Last-armed 40-byte token: `[task u64 | opcode u32 | payload [u8;28]]`.
@@ -253,6 +290,66 @@ impl ProcessToken {
         out
     }
 
+    /// Serialize to the 48-byte AUTHENTICATED wire frame: the `SNUK`
+    /// magic, the same body, and an 8-byte SipHash-2-4 tag over it.
+    ///
+    /// A frame whose tag does not verify is not a token: a producer that
+    /// does not hold the key cannot write one. Use this wire when the
+    /// channel is not isolated (a shared log pipe, an untrusted file, a
+    /// third party that can write into the stream).
+    ///
+    /// The tag covers the body (task + opcode + payload data) — the magic
+    /// is a constant and adds nothing.
+    #[inline]
+    #[must_use]
+    pub fn to_bytes_authenticated(self, key: &AuthKey) -> [u8; TOKEN_FRAME_AUTH_LEN] {
+        let mut out = [0u8; TOKEN_FRAME_AUTH_LEN];
+        out[0..4].copy_from_slice(&TOKEN_MAGIC_AUTH);
+        out[4..12].copy_from_slice(&self.task.to_le_bytes());
+        out[12..16].copy_from_slice(&self.opcode.to_le_bytes());
+        out[16..40].copy_from_slice(&self.payload[..TOKEN_DATA_LEN]);
+        let tag = key.tag(&out[4..40]);
+        out[40..48].copy_from_slice(&tag);
+        out
+    }
+
+    /// True when the 48-byte authenticated frame carries a matching tag.
+    ///
+    /// The comparison is CONSTANT TIME: a MAC must not leak how many
+    /// leading bytes matched.
+    #[inline]
+    #[must_use]
+    pub fn authenticated_tag_ok(raw: &[u8; TOKEN_FRAME_AUTH_LEN], key: &AuthKey) -> bool {
+        let mut want = [0u8; 8];
+        want.copy_from_slice(&raw[40..48]);
+        crate::auth::ct_eq(&key.tag(&raw[4..40]), &want)
+    }
+
+    /// Parse an authenticated frame AND verify its tag.
+    ///
+    /// `None` when the tag does not match: the bytes are not a token.
+    #[inline]
+    #[must_use]
+    pub fn from_authenticated_bytes(
+        raw: &[u8; TOKEN_FRAME_AUTH_LEN],
+        key: &AuthKey,
+    ) -> Option<Self> {
+        if !Self::authenticated_tag_ok(raw, key) {
+            return None;
+        }
+        let mut task = [0u8; 8];
+        let mut opcode = [0u8; 4];
+        let mut payload = [0u8; TOKEN_PAYLOAD_LEN];
+        task.copy_from_slice(&raw[4..12]);
+        opcode.copy_from_slice(&raw[12..16]);
+        payload[..TOKEN_DATA_LEN].copy_from_slice(&raw[16..40]);
+        Some(Self {
+            task: u64::from_le_bytes(task),
+            opcode: u32::from_le_bytes(opcode),
+            payload,
+        })
+    }
+
     /// Parse 40 body wire bytes (excluding the 4-byte magic).
     ///
     /// Does NOT verify the seal: this is the raw parser. Use
@@ -299,25 +396,43 @@ impl ProcessToken {
 ///
 /// No alloc, no clock, no locks — the pure parse core behind
 /// [`crate::supervisor::PipeDrain`]. Feed raw bytes from any source
-/// (UART/DMA buffer, socket, pipe); every complete 44 B frame whose SEAL
+/// (UART/DMA buffer, socket, pipe); every complete frame whose seal
 /// verifies is delivered through `on_token`, garbage between frames is
 /// skipped, and a torn partial frame stays buffered until its continuation
 /// arrives (or is dropped by [`SnubScanner::reset`]).
 ///
+/// Two wires, two magics: the SEALED wire ([`TOKEN_MAGIC`], a 40 B body
+/// with a CRC32 seal) and the AUTHENTICATED wire ([`TOKEN_MAGIC_AUTH`], a
+/// 44 B body with an 8-byte keyed tag). The magic alone says which body
+/// follows.
+///
 /// A frame whose seal does NOT verify is dropped and counted
-/// ([`SnubScanner::crc_failures`]): text that happens to carry the magic
+/// ([`SnubScanner::seal_failures`]): text that happens to carry the magic
 /// is not a token. A frame with a ZERO seal field is a legacy frame from an
 /// older child: it is accepted and counted separately
-/// ([`SnubScanner::legacy_frames`]).
+/// ([`SnubScanner::legacy_frames`]). A frame on the WRONG wire for this
+/// scanner is dropped and counted apart ([`SnubScanner::auth_failures`]).
 #[derive(Debug)]
 pub struct SnubScanner {
     window: [u8; 4],
-    body: [u8; 40],
+    body: [u8; TOKEN_BODY_AUTH_LEN],
     body_len: usize,
+    /// Body length the current magic announced: 40 B (sealed wire) or
+    /// 44 B (authenticated wire). The magic alone decides it.
+    body_target: usize,
     in_body: bool,
-    crc_failures: u64,
+    /// Frames dropped because their SEAL did not verify (a CRC mismatch
+    /// on the CRC wire, a keyed-tag mismatch on the authenticated wire).
+    seal_failures: u64,
+    /// Frames dropped because they arrived on the WRONG WIRE for this
+    /// scanner: an authenticated frame with no key configured, or a plain
+    /// frame on a scanner that demands authentication.
+    auth_failures: u64,
     legacy_frames: u64,
     mode: WireMode,
+    /// The key for the AUTHENTICATED wire. Without it an authenticated
+    /// frame is dropped: a frame nobody can verify is not a frame.
+    key: Option<AuthKey>,
 }
 
 /// Which wire the producer speaks — learned from the FIRST frame.
@@ -342,12 +457,38 @@ impl Default for SnubScanner {
     fn default() -> Self {
         Self {
             window: [0u8; 4],
-            body: [0u8; 40],
+            body: [0u8; TOKEN_BODY_AUTH_LEN],
             body_len: 0,
+            body_target: TOKEN_BODY_LEN,
             in_body: false,
-            crc_failures: 0,
+            seal_failures: 0,
+            auth_failures: 0,
             legacy_frames: 0,
             mode: WireMode::Unknown,
+            key: None,
+        }
+    }
+}
+
+impl SnubScanner {
+    /// A scanner that DEMANDS the AUTHENTICATED wire.
+    ///
+    /// With a key, ONLY an authenticated frame (the `SNUK` magic) is a
+    /// frame: its keyed tag must verify, or it is dropped and counted.
+    /// A plain CRC-sealed frame is refused too — its CRC is public, so
+    /// accepting it would hand the attacker back the exact hole the key
+    /// closed. A keyed scanner and a keyed producer are ONE contract:
+    /// the producer signs (`ProcessToken::to_bytes_authenticated`), the
+    /// scanner verifies.
+    ///
+    /// Without a key the scanner speaks the plain wire, and an
+    /// authenticated frame is dropped: a frame nobody can verify is not a
+    /// frame.
+    #[must_use]
+    pub fn with_key(key: AuthKey) -> Self {
+        Self {
+            key: Some(key),
+            ..Self::default()
         }
     }
 }
@@ -360,43 +501,89 @@ impl SnubScanner {
         let mut frames = 0;
         while !chunk.is_empty() {
             if self.in_body {
-                let take = (40 - self.body_len).min(chunk.len());
+                let take = (self.body_target - self.body_len).min(chunk.len());
                 self.body[self.body_len..self.body_len + take].copy_from_slice(&chunk[..take]);
                 self.body_len += take;
                 chunk = &chunk[take..];
-                if self.body_len == 40 {
+                if self.body_len == self.body_target {
                     let body = self.body;
+                    let target = self.body_target;
                     // Reset BEFORE delivering: a panicking `on_token` caught
-                    // upstream must not leave `body_len == 40`, or the next
-                    // push re-enters this branch with `take == 0` and
+                    // upstream must not leave `body_len == target`, or the
+                    // next push re-enters this branch with `take == 0` and
                     // delivers the same frame twice.
                     self.reset();
-                    let want = u32::from_le_bytes([body[36], body[37], body[38], body[39]]);
-                    if want == 0 {
-                        // A zero seal marks a LEGACY frame (an older child
-                        // that predates the seal). It is accepted only
-                        // while the stream speaks the legacy wire: once a
-                        // sealed frame proved the producer is current, a
-                        // zero-seal frame is garbage (a snapshot frame
-                        // sharing the pipe, say) and is dropped.
-                        match self.mode {
-                            WireMode::Sealed => {
-                                self.crc_failures = self.crc_failures.saturating_add(1);
-                                continue;
+                    let token: Option<ProcessToken> = if target == TOKEN_BODY_AUTH_LEN {
+                        // The AUTHENTICATED wire: the keyed tag decides.
+                        // No key (or a wrong tag) means the frame is not a
+                        // token — dropped and counted, never armed.
+                        // The body arrives WITHOUT the magic, so the frame
+                        // is reassembled here before the tag is checked.
+                        let mut raw = [0u8; TOKEN_FRAME_AUTH_LEN];
+                        raw[0..4].copy_from_slice(&TOKEN_MAGIC_AUTH);
+                        raw[4..].copy_from_slice(&body[..TOKEN_BODY_AUTH_LEN]);
+                        match self.key {
+                            Some(key) if ProcessToken::authenticated_tag_ok(&raw, &key) => {
+                                // The stream speaks a CURRENT wire: a later
+                                // zero-seal frame is garbage, not legacy.
+                                self.mode = WireMode::Sealed;
+                                ProcessToken::from_authenticated_bytes(&raw, &key)
                             }
-                            WireMode::Unknown => self.mode = WireMode::Legacy,
-                            WireMode::Legacy => {}
+                            Some(_) => {
+                                // The key is present and the tag does not
+                                // match: a FORGERY, not a corruption.
+                                self.seal_failures = self.seal_failures.saturating_add(1);
+                                None
+                            }
+                            None => {
+                                // No key: nobody can verify this frame.
+                                self.auth_failures = self.auth_failures.saturating_add(1);
+                                None
+                            }
                         }
-                        self.legacy_frames = self.legacy_frames.saturating_add(1);
-                    } else if !ProcessToken::body_seal_ok(&body) {
-                        // Not a token: a log line, a snapshot frame, or
-                        // corruption. Dropped and counted — never armed.
-                        self.crc_failures = self.crc_failures.saturating_add(1);
+                    } else if self.key.is_some() {
+                        // A PLAIN frame on a scanner that demands
+                        // authentication: the CRC is public, so this frame
+                        // could have been written by anyone. Refused, and
+                        // counted separately — the app must know that its
+                        // producer speaks the wrong wire.
+                        self.auth_failures = self.auth_failures.saturating_add(1);
                         continue;
-                    } else if self.mode == WireMode::Unknown {
-                        self.mode = WireMode::Sealed;
-                    }
-                    let token = ProcessToken::from_body_bytes(&body);
+                    } else {
+                        // The SEALED wire: the CRC seal decides.
+                        let mut raw40 = [0u8; TOKEN_BODY_LEN];
+                        raw40.copy_from_slice(&body[..TOKEN_BODY_LEN]);
+                        let want = u32::from_le_bytes([raw40[36], raw40[37], raw40[38], raw40[39]]);
+                        if want == 0 {
+                            // A zero seal marks a LEGACY frame (an older child
+                            // that predates the seal). It is accepted only
+                            // while the stream speaks the legacy wire: once a
+                            // sealed frame proved the producer is current, a
+                            // zero-seal frame is garbage (a snapshot frame
+                            // sharing the pipe, say) and is dropped.
+                            match self.mode {
+                                WireMode::Sealed => {
+                                    self.seal_failures = self.seal_failures.saturating_add(1);
+                                    continue;
+                                }
+                                WireMode::Unknown => self.mode = WireMode::Legacy,
+                                WireMode::Legacy => {}
+                            }
+                            self.legacy_frames = self.legacy_frames.saturating_add(1);
+                        } else if !ProcessToken::body_seal_ok(&raw40) {
+                            // Not a token: a log line, a snapshot frame, or
+                            // corruption. Dropped and counted — never armed.
+                            self.seal_failures = self.seal_failures.saturating_add(1);
+                            continue;
+                        } else if self.mode == WireMode::Unknown {
+                            self.mode = WireMode::Sealed;
+                        }
+                        Some(ProcessToken::from_body_bytes(&raw40))
+                    };
+                    let token = match token {
+                        Some(token) => token,
+                        None => continue,
+                    };
                     frames += 1;
                     on_token(token);
                 }
@@ -408,6 +595,11 @@ impl SnubScanner {
                 chunk = &chunk[1..];
                 if self.window == TOKEN_MAGIC {
                     self.in_body = true;
+                    self.body_target = TOKEN_BODY_LEN;
+                    self.body_len = 0;
+                } else if self.window == TOKEN_MAGIC_AUTH {
+                    self.in_body = true;
+                    self.body_target = TOKEN_BODY_AUTH_LEN;
                     self.body_len = 0;
                 }
             }
@@ -415,16 +607,31 @@ impl SnubScanner {
         frames
     }
 
-    /// Frames dropped because the seal did not verify.
+    /// Frames dropped because their seal did not verify.
     ///
     /// A non-zero count on a healthy worker means something wrote
     /// non-token bytes into the token pipe (a log line carrying the magic,
-    /// a snapshot frame, a partial write). It is telemetry, not a failure:
-    /// the dropped frame never armed anything.
+    /// a snapshot frame, a partial write) or a frame arrived whose keyed
+    /// tag did not match. It is telemetry, not a failure: the dropped
+    /// frame never armed anything.
     #[inline]
     #[must_use]
-    pub fn crc_failures(&self) -> u64 {
-        self.crc_failures
+    pub fn seal_failures(&self) -> u64 {
+        self.seal_failures
+    }
+
+    /// Frames dropped because they arrived on the WRONG WIRE.
+    ///
+    /// A keyed scanner counts every plain CRC frame here: its producer
+    /// speaks the unauthenticated wire, so the key is not doing its job.
+    /// A keyless scanner counts every authenticated frame here: nobody
+    /// could verify it. Either way the frame never armed anything — the
+    /// counter says the WIRES disagree, which is a configuration fault
+    /// the app can see and fix.
+    #[inline]
+    #[must_use]
+    pub fn auth_failures(&self) -> u64 {
+        self.auth_failures
     }
 
     /// Legacy (zero-seal) frames accepted for backward compatibility.
@@ -440,7 +647,7 @@ impl SnubScanner {
     /// Drop any partial frame and re-arm the magic scan.
     pub fn reset(&mut self) {
         self.window = [0u8; 4];
-        self.body = [0u8; 40];
+        self.body = [0u8; TOKEN_BODY_AUTH_LEN];
         self.body_len = 0;
         self.in_body = false;
     }

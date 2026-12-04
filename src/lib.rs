@@ -177,6 +177,8 @@ pub mod clock;
 
 pub mod drain;
 
+pub mod auth;
+
 pub mod isr;
 
 pub mod policy;
@@ -274,9 +276,12 @@ pub use rank::{RankedEntry, RankedNode, RankedSet, RankedSetError};
 pub use tape::{FlightTape, TapeEntry};
 
 pub use drain::{
-    ProcessToken, SnubScanner, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_LEN,
-    TOKEN_CRC_OFFSET, TOKEN_DATA_LEN, TOKEN_MAGIC, TOKEN_PAYLOAD_LEN,
+    ProcessToken, SnubScanner, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_AUTH_LEN,
+    TOKEN_BODY_LEN, TOKEN_CRC_OFFSET, TOKEN_DATA_LEN, TOKEN_FRAME_AUTH_LEN, TOKEN_MAGIC,
+    TOKEN_MAGIC_AUTH, TOKEN_PAYLOAD_LEN,
 };
+
+pub use auth::{ct_eq, sip_hash_2_4, AuthKey, SipHasher};
 
 pub use memory::{
     rate_kb_sec, LeakClassification, MemoryReport, MemoryTrend, MemoryVerdict, MemoryWatch,

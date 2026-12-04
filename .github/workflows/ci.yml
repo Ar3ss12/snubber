@@ -473,6 +473,11 @@ jobs:
           # forged-frame or lost-rescue regression passes every gate.
           cargo miri test --locked --test wire_seal
           cargo miri test --locked --test drain_feed
+          # The AUTHENTICATED wire is hand-written byte logic: SipHash-2-4,
+          # the 48 B frame assembly and the constant-time tag comparison.
+          # A frame that verifies when it must not is the whole failure
+          # mode, so it must run under Miri.
+          cargo miri test --locked --test wire_auth
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
