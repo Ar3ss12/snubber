@@ -718,7 +718,8 @@ its conduit, does not silently drop the request.
 The node never forces (R5): who never checkpoints `check_directive()`
 is its own enemy — the request waits until the worker yields itself.
 Diagnostics: `node.preempt_requested()`, `node.preempt_policy()`,
-`node.lane_in_flight()`,
+`node.lane_in_flight()`, `node.in_flight()` (the live occupancy: armed
+guards plus outstanding reservations),
 `stats().preempted` / `shed_preempted()` (own column, operational shedding, never
 trips the breaker, never counted in `admission_total`).
 
@@ -773,30 +774,42 @@ into any `core::fmt::Write`.
 
 ---
 
-### One node is ONE lock (scale by sharding, not by hoping)
+### One node, ONE lock for the books — and a lock-free admission
 
-A `SnubberNode` is one mutex around one set of books. One admission takes
-it once; the settle takes it again. That is cheap while the cache line
-stays in one core's L1, and it stops being cheap the moment several
-cores want the same line.
+The admission fast path does not take the node mutex. It claims its slot
+with ONE compare-exchange on a packed admission word — the live slot
+count and the breaker position share one `AtomicU64` — and the fast path
+never touches the mutex at all.
+
+The slow path, and the settle, still take it. The books, the fault
+telemetry, the waiter queue, the token bucket and the wire-epoch gate all
+live behind that one mutex, and a settle books the outcome in the same
+lock that releases the slot.
+
+**Where the fast path applies.** Minted coordinates (`enter_auto`,
+`enter_async_auto`, the `auto` family), no rate limiter, no overbooking
+policy, breaker Closed, room in the bulkhead. Everything else — a wire
+epoch, a rate limit, `EvictOldest`, a full bulkhead, an open breaker —
+falls through to the locked pipeline, which owns the refusal and its
+telemetry. The fast path never books a fault: it either admits or steps
+aside.
+
+**One book, not two.** The live count, the priority histogram and the
+breaker position live in ONE atomic word; the mutex keeps no second copy.
+Two counters that must agree, and a settle that updates one of them, is
+how a bulkhead starts lying about its depth.
 
 Measured by the crate's own bench (release, Criterion): the uncontended
 row and the 6-thread contended row are both in
 [BENCHMARKS.md](../BENCHMARKS.md) — the guide quotes no latency figure of
-its own. Read them side by side: the contended row is an ORDER OF
-MAGNITUDE slower per operation than the uncontended one, and the whole
-delta is the node's mutex.
+its own. What the contended row still pays is not the ADMISSION (that is
+lock-free now) but the SETTLE, which books the outcome under the mutex,
+and the shared ceiling.
 
-That is physics, not a bug: the admission writes `in_flight` and the
-breaker, so every core's write invalidates the other cores' copy of that
-line (MESI), the line ping-pongs between cores (tens to hundreds of
-nanoseconds per transfer, worse across CCDs and sockets), and the waiters
-fall into the OS futex queue — a lock convoy. The bulkhead never even
-gets to do its job: the ceiling is not the bottleneck, the LOCK is. Six
-threads sharing one node deliver far LESS than one thread on its own
-node: the convoy turns a parallel workload into a queue.
-
-**The law: shard the node. One node per worker, per DB shard, per driver.**
+**The law still stands: shard the node. One node per worker, per DB
+shard, per driver.** The fast path took the admission out of the lock
+convoy; it did not make the ceiling global — the ceiling you configure is
+a ceiling PER NODE.
 
 ```rust
 // WRONG: one lock for the whole server.
@@ -817,13 +830,11 @@ let shards: Vec<SnubberNode> = (0..shard_count)
 shard and the snapshot says WHICH shard died (the node NAME rides the
 frame).
 
-**What the crate does not do:** the admission is not lock-free and does
-not pretend to be. A CAS-only fast path for `in_flight` would mean a
-second source of truth for the books (the mutex's `in_flight` and an
-atomic mirror), and every settle would have to reconcile the two — a
-redesign of the node's core, not a patch. Until that exists, the ceiling
-you configure is a ceiling PER NODE: make the node small enough to be a
-shard.
+**What is still not lock-free:** the SETTLE. The fast path owns the
+admission; the books — the outcome, the fault telemetry, the waiter
+queue, the token bucket — are still settled under the node mutex, and
+that mutex is one per node. The ceiling you configure is therefore a
+ceiling PER NODE: make the node small enough to be a shard.
 
 
 ---
@@ -2542,11 +2553,12 @@ never disagree with the chapter map above.
 | `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
 | `node_passthrough_enter` | 2 / std canary | lock-free count + unstamped dummy guard | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough_scoped` | 2 / std canary | same transit as passthrough enter | Same transit through `scoped()` — work runs, books stay clean |
-| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | MESI cache-line bouncing on the node mutex: ONE node is ONE lock. Six threads on one shared node deliver an ORDER OF MAGNITUDE less than one thread on its own node — shard the node (see "One node is ONE lock") |
+| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | Lock-free admission on a packed atomic word: the claim is ONE compare-exchange and the mutex is never taken on the way in. What the contended row still pays is the SETTLE (the outcome is booked under the lock) and the shared ceiling — shard the node (see "One node, ONE lock for the books") |
 | `contended_node_scoped_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | Full transactional cycle under contention (entry + work + auto-commit) |
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |
 | `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency; the freed slot is a RESERVATION that moves with the woken waiter, so the queue is FIFO-fair and a queued task is never refused after it was woken |
+| `node.in_flight()` | 2 / std | one atomic load | The live occupancy: armed guards plus outstanding reservations, read LOCK-FREE (no ledger lock) — the depth gauge beside `node.lane_in_flight()` |
 | `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The SYNC backpressure GAUGE, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs); `0` disables the gauge. The async waiter queue has its own ceiling (`queue_capacity`), so the two never share a number by accident |
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |

@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 * One crate, five layers — each is a chapter in the
   [User Guide](docs/USER_GUIDE.md), and each keeps its own contract:
   * **Layer 1: Core RAII Guard:** Rollback is structural: an admitted guard reverts unless it is committed. Stack rollback, `EpochGate`, `Protected`, `SafeLockExt` and the universal ergonomics (`scoped`, `scoped_checked`, `snub_check!`).
-  * **Layer 2: Concurrency Bulkhead:** Admission is capped; the breaker fails fast instead of queueing. `SnubberNode`, presets, token buckets, sliding-window breakers, priority preemption (`PreemptPolicy`: `BackgroundOnly` by default, opt-in `StrictSenior`), `passthrough` canary transit, external memory limits and opt-in execution profiles.
+  * **Layer 2: Concurrency Bulkhead:** Admission is capped; the breaker fails fast instead of queueing. The fast path claims its slot with one compare-exchange and never takes the node mutex. `SnubberNode`, presets, token buckets, sliding-window breakers, priority preemption (`PreemptPolicy`: `BackgroundOnly` by default, opt-in `StrictSenior`), `passthrough` canary transit, external memory limits and opt-in execution profiles.
   * **Layer 3: Runtime-Agnostic Async:** One parked waker per wait; any executor drives it, with no runtime dependency. `enter_async_auto`, `settle_async`, `enter_paced_async`.
   * **Layer 4: Process Supervisor:** The supervisor owns the child process; the drain classifies its wire frames. `PipeDrain` with three drivers (`spawn`, `drain_sync`, `feed` + `finish`), framed tokens, generation bumps, `RestartTracker` backoff, memory euthanasia, preventive rotation with a state hand-off (`Rotation` / `RotationHandoff`), `WorkerPool` and rank-ordered teardown (`RankedNode` / `RankedSet`).
   * **Layer 5: Diagnostics & Health:** One 512-byte snapshot answers whether the system is healthy. `SnapshotV1`, anomaly detection, `SnapshotDiff`, the ASCII triage card and `assert_no_anomalies!()`.
@@ -231,7 +231,7 @@ Cost shapes; measured figures live in exactly one place.
 | Path | Cost / footprint |
 |---|---|
 | guard arm + `commit` | stack move + owned-field drop, zero heap allocation |
-| node admission (bulkhead + breaker) | one short lock; no clock read unless a lease or token bucket is armed |
+| node admission (bulkhead + breaker) | lock-free: one compare-exchange on the packed admission word, no mutex; no clock read unless a lease or token bucket is armed |
 | async wait | `core::task::Waker` parking, 0% CPU |
 | child-death rescue | one 44 B frame over the pipe, classified at EOF |
 | health snapshot | 512 B, zero allocation, CRC32 |

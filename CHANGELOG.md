@@ -6,8 +6,10 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## 0.8.0 — unreleased
 
-One library change, and it is a correctness fix: the rollback phase view is
-now PER BODY instead of per node (see Fixed). The pipe protocol is the
+The admission fast path is LOCK-FREE: a minted-coordinate admission claims
+its slot with one compare-exchange and never takes the node mutex (see
+Added). One library change, and it is a correctness fix: the rollback phase
+view is now PER BODY instead of per node (see Fixed). The pipe protocol is the
 second: every wire frame now carries a checksum, and the drain keeps a
 TABLE of armed transactions instead of one slot (see Fixed). The rest of
 the release is about what the project can prove about itself: the bench
@@ -69,6 +71,27 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
 
 ### Added
 
+- The admission fast path is LOCK-FREE. A minted-coordinate admission
+  (`enter_auto`, `enter_async_auto`) with no rate limiter, no overbooking
+  policy, a Closed breaker and room in the bulkhead claims its slot with
+  ONE compare-exchange on a packed admission word — the live slot count
+  and the breaker position in one `AtomicU64` — and never takes the node
+  mutex. The mutex keeps NO second copy of the occupancy: the live count,
+  the priority histogram and the breaker position live in ONE atomic
+  book, so an open breaker can never be overtaken by an admission that
+  read it as Closed. Everything else (a wire epoch, a rate limit,
+  `EvictOldest`, a full bulkhead, an open breaker) falls through to the
+  locked pipeline, which owns the refusal and its telemetry; the fast
+  path books no fault. The settle still books the outcome under the
+  mutex, so the sharding law stands: the ceiling is still PER NODE.
+  Tripwires: `tests/lock_free_admission.rs` (conservation and the
+  ceiling under contention, an open breaker refusing the fast path, the
+  fast and the locked path booking the same books, the async fast path,
+  and a source gate that the fast path never takes the ledger lock),
+  mutation-checked.
+- `SnubberNode::in_flight()` — the live occupancy (armed guards plus
+  outstanding reservations), read lock-free: the depth gauge for a
+  dashboard, next to `lane_in_flight()`.
 - `tests/node_labels.rs` — the node NAME rides the telemetry: the inline
   label (23 visible bytes + a hash of the full name), the 32 bytes it takes
   in the 512 B snapshot frame (476..508), and a runtime-named shard visible

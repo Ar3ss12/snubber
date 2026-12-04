@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following thirteen invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–13 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution and async liveness):
+The state machine of `snubber` guarantees that the following twenty-six invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–26 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name and the admission book):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -759,7 +759,8 @@ The telemetry frames carry the node NAME, inline — never a marker.
 
 Verification: `cargo test --test node_labels` (the label round-trip, the
 truncation, the snapshot v8 frame).
-### Invariant 25: The gate polices the WIRE; a minted ticket is fresh by construction
+
+### Invariant 25: The gate polices the WIRE; a minted ticket is fresh by construction
 
 Two producers must not share one epoch counter.
 
@@ -781,6 +782,33 @@ stale, sync and async; a replayed CALLER epoch is still shed; a minted
 ticket does not burn the wire's epoch).
 
 
+### Invariant 26: One Book, One Truth (the lock-free admission)
+
+The bulkhead occupancy, the priority histogram and the breaker position
+live in ONE atomic book. The node mutex keeps NO second copy.
+
+- The live slot count and the breaker position share ONE `AtomicU64` (low
+  32 bits = slots, high 32 = the breaker code). A fast-path admission
+  claims its slot with ONE compare-exchange that refuses a non-Closed
+  breaker IN THE SAME STEP: an open breaker can never be overtaken by an
+  admission that read it as Closed.
+- The claim enforces the ceiling BY CONSTRUCTION: a full book is
+  refused, so the count never passes `max_in_flight + 1`. The hard slot
+  clamp remains the poison-recovery REPAIR, not the gate.
+- The histogram never exceeds the aggregate: an admission moves the
+  aggregate first and the lane second; a release moves the lane first and
+  the aggregate second.
+- The fast path books NO fault. Every refusal belongs to the locked
+  pipeline: a wire epoch, a rate limit, the overbooking policy, a full
+  bulkhead and an open breaker all fall through, and the refusal and its
+  telemetry are booked exactly once.
+
+Verification: `tests/lock_free_admission.rs` (conservation and the
+ceiling under contention, an open breaker refusing the fast path, the
+fast and the locked path booking the same books, the async fast path, and
+a source gate that the fast path never takes the ledger lock).
+
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:
@@ -799,6 +827,10 @@ cargo test --no-default-features --lib sentinel
 # Verify bulkhead pushback and rate limits
 cargo test --test bulkhead_capacity
 cargo test --test circuit_breaker
+
+# Verify the lock-free admission: one book, one truth (no mutex on the
+# fast path, the ceiling and the conservation under contention)
+cargo test --test lock_free_admission
 
 # Verify monotonic hang layer (SPIN vs SLEEP + pulse)
 cargo test --test clock_pulse
@@ -904,7 +936,7 @@ flavor) and `tests/doc_sync.rs` classify as follows:
 | Gate 6 — `cargo-semver-checks` against the last release | Public API honors semver | Oracle | Real API diff against the published baseline; on CI SKIP = FAIL |
 | Gate 7 — `mem::forget` text scan | Guards are never leaked by `mem::forget` | Tripwire around the oracle (deny) | The clippy deny is the enforcement; the grep is redundancy for the lint's restrict-group blind spots |
 | `doc_sync` — headings, taglines, layer column, module paths, anchors | Public docs agree with each other and with the source layout | Tripwire | Text policy of prose docs; no oracle outside the text exists. Fails per doc, per heading |
-| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against `docs/evidence/2026-10-30_bench_snapshot.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
+| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against `docs/evidence/2026-12-04_bench_snapshot.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
 | `doc_sync` — release history | The User Guide describes the current state; release history lives only in CHANGELOG.md | Tripwire | `test_guide_has_no_release_history` rejects the history constructs in the guide — `Fixed in …` / `Fixed after …` headings, a version-labelled Extensibility heading, `v0.…` header teasers — because a guide that narrates past releases reads stale the day after release; the audit tables live in the CHANGELOG appendix (0.6.11) |
 | `doc_sync` — storm numbers | The BENCHMARKS.md termination-storm tables equal the committed harness reports | Oracle against artifact | `test_storm_tables_match_committed_reports` rebuilds, for each of the three 2026-10-31 reports (armed-hold, free-running, 8-lane saturation), the mode row, the per-lane bullet, the histogram-band line, the killer-counter line, the machine caption and the rescue-accounting fragment, and requires an exact line match against `docs/evidence/2026-10-31_multi_lineage_*_report.json`. Before quoting anything it checks each artifact against itself: `verdict: PASS`, `report_schema: 2`, release profile, `checks == lanes × 11/10 + 4/3` (11 per lane under `-ArmedHold`, 10 without the ambush-rate gate) with none red, one `armed_hold matches flag` gate per lane, one `resource window readable` gate per lane, kills/bands/killer counters/`tokens_rescued` conserved across lanes, `final_generation == kills + 1`, zero stale pids, `tokens_rescued == true_ambush` and `tokens_rescued + clean_settles == kills_completed`. The reader is scoped (one key inside one object) because `dispatch_us`, `samples` and `final_generation` appear once in the aggregate and once per lane — a first-occurrence reader answers an aggregate question with lane 0's number. The citation is pinned in both directions: BENCHMARKS.md must link every artifact it quotes and must not name the superseded 2026-10-27 or 2026-10-30 set as current evidence (both stay committed as the record of their tree). The CI-runner rows cite one named workflow run and are read from its workflow annotations — a runner's report is not a repository artifact, and the table says so in its own caption |
 | `doc_sync` — pool storm numbers | The three `supervisor_pool_stress*` rows equal their committed reports | Oracle against artifact | `test_pool_storm_tables_match_committed_reports` derives every pool row from `docs/evidence/2026-10-30_pool_*_stress_report.json` and re-checks the report's own accounting first: `ambush + escape + stillborn + deadlocks == reaped`, `rescued == ambush == tokens_seen`, `final_generation == reaped/lanes + 1` per lane, 0 `token_lane_mismatch`, 0 conservation breaks — plus the per-mode extras (lease: `lease_kills == reaped` and a monitor that actually ran, whose `monitor_checks` the prose quotes; mixed: `deadlock: true` with `deadlocks == reaped/lanes`, because an orphan leg is named rather than counted as a rescue). It then reads `docs/USER_GUIDE.md`: the guide must name the committed `2026-10-30_pool_` set and must not carry `wall_ms` or `monitor_checks` at all — a clock column copied into prose goes stale on the next run and nothing re-derives it, and the guide did cite the superseded debug set until 0.7.7 |

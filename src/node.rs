@@ -45,7 +45,7 @@ use std::collections::VecDeque;
 #[cfg(feature = "std")]
 use std::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(feature = "std")]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex};
 
@@ -1085,11 +1085,16 @@ impl SnubberNodeBuilder {
         // Pressure flag: read lock-free on every admission, written ONLY
         // by `note_memory_kb` (one owner per knob).
         let memory_pressure = Arc::new(AtomicBool::new(false));
+        // The lock-free admission book: ONE book, three owners (the node
+        // handle, the ledger, and the books inside it). It is the single
+        // source of truth for the occupancy.
+        let admission = Arc::new(AdmissionBook::new());
         SnubberNode {
+            admission: Arc::clone(&admission),
             // Passthrough law sealed OUTSIDE the mutex: transit never locks.
             // `name` is cloned once here for lock-free arming stamps.
             passthrough: self.passthrough,
-            passthrough_name: self.name.clone(),
+            name: self.name.clone(),
             passthrough_admissions: Arc::new(AtomicU64::new(0)),
             memory_pressure: Arc::clone(&memory_pressure),
             memory_rejections: Arc::new(AtomicU64::new(0)),
@@ -1097,6 +1102,13 @@ impl SnubberNodeBuilder {
             rate_per_sec: self.rate_per_sec,
             rollback_budget_ms: self.rollback_budget_ms,
             rollback_reentrancy: self.rollback_reentrancy,
+            max_in_flight: self.max_in_flight,
+            overflow: self.overflow,
+            timeout_ms: self.timeout_ms,
+            cpu_budget_ms: self.cpu_budget_ms,
+            stall_ceiling_ms: self.stall_ceiling_ms,
+            admission_horizon: self.admission_horizon.unwrap_or(self.queue_limit),
+            envelope: self.envelope,
             inner: Arc::new(NodeLedger {
                 rollback: RollbackMirror::new(rollback_body_slots(self.max_in_flight)),
                 books: Mutex::new(NodeInner {
@@ -1134,15 +1146,12 @@ impl SnubberNodeBuilder {
                     pressure_fn: self.pressure_fn,
                     gate: EpochGate::new(),
                     waiters: VecDeque::new(),
-                    in_flight: 0,
-                    queued: 0,
-                    lane_in_flight: [0, 0, 0],
+                    admission: Arc::clone(&admission),
                     preempt_policy: self.preempt_policy,
                     preempt_requested: false,
                     consecutive_failures: 0,
                     window_outcomes: 0,
                     window_failures: 0,
-                    breaker: BreakerState::Closed,
                     half_open_probe: false,
                     console_used: 0,
                     alert_pending: false,
@@ -1225,6 +1234,291 @@ struct ParkedWaiter {
     state: Arc<WaiterState>,
 }
 
+/// The low half of the admission word: the live slot count.
+const SLOT_MASK: u64 = u32::MAX as u64;
+
+/// Breaker position as a wire code (the high half of the admission word).
+#[inline]
+fn breaker_code(state: BreakerState) -> u32 {
+    match state {
+        BreakerState::Closed => 0,
+        BreakerState::Open => 1,
+        BreakerState::HalfOpen => 2,
+    }
+}
+
+/// Inverse of [`breaker_code`: an unknown code reads as `Closed` (the
+/// permissive default — a corrupt word must not weld the node shut).
+#[inline]
+fn breaker_from_code(code: u32) -> BreakerState {
+    match code {
+        1 => BreakerState::Open,
+        2 => BreakerState::HalfOpen,
+        _ => BreakerState::Closed,
+    }
+}
+
+/// Lock-free admission book: the ONE source of truth for the bulkhead
+/// occupancy, the priority histogram and the breaker position.
+///
+/// WHY ONE ATOMIC WORD (F38): the admission fast path must claim a slot
+/// WITHOUT the node mutex — on 64 cores a single `Mutex` is a lock convoy
+/// long before the bulkhead itself bites. The slot count and the breaker
+/// position share one `AtomicU64`, so the fast path can refuse an open
+/// breaker AND claim a slot in the SAME compare-exchange: a breaker that
+/// opens between the two steps makes the exchange fail, and the loser
+/// re-reads and sees `Open`. Two separate atomics would leave a window
+/// where a live admission slips in behind an open breaker.
+///
+/// WORD LAYOUT: low 32 bits = live slots, high 32 bits = breaker code.
+/// The count is `u32` (four billion live guards is not a real number) and
+/// the ceiling is enforced BY the compare-exchange, so the count can
+/// never exceed `max_in_flight + 1`.
+///
+/// ONE BOOK, THREE OWNERS: the node handle, the ledger and the books
+/// inside it share this `Arc`. A SECOND book would be the "1 = 1 + 0 + 0"
+/// trap (F1): two counters that must agree and a settle that updates only
+/// one of them.
+struct AdmissionBook {
+    /// Packed: `slots | (breaker_code << 32)`.
+    word: AtomicU64,
+    /// Live priority histogram (lane 0 = Background .. 2 = Critical).
+    lanes: [AtomicU32; Priority::COUNT],
+    /// Guards armed: the conservation column (`total_started`).
+    total_started: AtomicU64,
+}
+
+/// Compare-exchange loop over one counter cell.
+fn update_cell(cell: &AtomicU32, f: impl Fn(u32) -> Option<u32>) {
+    let mut cur = cell.load(Ordering::Acquire);
+    loop {
+        match f(cur) {
+            None => return,
+            Some(next) => {
+                match cell.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+impl AdmissionBook {
+    /// A fresh book: no slots, no guards, breaker Closed.
+    fn new() -> Self {
+        Self {
+            word: AtomicU64::new(breaker_code(BreakerState::Closed) as u64),
+            lanes: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            total_started: AtomicU64::new(0),
+        }
+    }
+
+    /// The breaker position, read lock-free.
+    fn breaker(&self) -> BreakerState {
+        breaker_from_code((self.word.load(Ordering::Acquire) >> 32) as u32)
+    }
+
+    /// Publish a breaker transition, preserving the live slot count.
+    ///
+    /// The compare-exchange retries while the fast path claims slots: the
+    /// count bits are re-read on every attempt, so a transition never
+    /// erases an admission and never resurrects a released one.
+    fn set_breaker(&self, state: BreakerState) {
+        let code = breaker_code(state) as u64;
+        self.update_word(|w| {
+            // REPLACE the breaker bits, KEEP the slot count. An OR would
+            // blend the old position with the new one (`Open | HalfOpen`
+            // reads back as `Closed`) and a cleared count would erase
+            // live admissions.
+            let next = (w & SLOT_MASK) | (code << 32);
+            if next == w {
+                None
+            } else {
+                Some(next)
+            }
+        });
+    }
+
+    /// Compare-exchange loop over the packed word.
+    ///
+    /// The closure sees the CURRENT word and returns the next one, or
+    /// `None` to leave it alone. A failed exchange (the fast path claimed
+    /// a slot meanwhile) re-reads and retries: the count bits are never
+    /// lost, because every attempt recomputes them from the fresh value.
+    fn update_word(&self, f: impl Fn(u64) -> Option<u64>) {
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            match f(cur) {
+                None => return,
+                Some(next) => match self.word.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                },
+            }
+        }
+    }
+
+    /// Live slots: armed guards PLUS outstanding reservations.
+    fn in_flight(&self) -> usize {
+        (self.word.load(Ordering::Acquire) & SLOT_MASK) as usize
+    }
+
+    /// The live priority histogram.
+    fn lanes(&self) -> [usize; Priority::COUNT] {
+        [
+            self.lanes[0].load(Ordering::Relaxed) as usize,
+            self.lanes[1].load(Ordering::Relaxed) as usize,
+            self.lanes[2].load(Ordering::Relaxed) as usize,
+        ]
+    }
+
+    /// Guards armed: the conservation column.
+    fn total_started(&self) -> u64 {
+        self.total_started.load(Ordering::Relaxed)
+    }
+
+    /// Claim ONE slot, atomically, without the node mutex.
+    ///
+    /// The exchange refuses an open or half-open breaker IN THE SAME STEP
+    /// that claims the slot: an admission can never slip in behind a
+    /// breaker that opened a moment ago.
+    ///
+    /// `ceiling` is the largest live count allowed. Returns `false` when
+    /// the breaker is not Closed or the bulkhead is full — the caller then
+    /// owns the verdict (the locked path books the refusal).
+    fn try_claim(&self, ceiling: usize, lane: usize) -> bool {
+        let ceiling = ceiling.min(u32::MAX as usize);
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            if breaker_from_code((cur >> 32) as u32) != BreakerState::Closed {
+                return false;
+            }
+            let slots = (cur & SLOT_MASK) as usize;
+            if slots >= ceiling {
+                return false;
+            }
+            // `slots < ceiling <= u32::MAX`, so the increment cannot carry
+            // into the breaker bits.
+            let next = cur + 1;
+            match self
+                .word
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.commit(lane);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Reserve ONE slot without touching the breaker.
+    ///
+    /// The locked path uses it: the breaker was checked under the lock
+    /// already, and a reservation that is later abandoned (a stale wire
+    /// epoch) is handed back with [`Self::undo_reserve`].
+    fn reserve(&self, ceiling: usize) -> bool {
+        let ceiling = ceiling.min(u32::MAX as usize);
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            let slots = (cur & SLOT_MASK) as usize;
+            if slots >= ceiling {
+                return false;
+            }
+            let next = cur + 1;
+            match self
+                .word
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Book a reserved slot as a live admission.
+    ///
+    /// Called AFTER the slot is reserved: the aggregate already moved, so
+    /// the histogram can never exceed it.
+    fn commit(&self, lane: usize) {
+        let lane = lane.min(Priority::MAX_INDEX);
+        self.lanes[lane].fetch_add(1, Ordering::Relaxed);
+        self.total_started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Give a reservation back: the slot never became an admission.
+    fn undo_reserve(&self) {
+        self.release_count();
+    }
+
+    /// Release ONE live slot.
+    ///
+    /// ORDER: the histogram moves FIRST, then the aggregate — so the
+    /// histogram can never exceed the aggregate at any instant (the
+    /// `hard_clamp_slots` law, kept BY CONSTRUCTION instead of by repair).
+    /// The release fence between the two keeps that order visible to a
+    /// reader that samples both counters.
+    fn release(&self, lane: usize) {
+        let lane = lane.min(Priority::MAX_INDEX);
+        self.lanes[lane].fetch_sub(1, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        self.release_count();
+    }
+
+    /// Drop the aggregate by one (no histogram, no gauge).
+    fn release_count(&self) {
+        self.update_word(|w| {
+            let slots = w & SLOT_MASK;
+            if slots == 0 {
+                None
+            } else {
+                Some(w - 1)
+            }
+        });
+    }
+
+    /// Hard slot invariant: the live count never exceeds the ceiling and
+    /// the histogram never exceeds the aggregate.
+    ///
+    /// REPAIR, NOT GATE: the claim path enforces the ceiling BY
+    /// construction (the compare-exchange refuses a full book), so this
+    /// only runs on the poison-recovery path, where a torn state is
+    /// repaired instead of being trusted.
+    fn clamp(&self, slot_ceiling: usize) {
+        let slot_ceiling = slot_ceiling.min(u32::MAX as usize);
+        self.update_word(|w| {
+            let slots = (w & SLOT_MASK) as usize;
+            if slots > slot_ceiling {
+                Some((w & !SLOT_MASK) | slot_ceiling as u64)
+            } else {
+                None
+            }
+        });
+        // The histogram: cap each lane at the remaining budget, in lane
+        // order — the same order the old clamp used.
+        let aggregate = (self.word.load(Ordering::Acquire) & SLOT_MASK) as usize;
+        let mut budget = aggregate;
+        for lane in 0..Priority::COUNT {
+            let keep = (self.lanes[lane].load(Ordering::Relaxed) as usize).min(budget);
+            budget -= keep;
+            update_cell(&self.lanes[lane], |v| {
+                if v as usize > keep {
+                    Some(keep as u32)
+                } else {
+                    None
+                }
+            });
+        }
+    }
+}
+
 struct NodeInner {
     name: NodeName,
     max_in_flight: usize,
@@ -1275,15 +1569,12 @@ struct NodeInner {
     pressure_fn: Option<Arc<dyn Fn(Backpressure) + Send + Sync>>,
     gate: EpochGate,
     waiters: VecDeque<ParkedWaiter>,
-    in_flight: usize,
-    queued: usize,
-    /// Live priority histogram: how many armed guards sit in each lane.
-    /// Index = `Priority::code` (0 = Background, 1 = Normal, 2 = Critical).
-    /// `Copy` integers only — PHASE A/C safe. The preemption victim set
-    /// (`preempt_victims`) reads it: `BackgroundOnly` demands
-    /// `in_flight > 0 && lanes[0] == in_flight`; `StrictSenior` demands an
-    /// empty `lanes[senior..]` slice.
-    lane_in_flight: [usize; 3],
+    /// The lock-free admission book: live slots, priority histogram,
+    /// breaker position and the armed-guard counter. THE single source of
+    /// truth for the occupancy — the mutex keeps NO second copy (a second
+    /// book is the "1 = 1 + 0 + 0" trap: two counters that must agree and
+    /// a settle that updates only one of them).
+    admission: Arc<AdmissionBook>,
     /// Who counts as a victim when a senior admission knocks. Immutable
     /// after `build()`; `BackgroundOnly` keeps the Phase 1 law.
     preempt_policy: PreemptPolicy,
@@ -1296,7 +1587,10 @@ struct NodeInner {
     consecutive_failures: u32,
     window_outcomes: u64,
     window_failures: u64,
-    breaker: BreakerState,
+    /// The breaker position lives in the admission book (the high half of
+    /// the packed word), NOT here: the lock-free fast path must read it
+    /// in the same compare-exchange that claims a slot, so a breaker that
+    /// opens mid-flight can never be overtaken by an admission.
     half_open_probe: bool,
     console_used: usize,
     /// Set by `RollbackAndAlert`: notification latch polled by the UI layer.
@@ -1313,32 +1607,15 @@ struct NodeInner {
 /// ceiling is `max + 1`. Everything else clamps hard: counters use
 /// `saturating_add/sub` everywhere, this is the back-stop that repairs
 /// a torn state instead of vanishing in `--release`.
+///
+/// F38: the occupancy lives in the lock-free admission book. The CLAIM
+/// path enforces the ceiling BY CONSTRUCTION (the compare-exchange
+/// refuses a full book), so this is the REPAIR that runs on the
+/// poison-recovery path: a torn state is repaired, never trusted.
 #[inline]
 fn hard_clamp_slots(inner: &mut NodeInner) {
-    let ceiling = inner.max_in_flight.saturating_add(1);
-    if inner.in_flight > ceiling {
-        inner.in_flight = ceiling;
-    }
-    // `queued` tracks admissions, not the buffer horizon: it may sit above
-    // `queue_limit` after a horizon hit (admit still proceeds). Ceiling it
-    // at `queue_limit + max + 1` so a torn state cannot grow unbounded.
-    let q_ceiling = inner
-        .queue_limit
-        .saturating_add(inner.max_in_flight)
-        .saturating_add(1);
-    if inner.queued > q_ceiling {
-        inner.queued = q_ceiling;
-    }
-    // Lane histogram must never exceed the aggregate: `lane_in_flight[0] >
-    // in_flight` permanently disables the Critical-over-Background
-    // preemption precondition, so the clamp gives lanes first claim on the
-    // repaired `in_flight` budget and drops the overflow.
-    let mut budget = inner.in_flight;
-    for slot in inner.lane_in_flight.iter_mut() {
-        let kept = (*slot).min(budget);
-        *slot = kept;
-        budget -= kept;
-    }
+    let slot_ceiling = inner.max_in_flight.saturating_add(1);
+    inner.admission.clamp(slot_ceiling);
 }
 
 /// Monotonic millisecond clock (`std` backend for [`MonotonicMs`](crate::MonotonicMs)).
@@ -2226,12 +2503,17 @@ impl Drop for RollbackStamp<'_> {
 #[derive(Clone)]
 pub struct SnubberNode {
     inner: Arc<NodeLedger>,
+    /// The lock-free admission book (shared with the ledger): the live
+    /// slots, the priority histogram, the breaker position and the armed
+    /// counter. The fast path claims a slot with ONE compare-exchange and
+    /// never touches the node mutex.
+    admission: Arc<AdmissionBook>,
     /// Builder-sealed pass-through law (immutable after `build()`).
     /// Outside the mutex: transit reads it without locking.
     passthrough: bool,
     /// Node name mirrored outside the mutex (`NodeName`, sealed at build):
     /// stamps dummy arming records without locking.
-    passthrough_name: NodeName,
+    name: NodeName,
     /// Lock-free transit counter (`Relaxed`): every dummy admission bumps
     /// it without touching the mutex. Read via `stats()` / observer.
     passthrough_admissions: Arc<AtomicU64>,
@@ -2257,6 +2539,27 @@ pub struct SnubberNode {
     /// Builder-sealed re-entrancy law (outside the mutex: the admission
     /// path must decide BEFORE locking whether to refuse).
     rollback_reentrancy: RollbackReentrancy,
+    /// Builder-sealed bulkhead ceiling, mirrored outside the mutex (same
+    /// law as `rate_per_sec`): the fast path must know the ceiling
+    /// BEFORE it claims a slot.
+    max_in_flight: usize,
+    /// Builder-sealed overflow law, mirrored outside the mutex: the fast
+    /// path steps aside for the overbooking policy, whose books are
+    /// settled by the locked path alone.
+    overflow: OverflowPolicy,
+    /// Builder-sealed watchdog budget, mirrored outside the mutex: the
+    /// fast path stamps the guard without locking.
+    timeout_ms: u64,
+    /// Builder-sealed CPU budget, mirrored outside the mutex.
+    cpu_budget_ms: u64,
+    /// Builder-sealed stall ceiling, mirrored outside the mutex.
+    stall_ceiling_ms: u64,
+    /// Builder-sealed sync admission horizon, mirrored outside the mutex:
+    /// the fast path steps aside when the gauge is reached, so the
+    /// telemetry is raised by the owner, exactly once.
+    admission_horizon: usize,
+    /// Builder-sealed corridor, mirrored outside the mutex (`Copy`).
+    envelope: ExecutionEnvelope,
 }
 
 /// Single-allocation settle path for erased admissions: one node clone and
@@ -2408,7 +2711,7 @@ impl SnubberNode {
     /// increment on [`NodeName::Owned`](crate::NodeName), allocation-free
     /// on the static arm.
     pub fn name(&self) -> NodeName {
-        self.lock().name.clone()
+        self.name.clone()
     }
 
     /// Who owns the wait on this node (for [`crate::AsyncGate`]).
@@ -2533,7 +2836,7 @@ impl SnubberNode {
             (
                 inner.backpressure_policy,
                 inner.friction_fn.clone(),
-                inner.in_flight,
+                inner.admission.in_flight(),
                 inner.max_in_flight,
             )
         };
@@ -2642,6 +2945,7 @@ impl SnubberNode {
             s
         };
         // Columns filled lock-free, outside the mutex.
+        stats.total_started = self.admission.total_started();
         stats.passthrough_admissions = self.passthrough_admissions.load(Ordering::Relaxed);
         stats.memory_rejections = self.memory_rejections.load(Ordering::Relaxed);
         stats
@@ -2815,7 +3119,7 @@ impl SnubberNode {
     /// allocation-free; an owned name costs one `Arc` increment here.
     /// Guarded paths keep using the locked read.
     fn passthrough_name(&self) -> NodeName {
-        self.passthrough_name.clone()
+        self.name.clone()
     }
 
     /// Instant health snapshot — ergonomic alias of [`SnubberNode::stats`].
@@ -2927,7 +3231,7 @@ impl SnubberNode {
     pub fn fallback_value(&self) -> Option<u64> {
         let fallback = {
             let inner = self.lock();
-            if inner.breaker == BreakerState::Closed {
+            if inner.admission.breaker() == BreakerState::Closed {
                 return None;
             }
             inner.fallback.clone()
@@ -3184,7 +3488,7 @@ impl SnubberNode {
     ) -> Result<TrackedGuard<F>, EnterError> {
         let loc = core::panic::Location::caller();
         let header = TransactionHeader::new(epoch, task_id);
-        let node_name = self.lock().name.clone();
+        let node_name = self.name.clone();
         let arming = FaultRecord {
             kind: FaultKind::ImplicitDrop,
             node: node_name,
@@ -3216,7 +3520,18 @@ impl SnubberNode {
     /// `[Background, Normal, Critical]` (Phase 1 diagnostics).
     #[must_use]
     pub fn lane_in_flight(&self) -> [usize; 3] {
-        self.lock().lane_in_flight
+        self.admission.lanes()
+    }
+
+    /// Live occupancy: armed guards PLUS outstanding reservations.
+    ///
+    /// The depth gauge for the bulkhead, read lock-free (one atomic load,
+    /// no ledger lock) — a supervisor may poll it while admissions run.
+    /// It is a GAUGE, not a book: the accounting columns live in
+    /// the `stats()` snapshot.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.admission.in_flight()
     }
 
     /// Configured preemption victim set (Phase 1 diagnostics).
@@ -3250,7 +3565,7 @@ impl SnubberNode {
         drop(inner);
         let record = FaultRecord {
             kind: FaultKind::Preempted,
-            node: self.lock().name.clone(),
+            node: self.name.clone(),
             file: file!(),
             line: line!(),
             header: TransactionHeader::new(0, 0),
@@ -3287,7 +3602,7 @@ impl SnubberNode {
     ) -> Result<TrackedGuard<F>, EnterError> {
         let loc = core::panic::Location::caller();
         let header = TransactionHeader::with_generation(generation, epoch, task_id);
-        let node_name = self.lock().name.clone();
+        let node_name = self.name.clone();
         let arming = FaultRecord {
             kind: FaultKind::ImplicitDrop,
             node: node_name,
@@ -4151,7 +4466,7 @@ impl SnubberNode {
         // `&'static str` copy) — no heap allocation. Then build `arming`
         // OUTSIDE: its `detail: Option<FaultDetail>` may own an
         // `alloc::String`, and cloning it under the lock would allocate.
-        let node_name = self.lock().name.clone();
+        let node_name = self.name.clone();
         let arming = FaultRecord {
             kind: FaultKind::ImplicitDrop,
             node: node_name,
@@ -4230,12 +4545,54 @@ impl SnubberNode {
         // skipped entirely when the bucket is disarmed (the default):
         // one clock per admission measured ~40 ns, a third of the whole
         // guarded entry.
+        // LOCK-FREE FAST PATH (F38): minted coordinates, no rate limiter,
+        // no priority lane to clear, breaker Closed and room in the
+        // bulkhead -> ONE compare-exchange claims the slot and the node
+        // mutex is never touched.
+        //
+        // The locked pipeline below owns EVERY refusal: the fast path
+        // never books a fault, it only steps aside. A full bulkhead, an
+        // open breaker, a rate limiter, a wire epoch, the overbooking
+        // policy and a reached horizon all fall through, and the locked
+        // path books the telemetry exactly once.
+        if space == CoordSpace::Minted
+            && priority == Priority::Normal
+            && self.rate_per_sec == 0
+            && self.overflow == OverflowPolicy::RejectNew
+            && !(self.admission_horizon > 0 && self.admission.in_flight() >= self.admission_horizon)
+            && self.admission.try_claim(self.max_in_flight, 1)
+        {
+            let deadline = self.timeout_ms;
+            return Ok(TrackedGuard {
+                node: self.inner.clone(),
+                guard: Some(super::SnubberGuard::new(epoch, task_id, rollback)),
+                arming,
+                settled: false,
+                is_passthrough: false,
+                is_probe: false,
+                priority: Priority::Normal,
+                armed_at_ms: if needs_stamp(deadline) { now_ms() } else { 0 },
+                rollback_budget_ms: self.rollback_budget_ms,
+                deadline_ms: deadline,
+                cpu_budget_ms: self.cpu_budget_ms,
+                stall_ceiling_ms: self.stall_ceiling_ms,
+                cpu_sampler: None,
+                cpu_sampler_shared: None,
+                armed_cpu_ms: 0,
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: 0,
+                retry_count: 0,
+                profile: None,
+                envelope: self.envelope,
+            });
+        }
         let entered_at_ms = if self.rate_per_sec > 0 { now_ms() } else { 0 };
         let mut inner = self.lock();
 
         // 1. Breaker: OPEN fails fast; HALF_OPEN admits exactly one probe.
         // PHASE A (under lock): integers + Arc bump only — see record_locked.
-        match inner.breaker {
+        match inner.admission.breaker() {
             BreakerState::Open => {
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
                 drop(inner);
@@ -4279,7 +4636,7 @@ impl SnubberNode {
         // — comparing it against the wire's epoch is what used to shed live
         // transactions (a minted 100 that lost the race to a minted 101).
         if space == CoordSpace::Caller && !inner.gate.peek(&header) {
-            if inner.breaker == BreakerState::HalfOpen {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
             let mut outcome = Self::record_locked(&mut inner, FaultKind::StaleEpoch, 2);
@@ -4316,7 +4673,7 @@ impl SnubberNode {
         // `BackgroundOnly` only `Critical` knocks, and only pure
         // `Background` occupancy; equal-or-senior lanes never preempt
         // (no inversion). The node never waits holding the lock.
-        if inner.in_flight >= inner.max_in_flight {
+        if inner.admission.in_flight() >= inner.max_in_flight {
             if !inner.preempt_requested && preempt_victims(&inner, priority) {
                 inner.preempt_requested = true;
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::Preempted, 7);
@@ -4335,7 +4692,7 @@ impl SnubberNode {
                     // needs, then DROP the lock — the foreign `friction_fn`
                     // runs OUTSIDE (PHASE B). Foreign code under a lock =
                     // deadlock by definition + poison on panic.
-                    let snap_in_flight = inner.in_flight;
+                    let snap_in_flight = inner.admission.in_flight();
                     let snap_max = inner.max_in_flight;
                     let snap_policy = inner.backpressure_policy;
                     let snap_friction = inner.friction_fn.clone();
@@ -4403,7 +4760,7 @@ impl SnubberNode {
                     // Re-check under the FRESH lock: a slot may have freed
                     // while PHASE B ran (no TOCTOU — admit if free).
                     inner = self.lock();
-                    if inner.in_flight < inner.max_in_flight {
+                    if inner.admission.in_flight() < inner.max_in_flight {
                         // Freed while computing — skip the wait/reject arm.
                         // Not an immediate admit: the pacing park below
                         // still applies before the slot is taken.
@@ -4426,12 +4783,12 @@ impl SnubberNode {
                                 self.run_admission_hook(|| react(bp));
                             }
                             inner = self.lock();
-                            if inner.in_flight < inner.max_in_flight {
+                            if inner.admission.in_flight() < inner.max_in_flight {
                                 // Freed while reacting — skip the reject
                                 // arm; the pacing park below still applies
                                 // before the slot is taken.
                             } else {
-                                if inner.breaker == BreakerState::HalfOpen {
+                                if inner.admission.breaker() == BreakerState::HalfOpen {
                                     inner.half_open_probe = false;
                                 }
                                 let mut outcome =
@@ -4447,7 +4804,7 @@ impl SnubberNode {
                             }
                         } else if shed_now {
                             // Load shedding: past the depth cap, no parking.
-                            if inner.breaker == BreakerState::HalfOpen {
+                            if inner.admission.breaker() == BreakerState::HalfOpen {
                                 inner.half_open_probe = false;
                             }
                             let mut outcome =
@@ -4468,10 +4825,10 @@ impl SnubberNode {
                         drop(inner);
                         std::thread::sleep(core::time::Duration::from_millis(wait_ms));
                         inner = self.lock();
-                        if inner.in_flight < inner.max_in_flight {
+                        if inner.admission.in_flight() < inner.max_in_flight {
                             // Slot freed while parked — fall through to admit.
                         } else {
-                            if inner.breaker == BreakerState::HalfOpen {
+                            if inner.admission.breaker() == BreakerState::HalfOpen {
                                 inner.half_open_probe = false;
                             }
                             let mut outcome =
@@ -4485,7 +4842,7 @@ impl SnubberNode {
                             Self::emit(outcome, record);
                             return Err(EnterError::BulkheadFull);
                         }
-                    } else if inner.in_flight >= inner.max_in_flight {
+                    } else if inner.admission.in_flight() >= inner.max_in_flight {
                         // Still full with a zero-wait policy: refuse. (A
                         // zero wait means the policy never sleeps — the
                         // reject IS the pacing.) If the PHASE C re-check
@@ -4493,7 +4850,7 @@ impl SnubberNode {
                         // and the caller falls through to admit; the old
                         // unconditional reject refused a verified-free slot
                         // whenever `wait_ms` was 0.
-                        if inner.breaker == BreakerState::HalfOpen {
+                        if inner.admission.breaker() == BreakerState::HalfOpen {
                             inner.half_open_probe = false;
                         }
                         let mut outcome =
@@ -4517,8 +4874,8 @@ impl SnubberNode {
                     // `in_flight` accounting and desynchronizing
                     // `lane_in_flight` from it (which silently disables
                     // Critical-over-Background preemption forever).
-                    if inner.in_flight >= inner.max_in_flight.saturating_add(1) {
-                        if inner.breaker == BreakerState::HalfOpen {
+                    if inner.admission.in_flight() >= inner.max_in_flight.saturating_add(1) {
+                        if inner.admission.breaker() == BreakerState::HalfOpen {
                             inner.half_open_probe = false;
                         }
                         let mut outcome =
@@ -4552,7 +4909,7 @@ impl SnubberNode {
         // or raise the alert flag on an admission that goes through.
         // `record_telemetry_locked` books the `reported[BufferOverflow]`
         // metric + console line and skips every policy command.
-        if inner.admission_horizon > 0 && inner.queued >= inner.admission_horizon {
+        if inner.admission_horizon > 0 && inner.admission.in_flight() >= inner.admission_horizon {
             let mut outcome = Self::record_telemetry_locked(&mut inner, FaultKind::BufferOverflow);
             drop(inner);
             let record = FaultRecord {
@@ -4572,7 +4929,7 @@ impl SnubberNode {
             inner.rate_last_ms = last_ms;
             inner.rate_tokens = tokens;
             if inner.rate_tokens < 1.0 {
-                if inner.breaker == BreakerState::HalfOpen {
+                if inner.admission.breaker() == BreakerState::HalfOpen {
                     inner.half_open_probe = false;
                 }
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::RateLimited, 6);
@@ -4591,13 +4948,43 @@ impl SnubberNode {
             inner.rate_tokens -= 1.0;
         }
 
-        // PHASE C (commit): integers only, saturating, hard clamp.
-        // Adopt the epoch only NOW: every rejection path above (bulkhead
-        // park/shed, rate limit) left it free. If a racing call with a
-        // higher epoch armed first, this header is genuinely late —
-        // reject as StaleEpoch without burning a slot.
+        // PHASE C (commit): the occupancy lives in the lock-free book.
+        //
+        // The slot is RESERVED first (one compare-exchange against the
+        // policy ceiling): a fast-path admission may have taken the last
+        // slot while this caller was parking, and the exchange — not the
+        // earlier peek — is the authority. A refused reservation is a
+        // real BulkheadFull, booked like every other refusal.
+        //
+        // The epoch is adopted AFTER the reservation: a rejection must
+        // leave the caller's coordinates free (a full bulkhead never
+        // burns the wire epoch). A header that lost the race to a higher
+        // epoch is genuinely late — it hands the reservation straight
+        // back and refuses as StaleEpoch without burning a slot.
+        let lane = (priority.code() as usize).min(Priority::MAX_INDEX);
+        let ceiling = match inner.overflow {
+            OverflowPolicy::EvictOldest => inner.max_in_flight.saturating_add(1),
+            OverflowPolicy::RejectNew => inner.max_in_flight,
+        };
+        if !inner.admission.reserve(ceiling) {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
+                inner.half_open_probe = false;
+            }
+            let mut outcome = Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
+            drop(inner);
+            let record = FaultRecord {
+                kind: FaultKind::BulkheadFull,
+                ..arming.clone()
+            };
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            return Err(EnterError::BulkheadFull);
+        }
         if space == CoordSpace::Caller && !inner.gate.observe(&header) {
-            if inner.breaker == BreakerState::HalfOpen {
+            // The reserved slot goes straight back: a stale epoch never
+            // becomes an admission.
+            inner.admission.undo_reserve();
+            if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
             let mut outcome = Self::record_locked(&mut inner, FaultKind::StaleEpoch, 2);
@@ -4610,16 +4997,12 @@ impl SnubberNode {
             Self::emit(outcome, record);
             return Err(EnterError::StaleEpoch);
         }
-        inner.in_flight = inner.in_flight.saturating_add(1);
-        inner.queued = inner.queued.saturating_add(1);
-        let lane = (priority.code() as usize).min(Priority::MAX_INDEX);
-        inner.lane_in_flight[lane] = inner.lane_in_flight[lane].saturating_add(1);
+        inner.admission.commit(lane);
         if priority == Priority::Critical {
             inner.preempt_requested = false;
         }
-        inner.stats.total_started = inner.stats.total_started.saturating_add(1);
-        hard_clamp_slots(&mut inner);
-        let was_half_open = inner.breaker == BreakerState::HalfOpen && inner.half_open_probe;
+        let was_half_open =
+            inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
         let deadline = inner.timeout_ms;
         let cpu_budget = inner.cpu_budget_ms;
         let stall_ceiling = inner.stall_ceiling_ms;
@@ -4690,7 +5073,7 @@ impl SnubberNode {
     /// Manually close the breaker after an external recovery.
     pub fn reset_breaker(&self) {
         let mut inner = self.lock();
-        inner.breaker = BreakerState::Closed;
+        inner.admission.set_breaker(BreakerState::Closed);
         inner.half_open_probe = false;
         inner.consecutive_failures = 0;
         inner.stats.breaker_state = BreakerState::Closed;
@@ -4715,7 +5098,7 @@ impl SnubberNode {
             inner.stats.window_failures = inner.window_failures;
             if was_probe {
                 inner.half_open_probe = false;
-                inner.breaker = BreakerState::Closed;
+                inner.admission.set_breaker(BreakerState::Closed);
                 inner.stats.breaker_state = BreakerState::Closed;
             }
             let waker = match held_lane {
@@ -4749,7 +5132,7 @@ impl SnubberNode {
             inner.stats.explicit_aborts = inner.stats.explicit_aborts.saturating_add(1);
             if was_probe {
                 inner.half_open_probe = false;
-                inner.breaker = BreakerState::Open;
+                inner.admission.set_breaker(BreakerState::Open);
                 inner.stats.breaker_state = BreakerState::Open;
             }
             let waker = match held_lane {
@@ -4809,8 +5192,7 @@ impl SnubberNode {
     /// Bulkhead probe: `true` if `in_flight < max_in_flight` right now.
     #[must_use]
     pub fn bulkhead_has_room(&self) -> bool {
-        let inner = self.lock();
-        inner.in_flight < inner.max_in_flight
+        self.admission.in_flight() < self.max_in_flight
     }
 
     /// Single atomic admission attempt for `enter_async`:
@@ -4868,6 +5250,64 @@ impl SnubberNode {
         if let Some(err) = self.note_reentry() {
             return core::task::Poll::Ready(Err(err));
         }
+        // LOCK-FREE FAST PATH (F38): a fresh arrival (never parked),
+        // minted coordinates, no rate limiter, breaker Closed and room in
+        // the bulkhead -> ONE compare-exchange claims the slot. No mutex,
+        // no waker clone, no clock read.
+        //
+        // A future that already parked keeps the slow path: its TTL
+        // origin, its queue entry and its reservation are the slow
+        // path's business.
+        if space == CoordSpace::Minted
+            && prior_state.is_none()
+            && self.rate_per_sec == 0
+            && self.overflow == OverflowPolicy::RejectNew
+            && !(self.admission_horizon > 0 && self.admission.in_flight() >= self.admission_horizon)
+            && self.admission.try_claim(self.max_in_flight, 1)
+        {
+            let deadline = self.timeout_ms;
+            let arming = FaultRecord {
+                kind: FaultKind::ImplicitDrop,
+                node: self.name.clone(),
+                file: loc.file(),
+                line: loc.line(),
+                header: TransactionHeader::new(epoch, task_id),
+                detail: None,
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: 0,
+                elapsed_ms: 0,
+                retry_count: 0,
+            };
+            // Admission always arms a rollback slot; `None` here is a
+            // logic bug in this crate, not a runtime condition.
+            #[allow(clippy::expect_used)]
+            let rb = rollback.take().expect("rollback present on admission");
+            let guard = super::SnubberGuard::new(epoch, task_id, rb);
+            return core::task::Poll::Ready(Ok(TrackedGuard {
+                guard: Some(guard),
+                node: self.inner.clone(),
+                arming,
+                deadline_ms: deadline,
+                cpu_budget_ms: self.cpu_budget_ms,
+                stall_ceiling_ms: self.stall_ceiling_ms,
+                cpu_sampler: None,
+                cpu_sampler_shared: None,
+                armed_cpu_ms: 0,
+                armed_at_ms: if needs_stamp(deadline) { now_ms() } else { 0 },
+                rollback_budget_ms: self.rollback_budget_ms,
+                settled: false,
+                is_passthrough: false,
+                is_probe: false,
+                priority: Priority::Normal,
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: 0,
+                retry_count: 0,
+                profile: None,
+                envelope: self.envelope,
+            }));
+        }
         let now = now_ms();
         // The TTL clock starts when the future actually PARKS (first
         // `waiters` entry), not at future construction: an executor may
@@ -4904,7 +5344,7 @@ impl SnubberNode {
         }
 
         // 1. Breaker: OPEN fails fast; HALF_OPEN admits exactly one probe.
-        match inner.breaker {
+        match inner.admission.breaker() {
             BreakerState::Open => {
                 let record = FaultRecord {
                     kind: FaultKind::BreakerOpen,
@@ -4959,7 +5399,7 @@ impl SnubberNode {
         // epoch itself is adopted at slot commit (step 5) — a queue
         // rejection here must not burn the caller's coordinates.
         if space == CoordSpace::Caller && !inner.gate.peek(&header) {
-            if inner.breaker == BreakerState::HalfOpen {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
             let record = FaultRecord {
@@ -4991,8 +5431,8 @@ impl SnubberNode {
         let granted = prior_state.is_some_and(|state| state.is_granted());
 
         // 3. Bulkhead: if full, park the waker and return Pending WITHOUT consuming rollback!
-        if !granted && inner.in_flight >= inner.max_in_flight {
-            if inner.breaker == BreakerState::HalfOpen {
+        if !granted && inner.admission.in_flight() >= inner.max_in_flight {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
 
@@ -5128,7 +5568,7 @@ impl SnubberNode {
             inner.rate_last_ms = last_ms;
             inner.rate_tokens = tokens;
             if inner.rate_tokens < 1.0 {
-                if inner.breaker == BreakerState::HalfOpen {
+                if inner.admission.breaker() == BreakerState::HalfOpen {
                     inner.half_open_probe = false;
                 }
                 let node_name = inner.name.clone();
@@ -5154,12 +5594,43 @@ impl SnubberNode {
             inner.rate_tokens -= 1.0;
         }
 
-        // 5. Commit slot. The epoch is adopted only here so a queue
-        // rejection above never burns the caller's coordinates; a header
-        // that lost the race to a higher epoch is shed as stale, exactly
-        // like the sync path (never silently admitted).
+        // 5. Commit slot. The occupancy lives in the lock-free book: the
+        // slot is RESERVED first (one compare-exchange), and the epoch is
+        // adopted only AFTER the reservation succeeded. A queue rejection
+        // above never burns the caller's coordinates, and a header that
+        // lost the race to a higher epoch is shed as stale, exactly like
+        // the sync path (never silently admitted).
+        let lane = 1usize; // the async lane is Normal
+        if !granted && !inner.admission.reserve(inner.max_in_flight) {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
+                inner.half_open_probe = false;
+            }
+            let record = FaultRecord {
+                kind: FaultKind::BulkheadFull,
+                node: inner.name.clone(),
+                file: loc.file(),
+                line: loc.line(),
+                header,
+                detail: None,
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: wait_ms,
+                elapsed_ms: 0,
+                retry_count: 0,
+            };
+            let mut outcome = Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
+            drop(inner);
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            return core::task::Poll::Ready(Err(EnterError::BulkheadFull));
+        }
         if space == CoordSpace::Caller && !inner.gate.observe(&header) {
-            if inner.breaker == BreakerState::HalfOpen {
+            if !granted {
+                // The reserved slot goes straight back: a stale epoch
+                // never becomes an admission.
+                inner.admission.undo_reserve();
+            }
+            if inner.admission.breaker() == BreakerState::HalfOpen {
                 inner.half_open_probe = false;
             }
             let record = FaultRecord {
@@ -5182,26 +5653,21 @@ impl SnubberNode {
             return core::task::Poll::Ready(Err(EnterError::StaleEpoch));
         }
         if granted {
-            // The permit is ALREADY counted in `in_flight`: the slot moved
-            // from the settling guard to this waiter. Consume the
+            // The permit is ALREADY counted in the admission book: the slot
+            // moved from the settling guard to this waiter. Consume the
             // reservation (the slot now belongs to the guard) instead of
             // claiming a second one.
             if let Some(state) = prior_state {
                 state.revoke();
             }
-        } else {
-            inner.in_flight = inner.in_flight.saturating_add(1);
         }
-        inner.queued = inner.queued.saturating_add(1);
-        inner.lane_in_flight[1] = inner.lane_in_flight[1].saturating_add(1);
-        inner.stats.total_started = inner.stats.total_started.saturating_add(1);
-        hard_clamp_slots(&mut inner);
+        inner.admission.commit(lane);
 
         // The probe ROLE, not just the breaker position: `half_open_probe`
         // is released whenever this attempt parks or is shed, so a later
         // admission must not inherit it merely because the breaker is
         // still HalfOpen.
-        let is_probe = inner.breaker == BreakerState::HalfOpen && inner.half_open_probe;
+        let is_probe = inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
         let deadline_ms = inner.timeout_ms;
         let cpu_budget_ms = inner.cpu_budget_ms;
         let stall_ceiling_ms = inner.stall_ceiling_ms;
@@ -5278,7 +5744,9 @@ impl SnubberNode {
                 // waiter. The baton never stops — a cancelled task must
                 // not hold a slot hostage.
                 state.revoke();
-                inner.in_flight = inner.in_flight.saturating_sub(1);
+                // The permit was RESERVED, never booked: it goes back
+                // without touching the histogram or the gauge.
+                inner.admission.undo_reserve();
                 let handoff = hand_off_slot(&mut inner);
                 (None, handoff)
             } else {
@@ -5295,7 +5763,7 @@ impl SnubberNode {
                 // A genuinely free slot goes to the next waiter — as a
                 // RESERVATION, so a fresh arrival cannot barge in front
                 // of it either.
-                let handoff = if inner.in_flight < inner.max_in_flight {
+                let handoff = if inner.admission.in_flight() < inner.max_in_flight {
                     hand_off_slot(&mut inner)
                 } else {
                     None
@@ -5378,7 +5846,7 @@ impl SnubberNode {
     fn snapshot_stats_no_alloc(inner: &NodeInner) -> SnubberStats {
         let s = &inner.stats;
         SnubberStats {
-            total_started: s.total_started,
+            total_started: inner.admission.total_started(),
             committed: s.committed,
             explicit_aborts: s.explicit_aborts,
             poisoned_rejected: s.poisoned_rejected,
@@ -5590,8 +6058,10 @@ impl SnubberNode {
                     // policy weld the breaker OPEN after the first report.
                     let streak_off = inner.trip_after_failures == 0;
                     let window_off = inner.failure_window == 0;
-                    if inner.breaker != BreakerState::HalfOpen && !(streak_off && window_off) {
-                        inner.breaker = BreakerState::Open;
+                    if inner.admission.breaker() != BreakerState::HalfOpen
+                        && !(streak_off && window_off)
+                    {
+                        inner.admission.set_breaker(BreakerState::Open);
                         inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
                         inner.stats.breaker_state = BreakerState::Open;
                     }
@@ -5802,16 +6272,25 @@ fn push_flight_inner(inner: &mut NodeInner, slot: FlightSlot) {
 /// would have to be empty, which `in_flight > 0` forbids.
 #[inline]
 fn preempt_victims(inner: &NodeInner, priority: Priority) -> bool {
-    if inner.in_flight == 0 || priority.code() == 0 {
+    let book = &inner.admission;
+    // The aggregate is read BEFORE the histogram: a settle between the two
+    // reads can only make the comparison FAIL (a lost preemption request),
+    // never name a victim that is not there.
+    let count = book.in_flight();
+    if count == 0 || priority.code() == 0 {
         return false;
     }
+    let lanes = book.lanes();
     match inner.preempt_policy {
         PreemptPolicy::BackgroundOnly => {
-            priority.may_preempt() && inner.lane_in_flight[0] == inner.in_flight
+            // Every live holder must be Background: the senior lanes must
+            // be EMPTY (an equal-or-senior holder never yields — no
+            // inversion) and the histogram must cover the whole occupancy.
+            priority.may_preempt() && lanes[0] == count && lanes[1] == 0 && lanes[2] == 0
         }
         PreemptPolicy::StrictSenior => {
             let senior = (priority.code() as usize).min(Priority::MAX_INDEX);
-            inner.lane_in_flight[senior..Priority::COUNT]
+            lanes[senior..Priority::COUNT]
                 .iter()
                 .fold(0usize, |sum, &n| sum.saturating_add(n))
                 == 0
@@ -5821,7 +6300,7 @@ fn preempt_victims(inner: &NodeInner, priority: Priority) -> bool {
 
 /// Release one armed slot on a settle path (Phase 1 preemption books).
 ///
-/// Integers only, cannot panic: `in_flight`/`queued` come home exactly
+/// Integers only, cannot panic: the live occupancy comes home exactly
 /// once, the guard's lane is subtracted from the live histogram, and the
 /// last settling victim clears a pending cooperative `preempt_requested`
 /// — the flag lives until the node fully drains, so a victim that only
@@ -5831,14 +6310,13 @@ fn preempt_victims(inner: &NodeInner, priority: Priority) -> bool {
 /// double-bookkeeping.
 #[inline]
 fn release_slot_inner(inner: &mut NodeInner, lane: usize) {
-    inner.in_flight = inner.in_flight.saturating_sub(1);
-    inner.queued = inner.queued.saturating_sub(1);
-    let lane = lane.min(Priority::MAX_INDEX);
-    inner.lane_in_flight[lane] = inner.lane_in_flight[lane].saturating_sub(1);
-    if inner.in_flight == 0 {
+    // The occupancy lives in the lock-free book: the histogram moves FIRST
+    // (inside `release`), then the aggregate — so the histogram can never
+    // exceed the aggregate at any instant.
+    inner.admission.release(lane);
+    if inner.admission.in_flight() == 0 {
         inner.preempt_requested = false;
     }
-    hard_clamp_slots(inner);
 }
 
 /// Hand the node's free slot to the NEXT queued waiter.
@@ -5857,12 +6335,26 @@ fn hand_off_slot(inner: &mut NodeInner) -> Option<core::task::Waker> {
     // a HINT, and a hinted waiter re-parks at the BACK of the queue —
     // that scrambles the very order the queue promises. The queue stays
     // untouched; the next settle that really frees a slot hands it over.
-    if inner.in_flight >= inner.max_in_flight {
+    if inner.admission.in_flight() >= inner.max_in_flight {
         return None;
     }
-    let waiter = inner.waiters.pop_front()?;
+    // The permit travels WITH the waiter: the slot is RESERVED now (the
+    // aggregate moves, the histogram does not — a reservation is not yet
+    // an admission) and the waiter redeems it on its next poll.
+    //
+    // The ceiling is the bulkhead limit, NOT the overbook limit: a
+    // hand-off TRANSFERS a freed slot, it never overbooks. A fast-path
+    // admission that took the freed slot in between makes the reserve
+    // fail, and the wake stays a hint (the waiter re-parks).
+    if !inner.admission.reserve(inner.max_in_flight) {
+        return None;
+    }
+    let Some(waiter) = inner.waiters.pop_front() else {
+        // Nobody to hand it to: the reservation goes straight back.
+        inner.admission.undo_reserve();
+        return None;
+    };
     waiter.state.grant();
-    inner.in_flight = inner.in_flight.saturating_add(1);
     Some(waiter.waker)
 }
 /// Owned fallout of [`SnubberNode::record_locked`]: everything the caller
@@ -6154,15 +6646,15 @@ fn streak_trip_locked(inner: &mut NodeInner) {
     if trips == 0 || inner.consecutive_failures < trips {
         return;
     }
-    match inner.breaker {
+    match inner.admission.breaker() {
         BreakerState::Closed => {
-            inner.breaker = BreakerState::HalfOpen;
+            inner.admission.set_breaker(BreakerState::HalfOpen);
             inner.half_open_probe = false;
             inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
             inner.stats.breaker_state = BreakerState::HalfOpen;
         }
         BreakerState::Open => {
-            inner.breaker = BreakerState::HalfOpen;
+            inner.admission.set_breaker(BreakerState::HalfOpen);
             inner.half_open_probe = false;
             inner.stats.breaker_state = BreakerState::HalfOpen;
         }
@@ -6355,9 +6847,9 @@ fn note_outcome(inner: &mut NodeInner, failed: bool) {
         if inner.window_outcomes >= inner.failure_window as u64 {
             let pct = inner.window_failures.saturating_mul(100) / inner.window_outcomes.max(1);
             if pct >= inner.failure_threshold_percent as u64
-                && inner.breaker == BreakerState::Closed
+                && inner.admission.breaker() == BreakerState::Closed
             {
-                inner.breaker = BreakerState::HalfOpen;
+                inner.admission.set_breaker(BreakerState::HalfOpen);
                 inner.half_open_probe = false;
                 inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
                 inner.stats.breaker_state = BreakerState::HalfOpen;
@@ -6801,7 +7293,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             inner.stats.window_outcomes = inner.window_outcomes;
             inner.stats.window_failures = inner.window_failures;
             if is_probe {
-                inner.breaker = BreakerState::Closed;
+                inner.admission.set_breaker(BreakerState::Closed);
                 inner.half_open_probe = false;
                 inner.stats.breaker_state = BreakerState::Closed;
             }
@@ -6885,7 +7377,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // wedged in HalfOpen (every admission read "probe in flight").
         // Matches `abort()`: re-open so the cooling window restarts.
         if self.is_probe {
-            inner.breaker = BreakerState::Open;
+            inner.admission.set_breaker(BreakerState::Open);
             inner.half_open_probe = false;
             inner.stats.breaker_state = BreakerState::Open;
         }
@@ -6999,7 +7491,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             // failed probe still re-opens: a probe that aborts confirmed
             // the downstream is still degraded.
             if is_probe {
-                inner.breaker = BreakerState::Open;
+                inner.admission.set_breaker(BreakerState::Open);
                 inner.half_open_probe = false;
                 inner.stats.breaker_state = BreakerState::Open;
             }
@@ -7023,7 +7515,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
     ///
     /// Bullet 3 — slot leak, CLOSED BY CONSTRUCTION (not by audit):
     /// every settle path (`commit` / `abort` / `check_timeout` timeout /
-    /// THIS function) decrements `in_flight` + `queued` exactly once,
+    /// THIS function) releases the live occupancy exactly once,
     /// guarded by `self.settled`. The slot lifetime == the guard lifetime:
     /// success, `?`, panic, timeout — the counter always comes home.
     /// `EvictOldest` admission deliberately overbooks by one (the evicted
@@ -7056,7 +7548,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         streak_trip_locked(&mut inner);
         // Probe that settled implicitly: downstream still degraded → back to Open.
         if self.is_probe {
-            inner.breaker = BreakerState::Open;
+            inner.admission.set_breaker(BreakerState::Open);
             inner.half_open_probe = false;
             inner.stats.breaker_state = BreakerState::Open;
         }
