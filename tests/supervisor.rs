@@ -519,7 +519,13 @@ fn supervisor_with_lease_terminates_hung_worker_and_rescues_token() {
     // Simulate worker process hanging in a deadlocked rollback/I/O:
     // Holds the pipe open (silence, no EOF, no commit) until supervisor terminates it.
     let worker_thread = std::thread::spawn(move || {
+        // Bounded by a WALL-CLOCK deadline: an unbounded poll is a hang,
+        // not a wait (F21/F45).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !worker_term_signal.load(Ordering::SeqCst) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         // Simulated OS termination: drops write handle, emitting EOF on reader
@@ -528,6 +534,7 @@ fn supervisor_with_lease_terminates_hung_worker_and_rescues_token() {
 
     // Warm up monotonic clock so now_ms() > 0
     let _warmup = SnubberNode::builder("_warmup2").build();
+    // MIRI-SLEEP: the monotonic clock needs a non-zero base; this is a budget wait, not an ordering primitive.
     std::thread::sleep(Duration::from_millis(2));
 
     let reader = ChannelReader {
@@ -550,27 +557,36 @@ fn supervisor_with_lease_terminates_hung_worker_and_rescues_token() {
         .send(payload)
         .expect("send token");
 
-    // Wait until drain processes the armed token
-    let mut spins = 0u32;
-    while drain.idle_ms() == 0 && spins < 5_000 {
+    // Wait until drain processes the armed token. Bounded by a WALL-CLOCK
+    // deadline, not by a retry count: a count-bounded spin can retire
+    // before the drain thread ever gets a timeslice (F21/F45).
+    let token_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while drain.idle_ms() == 0 {
+        assert!(
+            std::time::Instant::now() < token_deadline,
+            "the drain never processed the armed token"
+        );
         std::thread::sleep(Duration::from_millis(1));
-        spins += 1;
     }
-    assert!(spins < 5_000, "token received");
 
     // Silence lease: 40 ms
     let lease_ms = 40u64;
     let mut killed = false;
 
-    // Supervisor watchdog loop (same logic as run_supervised_guard_with_lease)
-    for _ in 0..100 {
-        if drain.expired(lease_ms) {
-            // Hang timeout triggered! Supervisor terminates hung worker from outside.
-            worker_terminated.store(true, Ordering::SeqCst);
-            killed = true;
+    // Supervisor watchdog loop (same logic as run_supervised_guard_with_lease).
+    // The lease IS a wall-clock budget, so the wait for it must be too:
+    // bounded by a deadline, not by a retry count (F21/F45).
+    let lease_deadline = std::time::Instant::now() + Duration::from_millis(lease_ms + 2_000);
+    while !drain.expired(lease_ms) {
+        if std::time::Instant::now() >= lease_deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if drain.expired(lease_ms) {
+        // Hang timeout triggered! Supervisor terminates hung worker from outside.
+        worker_terminated.store(true, Ordering::SeqCst);
+        killed = true;
     }
 
     assert!(

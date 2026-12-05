@@ -44,6 +44,7 @@ fn sync_intercom_live_inspection_and_directives() {
                 // modes as a stop rather than running through them.
                 _ => return Err("unknown_directive"),
             }
+            // MIRI-SLEEP: the worker polls a directive; the order comes from the directive handshake, not from the poll interval.
             std::thread::sleep(Duration::from_millis(1));
         }
 
@@ -88,6 +89,7 @@ fn sync_intercom_live_inspection_and_directives() {
     let paused_progress = handle.inspect().progress;
 
     // Verify worker didn't move while paused
+    // MIRI-SLEEP: belt-and-braces check that the paused worker did not move; the pause GATE holds it, not the duration.
     std::thread::sleep(Duration::from_millis(10));
     assert_eq!(handle.inspect().progress, paused_progress);
 
@@ -118,6 +120,7 @@ fn sync_intercom_cancel_directive_aborts_immediately() {
         loop {
             match conduit.check_directive() {
                 Directive::Cancel(reason) => return Err(reason),
+                // MIRI-SLEEP: the worker polls for the cancel directive; the order comes from the directive, not from the poll interval.
                 _ => std::thread::sleep(Duration::from_millis(1)),
             }
         }

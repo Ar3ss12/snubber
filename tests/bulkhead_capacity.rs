@@ -42,6 +42,7 @@ fn bulkhead_pushes_back_and_counts_every_bounce() {
                 match n.enter(ep, ep, || {}) {
                     Ok(g) => {
                         STARTED.fetch_add(1, Ordering::SeqCst);
+                        // MIRI-SLEEP: the hold is what makes the bulkhead bite; the conservation counters, not the duration, prove the outcome.
                         std::thread::sleep(std::time::Duration::from_micros(200));
                         g.commit();
                         SETTLED.fetch_add(1, Ordering::SeqCst);
@@ -337,7 +338,10 @@ fn zero_wait_caller_admits_a_slot_freed_during_friction() {
             })
             .friction_fn(|_in_flight, _max| {
                 IN_FRICTION.store(true, Ordering::SeqCst);
-                while !RELEASED.load(Ordering::SeqCst) {
+                // Bounded by a WALL-CLOCK deadline: an unbounded poll is a
+                // hang, not a wait (F21/F45).
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !RELEASED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 0

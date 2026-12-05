@@ -8,6 +8,29 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ### Tests
 
+- The Miri lane got a law and a tripwire: a sleep is a WALL-CLOCK BUDGET,
+  never an ORDER. The CI Miri lane failed
+  `tests/backpressure.rs::adaptive_block_parks_on_friction_then_admits` with
+  "admitted after friction park: BulkheadFull" -- the library was right (the
+  node parks the caller for the whole friction window, re-checks the bulkhead
+  and refuses if the slot is still full), the TEST was wrong: it ordered two
+  threads with a `sleep(10ms)` and hoped the commit landed before the parked
+  caller woke. The friction curve runs in PHASE B (outside the node lock) and
+  is the exact moment the caller commits to the park, so it is now the
+  announcement point -- and it is a TWO-PHASE barrier: the curve announces,
+  then waits for the slot to be free, and only then returns the park length,
+  so the park runs with the slot already free and the post-park re-check
+  cannot miss it whatever the virtual clock does. The new tripwire
+  (`tests/doc_sync.rs::test_the_miri_lane_never_orders_two_threads_by_a_bare_sleep`)
+  reads the Miri lane from `.github/workflows/ci.yml` and fires on every
+  `thread::sleep` in a lane suite that spawns threads and is neither a
+  deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
+  replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
+  count-bounded waits, a lease wait bounded by a retry count).
+- The suite is now **718 passed / 0 failed / 7 ignored** (83 unit + 593
+  integration in 80 files + 42 doc-tests). The count is the TESTS, not the
+  `test result:` LINES: a captured run can repeat a suite's summary line, and
+  the raw sum over-counts by 26 on this tree.
 - Four new bench rows for the paths 0.8.0 introduced and left unmeasured: the
   live occupancy gauge (`SnubberNode::in_flight` -- one atomic load, no
   mutex), the telemetry name (`NodeLabel::new` -- the visible prefix plus an

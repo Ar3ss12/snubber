@@ -33,10 +33,57 @@ fn stale_and_poison_carry_no_pressure() {
     assert!(EnterError::RateLimited.backpressure().is_some());
 }
 
+// The caller parks on friction (AdaptiveBlock) and is admitted once the
+// slot frees. The ORDER of the two events IS the contract, so the test
+// synchronizes them with a HANDSHAKE -- never with a sleep.
+//
+// F45: `sleep(10ms)` + "hope the commit beats the park" is a wall-clock
+// GUESS, not a synchronization. The parked caller runs on the friction
+// clock (the node parks it for the whole window) while the main thread
+// runs on its own: if the main thread wakes late, the parked caller
+// re-checks a STILL FULL bulkhead and refuses with `BulkheadFull` --
+// the library behaved exactly as documented and the test still failed.
+// Under Miri the virtual clock makes that window narrow enough to lose
+// (the CI Miri lane failed this test with "admitted after friction
+// park: BulkheadFull"), so a sleep here is a FLAKE waiting for a host.
+//
+// The friction curve runs in PHASE B (outside the node lock) and is the
+// exact moment the caller commits to the park, so it is the BARRIER: the
+// curve announces, then WAITS for the slot to be free, and only then
+// returns the park length. The park therefore runs with the slot already
+// free, so the post-park re-check cannot miss it whatever the clock does.
+// MEASURED 2026-12-05: the one-phase handshake (announce, then free the
+// slot) still failed under Miri with the same BulkheadFull -- the clock
+// had already moved on. The two-phase barrier passes 5/5.
 #[test]
 fn adaptive_block_parks_on_friction_then_admits() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static AT_FRICTION: AtomicBool = AtomicBool::new(false);
+    static SLOT_FREED: AtomicBool = AtomicBool::new(false);
+    static FRICTION_CALLS: AtomicU64 = AtomicU64::new(0);
+
+    // The curve is the announcement AND the barrier: the caller parks ON
+    // the curve, so the curve is where the caller stops. It returns only
+    // after the slot is free -- the park that follows therefore happens
+    // with a free slot, and the post-park re-check cannot miss it.
+    fn announce(_in_flight: u32, _max: u32) -> u64 {
+        FRICTION_CALLS.fetch_add(1, Ordering::SeqCst);
+        AT_FRICTION.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !SLOT_FREED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slot was never freed while the caller waited on the friction curve"
+            );
+            std::thread::yield_now();
+        }
+        100
+    }
+
     let node = SnubberNode::builder("pace/adaptive")
         .max_in_flight(1)
+        .friction_fn(announce)
         .backpressure(BackpressurePolicy::AdaptiveBlock {
             max_wait_ms: 100,
             shed_deeper_than: None,
@@ -44,14 +91,39 @@ fn adaptive_block_parks_on_friction_then_admits() {
         .build();
     let probe = node.enter(1, 1, || {}).expect("first slot");
     let n2 = node.clone();
-    let parked = std::thread::spawn(move || n2.enter(2, 2, || {}));
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    let parked = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let admitted = n2.enter(2, 2, || {});
+        (admitted, started.elapsed())
+    });
+    // HANDSHAKE: the second caller reached the friction curve, so it is
+    // committed to the park. Bounded by a WALL-CLOCK deadline -- a wait
+    // bounded by a count retires before the other thread ever gets a
+    // timeslice (F21).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !AT_FRICTION.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second caller never reached the friction curve"
+        );
+        std::thread::yield_now();
+    }
+    // The slot frees BEFORE the curve returns, so the caller parks with a
+    // free slot: the wake order of the virtual clock cannot decide the
+    // outcome any more.
     probe.commit();
-    parked
-        .join()
-        .expect("thread")
-        .expect("admitted after friction park")
-        .commit();
+    SLOT_FREED.store(true, Ordering::SeqCst);
+    let (admitted, parked_for) = parked.join().expect("thread");
+    admitted.expect("admitted after friction park").commit();
+    assert_eq!(
+        FRICTION_CALLS.load(Ordering::SeqCst),
+        1,
+        "the friction curve ran once: the caller really parked"
+    );
+    assert!(
+        parked_for.as_millis() >= 100,
+        "the caller parked for the friction window: {parked_for:?}"
+    );
     assert_eq!(node.stats().committed, 2);
 }
 

@@ -3030,6 +3030,242 @@ fn wait_block_end(lines: &[&str], header: usize) -> usize {
     }
     lines.len().saturating_sub(1)
 }
+/// F45: in the Miri lane a SLEEP is not a synchronization.
+///
+/// The lane interprets every thread on ONE host core, so a test that
+/// orders two threads by a DURATION races the interpreter: the park of
+/// the caller and the sleep of the main thread are two independent
+/// clocks, and the loser of that race sees a state the test never asked
+/// for. The CI Miri lane failed
+/// `tests/backpressure.rs::adaptive_block_parks_on_friction_then_admits`
+/// with "admitted after friction park: BulkheadFull" -- the library was
+/// RIGHT (park, re-check, refuse), the sleep was the bug. The same shape
+/// passes on a fast host and fails on a slow one: a flake that ships.
+///
+/// THE LAW: a test in the Miri lane that spawns threads may not use a
+/// bare `thread::sleep` as its ordering primitive. It must order the
+/// threads with an explicit handshake -- an atomic, a channel, or a
+/// deadline-bounded poll -- or mark the sleep with `MIRI-SLEEP:` and say
+/// why that sleep is a WALL-CLOCK BUDGET and not an ordering barrier.
+///
+/// The lane is read from the CI workflow, so a suite added to the lane is
+/// covered the moment it lands there.
+#[test]
+fn test_the_miri_lane_never_orders_two_threads_by_a_bare_sleep() {
+    let ci = std::fs::read_to_string(".github/workflows/ci.yml").expect("read ci.yml");
+    let suites = miri_lane_suites(&ci);
+    assert!(
+        !suites.is_empty(),
+        "TRIPWIRE FIRED: no Miri lane found in .github/workflows/ci.yml -- this scanner reads the lane from CI, so an empty lane means the workflow changed shape and the tripwire now guards nothing"
+    );
+    let mut offenders: Vec<String> = Vec::new();
+    for suite in &suites {
+        let path = std::path::Path::new("tests").join(format!("{suite}.rs"));
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let lines: Vec<&str> = source.lines().collect();
+        for func in top_level_functions(&source) {
+            // A `#[cfg_attr(miri, ignore)]` test never runs in the lane, so
+            // it cannot break the lane.
+            if func.miri_ignored || !func.body.iter().any(|(_, l)| l.contains("thread::spawn")) {
+                continue;
+            }
+            for (index, line) in &func.body {
+                if !line.contains("thread::sleep") {
+                    continue;
+                }
+                // A declared exception: the sleep is a WALL-CLOCK BUDGET
+                // and the order comes from somewhere else.
+                if line.contains("MIRI-SLEEP:")
+                    || (*index > 0 && lines[index - 1].contains("MIRI-SLEEP:"))
+                {
+                    continue;
+                }
+                // A sleep inside a POLL loop is a poll interval, not an
+                // order: the loop exits on an EVENT and must be bounded by
+                // a deadline (an unbounded poll is a hang, not a wait).
+                let bounded = enclosing_loop(&lines, *index)
+                    .map(|header| {
+                        let end = wait_block_end(&lines, header);
+                        let block = lines[header..=end].join("\n");
+                        block.contains("Instant::now()")
+                            || block.contains(".elapsed()")
+                            || block.contains("deadline")
+                    })
+                    .unwrap_or(false);
+                if !bounded {
+                    offenders.push(format!("{suite}.rs:{} :: {}", index + 1, func.name));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "TRIPWIRE FIRED: a test in the Miri lane orders two threads by a bare thread::sleep -- a wall-clock GUESS, not a synchronization (F45). Use an explicit handshake (an atomic, a channel, or a deadline-bounded poll), or mark the sleep with MIRI-SLEEP: and say why it is a wall-clock budget. Offenders: {offenders:?}"
+    );
+}
+
+/// The suites the CI Miri lane runs, read from the workflow itself.
+///
+/// Two shapes carry the lane: the explicit
+/// `cargo miri test --locked --test <suite>` lines and the leak lane
+/// `for suite in ...; do` list. A `$suite` variable is not a suite name.
+fn miri_lane_suites(ci: &str) -> Vec<String> {
+    let mut suites: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for line in ci.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("for suite in") {
+            pending.push_str(rest);
+            continue;
+        }
+        if !pending.is_empty() {
+            pending.push(' ');
+            pending.push_str(trimmed);
+            if pending.contains("; do") {
+                let body = pending
+                    .split("; do")
+                    .next()
+                    .unwrap_or_default()
+                    .replace("\\", " ");
+                for word in body.split_whitespace() {
+                    push_lane_suite(&mut suites, word);
+                }
+                pending.clear();
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("cargo miri test") {
+            let mut words = rest.split_whitespace();
+            while let Some(word) = words.next() {
+                if word == "--test" {
+                    if let Some(name) = words.next() {
+                        push_lane_suite(&mut suites, name);
+                    }
+                    break;
+                }
+                if !word.starts_with("-") {
+                    break;
+                }
+            }
+        }
+    }
+    suites
+}
+
+/// Add one suite name to the lane list, once.
+fn push_lane_suite(suites: &mut Vec<String>, name: &str) {
+    if name.is_empty() || name.contains("$") || suites.iter().any(|s| s == name) {
+        return;
+    }
+    suites.push(name.to_string());
+}
+
+/// The loop that owns a line: the nearest loop header above it whose
+/// block still contains it.
+fn enclosing_loop(lines: &[&str], index: usize) -> Option<usize> {
+    let indent = wait_indent(lines[index]);
+    for header in (0..index).rev() {
+        let trimmed = lines[header].trim_start();
+        let is_loop_header = trimmed.starts_with("for ")
+            || trimmed.starts_with("while ")
+            || trimmed.starts_with("loop {")
+            || trimmed.starts_with("loop{");
+        if !is_loop_header || wait_indent(lines[header]) >= indent {
+            continue;
+        }
+        if index <= wait_block_end(lines, header) {
+            return Some(header);
+        }
+    }
+    None
+}
+
+/// One top-level function of a test file.
+struct ScanFn<'a> {
+    name: String,
+    /// The body lines with their absolute line numbers.
+    body: Vec<(usize, &'a str)>,
+    /// The function carries `#[cfg_attr(miri, ignore)]`, so it never runs
+    /// in the Miri lane.
+    miri_ignored: bool,
+}
+
+/// The top-level functions of a test file.
+///
+/// rustfmt owns the shape of this tree: a top-level item starts at
+/// column 0, so a function body ends at the next column-0 line that is
+/// not a comment. A nested `fn` inside a test belongs to that test,
+/// not to the lane scan.
+fn top_level_functions(source: &str) -> Vec<ScanFn<'_>> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out: Vec<ScanFn<'_>> = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+        let is_fn = indent == 0
+            && (trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("async fn ")
+                || trimmed.starts_with("pub async fn "));
+        if !is_fn {
+            index += 1;
+            continue;
+        }
+        // The attributes above the function: a `#[cfg_attr(miri, ignore)]`
+        // test never runs in the lane.
+        let mut miri_ignored = false;
+        let mut look = index;
+        while look > 0 {
+            let above = lines[look - 1].trim();
+            if above.starts_with("#[") {
+                if above.contains("miri") && above.contains("ignore") {
+                    miri_ignored = true;
+                }
+                look -= 1;
+                continue;
+            }
+            if above.is_empty() || above.starts_with("//") {
+                look -= 1;
+                continue;
+            }
+            break;
+        }
+        let signature = trimmed
+            .strip_prefix("pub async fn ")
+            .or_else(|| trimmed.strip_prefix("pub fn "))
+            .or_else(|| trimmed.strip_prefix("async fn "))
+            .or_else(|| trimmed.strip_prefix("fn "))
+            .unwrap_or(trimmed);
+        let name = signature
+            .split("(")
+            .next()
+            .unwrap_or("<fn>")
+            .trim()
+            .to_string();
+        let mut body: Vec<(usize, &str)> = Vec::new();
+        let mut cursor = index + 1;
+        while cursor < lines.len() {
+            let inner = lines[cursor];
+            let inner_indent = inner.len() - inner.trim_start().len();
+            let content = inner.trim();
+            if inner_indent == 0 && !content.is_empty() && !content.starts_with("//") {
+                break;
+            }
+            body.push((cursor, inner));
+            cursor += 1;
+        }
+        out.push(ScanFn {
+            name,
+            body,
+            miri_ignored,
+        });
+        index = cursor.max(index + 1);
+    }
+    out
+}
 
 /// The docs must never carry a QUOTATION MARKER instead of a backtick.
 ///

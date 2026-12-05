@@ -56,6 +56,7 @@ fn critical_preempts_pure_background_cooperatively() {
                             SETTLED.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
+                        // MIRI-SLEEP: the victim polls its conduit; the order comes from the directive, not from the poll interval.
                         _ => std::thread::sleep(std::time::Duration::from_millis(1)),
                     }
                 }
@@ -227,15 +228,20 @@ fn critical_never_forces_uncooperative_worker() {
             })
             .expect("uncooperative background arms the slot");
         assert_eq!(guard.priority(), Priority::Background);
+        // MIRI-SLEEP: the uncooperative worker HOLDS the slot; the order comes from the slot being armed, not from the duration.
         std::thread::sleep(std::time::Duration::from_millis(300));
         guard.commit();
     });
 
-    // Wait until the slot is really held.
-    for _ in 0..2000 {
-        if node.lane_in_flight() == [1, 0, 0] {
-            break;
-        }
+    // Wait until the slot is really held. Bounded by a WALL-CLOCK
+    // deadline, not by a retry count: a count-bounded spin can retire
+    // before the other thread ever gets a timeslice (F21/F45).
+    let armed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while node.lane_in_flight() != [1, 0, 0] {
+        assert!(
+            std::time::Instant::now() < armed_deadline,
+            "the background worker never armed its slot"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(node.lane_in_flight(), [1, 0, 0]);
