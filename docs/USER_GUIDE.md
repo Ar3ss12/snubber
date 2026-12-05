@@ -149,10 +149,6 @@ the body sooner), the 0.6-shaped `poll_rollback(&node, my_budget_ms)` still
 takes it explicitly — it can be stricter than the builder, but it can no
 more manufacture age than the node form.
 
-The verdict names ONE transaction: the OLDEST live body, with that body's
-own age. A body that settles releases its record, so the next body never
-inherits a dead body's age.
-
 **What to do instead of re-locking the foreign mutex.** Queue the
 compensating action (a lock-free send, an atomic flag) and let the thread
 that owns the lock apply it after your body returns. If the lock is truly
