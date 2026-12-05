@@ -855,7 +855,7 @@ fn artifact_measurements(text: &str) -> Vec<(f64, bool, String)> {
 /// constant, two oracles: BENCHMARKS.md used to carry its own copy of the
 /// path in prose and `doc_sync` carried it twice, so a refreshed snapshot
 /// could be pointed at by one reader and missed by the other.
-const BENCH_ARTIFACT: &str = "docs/evidence/2026-12-05_bench_snapshot_barge_transfer.md";
+const BENCH_ARTIFACT: &str = "docs/evidence/2026-12-05_bench_snapshot_observer_rows.md";
 
 /// Measured latencies have exactly one home in the public docs:
 /// BENCHMARKS.md. Every `~<number>` citation there must round or truncate

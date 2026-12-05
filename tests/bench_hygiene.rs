@@ -90,6 +90,8 @@ const PER_SAMPLE_ALLOC: &[(&str, &str)] = &[
     ("report_snapshot_4_lanes", "pool.report()"),
     ("report_snapshot_4_lanes", "report()"),
     ("expired_lanes_4_lanes", "expired_lanes("),
+    ("node_set_snapshots", "snapshots("),
+    ("diagnostic_line_hash", "diagnostic_line("),
 ];
 
 /// Benches whose argument is BUILT per sample but must be built in the
@@ -119,6 +121,10 @@ const COVERED: &[&str] = &[
     "gateway_send_throttled_latch",
     "conduit_check_directive",
     "node_next_sequence",
+    "node_in_flight",
+    "node_label_new",
+    "node_set_snapshots",
+    "diagnostic_line_hash",
     "node_stats_snapshot",
     "stats_telemetry_math",
     "erased_enter_auto_commit",

@@ -4,6 +4,25 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
+## Unreleased
+
+### Tests
+
+- Four new bench rows for the paths 0.8.0 introduced and left unmeasured: the
+  live occupancy gauge (`SnubberNode::in_flight` -- one atomic load, no
+  mutex), the telemetry name (`NodeLabel::new` -- the visible prefix plus an
+  FNV-1a of the FULL name), the multi-node board (`NodeSet::snapshots` --
+  four cold snapshots) and the one-line verdict (`diagnostic_line` -- the
+  FNV-1a hash a user pastes into a bug report). The bench harness publishes
+  68 rows now.
+- The bench was re-measured on the RELEASED 0.8.0 code and the evidence
+  artifact was replaced:
+  `docs/evidence/2026-12-05_bench_snapshot_observer_rows.md`. `BENCHMARKS.md`
+  cites that file and no other, and the doc gate re-derives every latency
+  number from it. The deltas against the previous artifact are the HOST's
+  noise floor, not a claim: the rows no code change could touch moved as
+  much as the contended ones.
+
 ## 0.8.0 — 2026-12-05
 
 The admission fast path is LOCK-FREE: a minted-coordinate admission claims

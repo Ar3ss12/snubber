@@ -253,6 +253,16 @@ fn bench_telemetry(c: &mut Criterion) {
         b.iter(|| black_box(node.next_sequence()));
     });
 
+    // The live occupancy gauge: ONE atomic load on the admission book,
+    // no mutex, no allocation. This is the dashboard's depth read, and
+    // the number it reads is the SAME counter the fast path claims slots
+    // in -- a gauge that could disagree with the bulkhead would be worse
+    // than no gauge.
+    let gauge = SnubberNode::builder("bench_gauge").build();
+    g.bench_function("node_in_flight", |b| {
+        b.iter(|| black_box(gauge.in_flight()));
+    });
+
     // Stats snapshot under the node lock (cold-path telemetry read).
     g.bench_function("node_stats_snapshot", |b| {
         let node = SnubberNode::builder("bench_stats").build();
@@ -1011,6 +1021,17 @@ fn bench_extensibility(c: &mut Criterion) {
         b.iter(|| black_box(owned_name.as_str()));
     });
 
+    // The 0.8 telemetry name: the visible prefix (cut on a char
+    // boundary) plus an FNV-1a of the FULL name, so a long runtime name
+    // stays readable AND unique. Fixed-size, no allocation.
+    g.bench_function("node_label_new", |b| {
+        b.iter(|| {
+            black_box(snubber::NodeLabel::new(black_box(
+                "bench/node-with-a-very-long-runtime-name",
+            )))
+        });
+    });
+
     g.finish();
 }
 
@@ -1225,6 +1246,44 @@ fn bench_cold_evidence(c: &mut Criterion) {
             },
             criterion::BatchSize::SmallInput,
         );
+    });
+
+    // The multi-node board: four registered nodes, one cold snapshot
+    // each. The board hands out a FRESH vector per call, so the
+    // allocation IS the measured API -- hoisting it would time a
+    // different function (declared in the hygiene gate).
+    let board_nodes: Vec<SnubberNode> = (0..4)
+        .map(|index| SnubberNode::builder(format!("bench/board-{index}")).build())
+        .collect();
+    let mut board = snubber::NodeSet::new();
+    for node in &board_nodes {
+        board.register(node);
+    }
+    g.bench_function("node_set_snapshots", |b| {
+        b.iter(|| black_box(board.snapshots()));
+    });
+
+    // The one-line verdict a user pastes into a bug report: an FNV-1a
+    // hash over the counters plus the anomaly, carrying the node NAME.
+    // The line is built per call, so its allocation is part of the
+    // measured API (declared in the hygiene gate).
+    let diag_node = SnubberNode::builder("bench/diag").build();
+    let diag_label = snubber::NodeLabel::new("bench/diag");
+    let diag_snap = diag_node.snapshot_v1();
+    let diag_anomaly = snubber::Anomaly {
+        kind: snubber::AnomalyKind::Bottleneck,
+        node: diag_label,
+        pct: 42,
+        count: 120,
+    };
+    g.bench_function("diagnostic_line_hash", |b| {
+        b.iter(|| {
+            black_box(snubber::diagnostic_line(
+                black_box(&diag_label),
+                black_box(&diag_anomaly),
+                black_box(&diag_snap),
+            ))
+        });
     });
 
     g.finish();
