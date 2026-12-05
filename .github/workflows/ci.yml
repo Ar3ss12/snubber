@@ -448,6 +448,10 @@ jobs:
           # `cfg_attr(miri, ignore)` because its assertion is a wall-clock
           # deadline and Miri interprets the slot holder's spins.
           cargo miri test --locked --test async_primitives
+          # The SUPERVISOR and STATE-HANDOFF suites drive the drain over a
+          # bounded CHANNEL pipe (F43): no TCP socket, so the EOF is the
+          # drop of the writer and the suites run under Miri on every
+          # platform -- Windows included.
           cargo miri test --locked --test supervisor
           cargo miri test --locked --test supervisor_restart
           cargo miri test --locked --test diagnostics
@@ -502,15 +506,19 @@ jobs:
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
   # allocation still owned at process exit fails the suite.
   #
-  # Excluded on purpose (this lane intentionally mirrors the 3a suite set):
+  # Excluded on purpose (this lane mirrors the 3a suite set, plus the two
+  # socket-free 3b suites):
   #   * tests/channel.rs:13 four_senders_one_host_reject_new
   #     -- sleep-based throttle retry needs real time (cfg_attr(miri, ignore))
   #   * tests/task_engine.rs:296 spurious_repolls_do_not_reset_the_ttl_clock
   #     -- wall-clock TTL margins (cfg_attr(miri, ignore))
-  #   * the 3b concurrency suites -- wall-clock deadlines, process spawns and
-  #     grace windows that Miri cannot schedule deterministically; every
-  #     allocation-ownership path they exercise is already covered by the
-  #     3a suites above (guard, erased, conduit, watchdog, ...).
+  #   * the rest of the 3b concurrency suites -- wall-clock deadlines,
+  #     process spawns and grace windows that Miri cannot schedule
+  #     deterministically; every allocation-ownership path they exercise
+  #     is already covered by the 3a suites above (guard, erased, conduit,
+  #     watchdog, ...).
+  #   supervisor + state_handoff ARE in this lane: their pipe is a bounded
+  #   channel (F43), so they allocate and unwind deterministically.
   miri-leaks:
     name: Miri Leak Checking (no -Zmiri-ignore-leaks)
     needs: quality
@@ -541,7 +549,7 @@ jobs:
           cargo miri test --locked --lib
           for suite in guard scoped_transactions erased invariants memory_boundary \
               circuit_breaker bulkhead_capacity conduit priority_preemption policy \
-              node_stats presets watchdog input_boundary; do
+              node_stats presets watchdog input_boundary supervisor state_handoff; do
             cargo miri test --locked --test "$suite"
           done
 

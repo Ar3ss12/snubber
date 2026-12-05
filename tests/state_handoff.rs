@@ -1,4 +1,6 @@
 //! State handoff and digest verification: CRC integrity and chunk reassembly.
+mod common;
+
 use snubber::STATE_LEN;
 #[test]
 fn len_is_cache_line() {
@@ -33,33 +35,26 @@ fn the_digest_readers_bound_check_every_field() {
 #[test]
 fn digest_42_survives() {
     use snubber::{StateDigest, OP_STATE};
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
     let mut bytes = [0u8; 64];
     bytes[0] = 42;
     let digest = StateDigest::new(bytes);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
-    let addr = listener.local_addr().expect("addr");
+    // A socket-free pipe stand-in: the writer sends the noise and the
+    // frames, then DROPS the writer -- the drop IS the EOF. Loopback TCP
+    // was the old stand-in; the EOF then depended on the platform socket
+    // semantics (Miri accepted the socket but never handed the reader
+    // the peer close).
+    let (tx, pipe) = common::ChannelPipe::pair(4);
     let wh = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("c");
-        w.write_all(b"noise\n").unwrap();
+        tx.send(b"noise\n");
         for f in digest.to_frames() {
             assert_eq!(f.opcode, OP_STATE);
-            w.write_all(&f.to_bytes()).unwrap();
+            tx.send(&f.to_bytes());
         }
-        w.flush().unwrap();
+        // The writer drops here -> EOF.
     });
-    let (reader, _) = listener.accept().expect("a");
-    let drain = snubber::PipeDrain::spawn(reader);
+    let drain = snubber::PipeDrain::spawn(pipe);
     wh.join().expect("w");
-    let start = std::time::Instant::now();
-    while !drain.eof() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "timeout waiting for EOF"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    common::wait_for_eof(&drain);
     let recovered = drain.take_state().expect("kept");
     assert_eq!(recovered.bytes[0], 42);
     assert_eq!(recovered, digest);
@@ -69,70 +64,46 @@ fn digest_42_survives() {
 #[test]
 fn torn_half_dropped_last_whole_kept() {
     use snubber::StateDigest;
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
     let mut g = [0u8; 64];
     g[0] = 7;
     let initial = StateDigest::new(g);
     let mut t = [0u8; 64];
     t[0] = 9;
     let torn = StateDigest::new(t);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("l");
-    let addr = listener.local_addr().expect("a");
+    let (tx, pipe) = common::ChannelPipe::pair(4);
     let wh = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("c");
         for f in initial.to_frames() {
-            w.write_all(&f.to_bytes()).unwrap();
+            tx.send(&f.to_bytes());
         }
         let fr = torn.to_frames();
-        w.write_all(&fr[0].to_bytes()).unwrap();
-        w.write_all(&fr[1].to_bytes()).unwrap();
-        w.flush().unwrap();
+        tx.send(&fr[0].to_bytes());
+        tx.send(&fr[1].to_bytes());
+        // The writer drops here -> EOF.
     });
-    let (reader, _) = listener.accept().expect("a");
-    let drain = snubber::PipeDrain::spawn(reader);
+    let drain = snubber::PipeDrain::spawn(pipe);
     wh.join().expect("w");
-    let start = std::time::Instant::now();
-    while !drain.eof() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "timeout waiting for EOF"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    common::wait_for_eof(&drain);
     let recovered = drain.last_state().expect("initial");
     assert_eq!(recovered.bytes[0], 7);
 }
 #[test]
 fn corrupted_frame_crc_rejected() {
     use snubber::StateDigest;
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
     let mut b = [0u8; 64];
     b[0] = 11;
     let digest = StateDigest::new(b);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("l");
-    let addr = listener.local_addr().expect("a");
+    let (tx, pipe) = common::ChannelPipe::pair(4);
     let wh = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("c");
         let mut fr = digest.to_frames();
         fr[1].payload[5] ^= 0xFF;
         for f in fr {
-            w.write_all(&f.to_bytes()).unwrap();
+            tx.send(&f.to_bytes());
         }
-        w.flush().unwrap();
+        // The writer drops here -> EOF.
     });
-    let (reader, _) = listener.accept().expect("a");
-    let drain = snubber::PipeDrain::spawn(reader);
+    let drain = snubber::PipeDrain::spawn(pipe);
     wh.join().expect("w");
-    let start = std::time::Instant::now();
-    while !drain.eof() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "timeout waiting for EOF"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    common::wait_for_eof(&drain);
     assert!(drain.last_state().is_none());
 }
 
@@ -168,8 +139,6 @@ fn out_of_range_state_chunk_is_not_chunk_two() {
 #[test]
 fn mismatched_generation_chunks_rejected_by_full_crc() {
     use snubber::StateDigest;
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
 
     let mut a_bytes = [0xAAu8; 64];
     a_bytes[0] = 1;
@@ -179,35 +148,25 @@ fn mismatched_generation_chunks_rejected_by_full_crc() {
     b_bytes[0] = 2;
     let digest_b = StateDigest::new(b_bytes);
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("l");
-    let addr = listener.local_addr().expect("a");
+    let (tx, pipe) = common::ChannelPipe::pair(4);
 
     let wh = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("c");
         let frames_a = digest_a.to_frames();
         let frames_b = digest_b.to_frames();
 
         // Send frames 0 & 1 from revision A
-        w.write_all(&frames_a[0].to_bytes()).unwrap();
-        w.write_all(&frames_a[1].to_bytes()).unwrap();
+        tx.send(&frames_a[0].to_bytes());
+        tx.send(&frames_a[1].to_bytes());
 
         // Send frame 2 from revision B (simulating fragmented/interleaved buffer state)
-        w.write_all(&frames_b[2].to_bytes()).unwrap();
-        w.flush().unwrap();
+        tx.send(&frames_b[2].to_bytes());
+        // The writer drops here -> EOF.
     });
 
-    let (reader, _) = listener.accept().expect("a");
-    let drain = snubber::PipeDrain::spawn(reader);
+    let drain = snubber::PipeDrain::spawn(pipe);
     wh.join().expect("w");
 
-    let start = std::time::Instant::now();
-    while !drain.eof() {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "timeout waiting for EOF"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    common::wait_for_eof(&drain);
 
     // Full CRC mismatch MUST reject the hybrid interleaved revision state
     assert!(

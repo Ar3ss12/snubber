@@ -91,46 +91,32 @@ fn token_roundtrip_is_44_bytes_framed() {
 
 #[test]
 fn drain_filters_println_noise_and_recovers_token() {
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
-    let addr = listener.local_addr().expect("addr");
-
-    let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+    // A socket-free pipe stand-in: the writer sends log noise and one
+    // framed token, then DROPS the writer -- the drop IS the EOF.
+    // Loopback TCP was the old stand-in; it made the EOF depend on the
+    // platform socket semantics (Miri accepted the socket but never
+    // handed the reader the peer close), and the drain path never
+    // needed a socket in the first place.
+    let (tx, pipe) = common::ChannelPipe::pair(4);
     let writer_h = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("connect");
         // Spam arbitrary stdout println noise!
-        w.write_all(b"Connecting to database...\n").unwrap();
-        w.write_all(b"[INFO] GUI initialized in 12ms\n").unwrap();
-        w.write_all(b"User pressed F6\n").unwrap();
+        tx.send(b"Connecting to database...\n");
+        tx.send(b"[INFO] GUI initialized in 12ms\n");
+        tx.send(b"User pressed F6\n");
 
         // Emit framed token (opcode 42, NOT 1 which is OP_HEARTBEAT!)
         let armed = ProcessToken::simple(555, 42, 77);
-        w.write_all(&armed.to_bytes()).unwrap();
+        tx.send(&armed.to_bytes());
 
         // More noise!
-        w.write_all(b"Random frame delta: 5.065ms\n").unwrap();
+        tx.send(b"Random frame delta: 5.065ms\n");
 
-        // Close stream (EOF)
-        drop(w);
-        let _ = tx_done.send(());
+        // The writer drops here -> EOF.
     });
 
-    let (reader, _) = listener.accept().expect("accept");
-    reader
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let drain = PipeDrain::spawn(reader);
+    let drain = PipeDrain::spawn(pipe);
     writer_h.join().expect("writer done");
-    rx_done.recv_timeout(Duration::from_secs(10)).expect("eof");
-
-    let mut spins = 0u32;
-    while !drain.eof() && spins < 10_000 {
-        std::thread::sleep(Duration::from_millis(1));
-        spins += 1;
-    }
+    common::wait_for_eof(&drain);
 
     let token = drain.take_armed().expect("token must survive text noise");
     assert_eq!(token.task, 555);
@@ -140,51 +126,55 @@ fn drain_filters_println_noise_and_recovers_token() {
 
 #[test]
 fn drain_holds_last_armed_and_eof_fires_it() {
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
-    // Anonymous-pipe stand-in on stable `std`: loopback TCP is a byte
-    // stream with kernel buffering + EOF-on-close — same contract as a
-    // `std::process` pipe (drain in real time, EOF means death).
-    // Proves the backpressure fix: reader drains while writer hammers.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
-    let addr = listener.local_addr().expect("addr");
-    let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+    // Commits: enough to make the pipe BUSY. Scaled under Miri (the
+    // interpreter is orders of magnitude slower than native code) and
+    // still enough to prove the point -- a commit for ANOTHER task
+    // never erases an armed rescue.
+    #[cfg(miri)]
+    const COMMITS: u64 = 200;
+    #[cfg(not(miri))]
+    const COMMITS: u64 = 2000;
+    // Frames per chunk: the storm travels in batches, but the ORDER of
+    // the frames is what this test is about.
+    const CHUNK_FRAMES: usize = 64;
+
+    // A BOUNDED channel is the pipe stand-in: the writer waits for the
+    // reader, so the writer finishing PROVES the drain kept up. An OS
+    // socket buffer cannot prove that -- it swallows the whole storm
+    // without the reader running at all -- and the EOF would depend on
+    // the platform socket semantics.
+    let (tx, pipe) = common::ChannelPipe::pair(1);
     let writer_h = std::thread::spawn(move || {
-        let mut w = TcpStream::connect(addr).expect("connect");
-        // Arm token (opcode 7) then 2000 commits — drain must keep up,
-        // kernel buffer must never block the writer.
+        // Arm token (opcode 7) then the storm of commits -- the drain
+        // must keep up and the pipe must never block the writer.
         let mut payload = [0u8; 28];
         payload[0] = 0xEE;
         let armed = ProcessToken::new(4242, 7, payload);
-        w.write_all(&armed.to_bytes()).expect("arm write");
-        for i in 0u64..2000 {
-            let c = ProcessToken::commit(i);
-            w.write_all(&c.to_bytes()).expect("commit write");
+        tx.send(&armed.to_bytes());
+        let mut chunk = Vec::with_capacity(CHUNK_FRAMES * 44);
+        for i in 0..COMMITS {
+            // Task ids far from the armed ones: a commit must never
+            // settle a transaction it does not name.
+            chunk.extend_from_slice(&ProcessToken::commit(10_000 + i).to_bytes());
+            if chunk.len() >= CHUNK_FRAMES * 44 {
+                tx.send(&chunk);
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            tx.send(&chunk);
         }
         // Re-arm one live token, then die WITHOUT commit (abort mid-flight).
         let live = ProcessToken::new(7777, 9, [0xAA; 28]);
-        w.write_all(&live.to_bytes()).expect("live write");
-        drop(w); // EOF — like abort()/SIGKILL closing the pipe.
-        let _ = tx_done.send(());
+        tx.send(&live.to_bytes());
+        // The writer drops here -> EOF, like abort()/SIGKILL closing the pipe.
     });
-    let (reader, _) = listener.accept().expect("accept");
-    reader
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    let drain = PipeDrain::spawn(reader);
+    let drain = PipeDrain::spawn(pipe);
     writer_h.join().expect("writer done");
-    rx_done.recv_timeout(Duration::from_secs(10)).expect("eof");
-    // Spin until the drain observes EOF (reader thread finished).
-    let mut spins = 0u32;
-    while !drain.eof() && spins < 10_000 {
-        std::thread::sleep(Duration::from_millis(1));
-        spins += 1;
-    }
-    assert!(drain.eof(), "drain must observe EOF after death");
+    common::wait_for_eof(&drain);
     // BOTH open transactions come back: 4242 was never settled (the
-    // 0..2000 commits name no arm), so its rescue must survive the
-    // re-arm of 7777. The table hands them back oldest first.
+    // commits name no arm), so its rescue must survive the re-arm of
+    // 7777. The table hands them back oldest first.
     let fired = drain.take_armed_all();
     assert_eq!(fired.len(), 2, "both un-settled transactions fire");
     assert_eq!(fired[0].task, 4242, "the oldest open transaction first");
