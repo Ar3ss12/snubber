@@ -1239,6 +1239,27 @@ still armed, so its death fires the lease event -- and the event says
 `compensation_interrupted`, because the interrupted attempt may have
 landed halfway.
 
+**The manual path: `TrackedGuard::compensate(fut)`.** When you own the
+work yourself, the crate still owns the ORDER. The method consumes the
+guard, awaits your compensation in place and disarms the guard AFTER it
+-- so "disarm before the compensation" has no door:
+
+```rust
+let mut guard = node.enter_auto(|| emergency_cleanup())?;
+guard.set_context(order_id);
+if work_failed() {
+    // The crate runs it and disarms after. The sync body is DISARMED
+    // (never run): this compensation IS the rollback for this failure.
+    guard.compensate(async { gateway.refund(order_id).await }).await?;
+}
+guard.commit();
+```
+
+Same law as `scoped_async`: the slot is held across the compensation,
+the stall verdict is minted, and a cancellation under the compensation
+reaches the reaper with `compensation_interrupted`. The compensation
+must still be idempotent.
+
 Two honest limits:
 
 * the compensation MUST be idempotent -- a scope cancelled DURING the

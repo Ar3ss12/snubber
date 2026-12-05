@@ -1095,6 +1095,13 @@ be HALF-COMPENSATED and the reaper has to compensate AGAIN.
   early stops the lease event from flying, and the compensation is lost
   with nobody to redo it -- the API documents the order, the crate's own
   `scoped_async` keeps it.
+- `TrackedGuard::compensate(fut)` makes that order STRUCTURAL: it
+  CONSUMES the guard, awaits the compensation and disarms it after. The
+  early-disarm footgun has no door there -- the guard is inside the
+  method. The manual path therefore gets the same law as
+  `scoped_async`: the in-place compensation, the slot held across it,
+  the stall verdict, and the `compensation_interrupted` flag if the
+  scope dies under the compensation.
 - The compensation MUST be idempotent: an interruption means the
   business operation may be applied TWICE (half by the interrupted
   attempt, once by the reaper). That is the crate's rollback contract,

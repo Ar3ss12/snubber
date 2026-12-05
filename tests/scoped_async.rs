@@ -271,6 +271,90 @@ fn settle_compensated_disarms_the_body_and_silences_the_reaper() {
     assert_eq!(node.in_flight(), 0);
 }
 
+/// The MANUAL compensation path: the caller owns the work, the crate
+/// owns the ORDER. The compensation is awaited in place and the guard is
+/// disarmed AFTER it -- so "disarm before the compensation" has no door.
+#[test]
+fn a_manual_compensation_disarms_the_body_and_silences_the_reaper() {
+    let (tx, rx) = LeaseChannel::pair(8);
+    let node = SnubberNode::builder("scoped_async/manual")
+        .lease_sink(tx)
+        .build();
+    let ran = AtomicBool::new(false);
+
+    let guard = node
+        .enter_auto(|| {
+            ran.store(true, Ordering::SeqCst);
+        })
+        .expect("slot");
+
+    let out: Result<(), &'static str> = block_on(guard.compensate(async { Ok(()) }));
+    assert!(out.is_ok());
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the body is DISARMED, never run: two owners would mean two refunds"
+    );
+    assert!(
+        rx.try_recv().is_none(),
+        "the compensation happened HERE: the reaper hears nothing"
+    );
+    let stats = node.stats();
+    assert_eq!(stats.explicit_aborts, 1);
+    assert_eq!(stats.implicit_drops, 0);
+    assert_eq!(
+        node.in_flight(),
+        0,
+        "the slot came home with the compensation"
+    );
+}
+
+/// The same manual path, cancelled WHILE the compensation is in flight:
+/// the guard dies ARMED, the emergency body runs (the stack is dead and
+/// nobody is left to run it), and the reaper is told that the previous
+/// attempt may have landed HALFWAY.
+#[test]
+fn a_cancelled_manual_compensation_reaches_the_reaper() {
+    let (tx, rx) = LeaseChannel::pair(8);
+    let node = SnubberNode::builder("scoped_async/manual-cancel")
+        .lease_sink(tx)
+        .build();
+    let ran = AtomicBool::new(false);
+
+    let guard = node
+        .enter_auto(|| {
+            ran.store(true, Ordering::SeqCst);
+        })
+        .expect("slot");
+
+    let mut fut = Box::pin(
+        guard.compensate(async { core::future::pending::<Result<(), &'static str>>().await }),
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "the compensation parks"
+    );
+    drop(fut);
+
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "the EMERGENCY body ran: the stack is dead and nobody is left"
+    );
+    let delivery = rx.try_recv().expect("the reaper was told");
+    assert_eq!(delivery.event.kind, Some(FaultKind::ImplicitDrop));
+    assert!(
+        delivery.event.compensation_interrupted,
+        "the previous attempt may have landed HALFWAY"
+    );
+    assert!(
+        delivery.permit.is_some(),
+        "the slot rides the delivery: the effect is still live"
+    );
+    assert_eq!(node.in_flight(), 1, "the slot is still counted");
+    assert_eq!(node.compensation_interruptions(), 1);
+}
+
 #[test]
 fn a_planned_abort_still_runs_the_body_and_fires_the_reaper() {
     let (tx, rx) = LeaseChannel::pair(8);

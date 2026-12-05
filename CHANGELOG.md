@@ -98,6 +98,17 @@ FaultRecord.context
   own column (lock-free, exact) and the live phase view shows the same
   number in `rollback_phase().interrupted` -- deliberately NOT in the
   `stats()` snapshot, which is a fixed wire frame.
+- `TrackedGuard::compensate(fut)`: the MANUAL in-place compensation. The
+  caller owns the work, the crate owns the ORDER -- the method consumes
+  the guard, awaits the compensation and disarms it afterwards, so
+  "disarm before the compensation" is impossible by construction (the
+  early-disarm footgun loses a compensation with nobody to redo it). The
+  manual path gets the same law as `scoped_async`: the slot is held
+  across the compensation, the stall verdict is minted, and a
+  cancellation under the compensation reaches the reaper with
+  `compensation_interrupted`. Additive: no existing signature changed,
+  and the compensation may still borrow the caller's data (no
+  `'static`, no `Send`).
 - The User Guide documents the shape that needs no type erasure: ONE
   reaper for MANY resource types through a user-side `enum`
   (USER_GUIDE 7d). One channel, one reaper, zero allocations -- and a
@@ -156,8 +167,8 @@ FaultRecord.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **766 passed / 0 failed / 7 ignored** (83 unit + 637
-  integration in 85 files + 46 doc-tests).
+- The suite is now **769 passed / 0 failed / 7 ignored** (83 unit + 639
+  integration in 85 files + 47 doc-tests).
 - The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
   parks on a waker, the sender wakes it, a DROPPED wait retires its waker
   (cancel-safe), one event goes to exactly one waiter, and the channel ends

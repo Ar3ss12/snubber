@@ -4391,7 +4391,7 @@ impl SnubberNode {
         // the honest-`Err` path is async and runs in place, and on a dead
         // stack the lease event is what the reaper acts on. The sync body
         // would be a SECOND compensation for the same failure.
-        let mut guard = self
+        let guard = self
             .enter_async_auto(|| {})
             .await
             .map_err(SnubberError::Admission)?;
@@ -4403,31 +4403,10 @@ impl SnubberNode {
             Err(err) => {
                 // The compensation runs HERE: the stack is alive, the slot
                 // is STILL HELD (backpressure), and no lock is held. The
-                // body is registered as a live rollback body so the phase
-                // view names it like any other -- but WITHOUT the
-                // thread-local marker, which does not survive an await.
-                let node = Arc::clone(&guard.node);
-                let epoch = guard.arming.header.epoch;
-                let task_id = guard.arming.header.task_id;
-                let budget_ms = guard.rollback_budget_ms;
-                let mut stamp = RollbackStamp::begin_async(&node, epoch, task_id, budget_ms);
-                // The compensation is IN FLIGHT from here on. If the scope
-                // is cancelled DURING the await, the guard dies with the
-                // flag set and the reaper is told that the previous
-                // attempt may have landed HALFWAY (the flag rides the
-                // lease event).
-                guard.mark_compensation_started();
-                let compensated = compensate().await;
-                guard.mark_compensation_finished();
-                let stalled = stamp.finish();
-                let site = stalled.map(|elapsed| guard.rollback_stall_site(elapsed));
-                // Disarm the sync body and settle WITHOUT a lease event:
-                // the compensation already happened on this stack.
-                guard.settle_compensated();
-                if let Some(site) = site {
-                    record_rollback_stall(&node, site);
-                }
-                match compensated {
+                // crate owns the ORDER: it awaits the compensation and
+                // disarms the guard AFTER it, so "disarm before the
+                // compensation" is impossible here too.
+                match guard.compensate(compensate()).await {
                     Ok(()) => Err(SnubberError::Work(err)),
                     Err(error) => Err(SnubberError::CompensationFailed { work: err, error }),
                 }
@@ -8356,6 +8335,80 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// After this the guard settles as usual: no interruption to report.
     pub(crate) fn mark_compensation_finished(&mut self) {
         self.compensation_in_flight = false;
+    }
+
+    /// Run the BUSINESS compensation IN PLACE, then disarm this guard.
+    ///
+    /// The manual twin of [`SnubberNode::scoped_async`]: the caller owns
+    /// the WORK, the crate owns the ORDER.
+    ///
+    /// * the compensation is awaited HERE, on the LIVE stack, with the
+    ///   slot still held (backpressure) and no lock held;
+    /// * the sync rollback body is DISARMED, never run: the in-place
+    ///   compensation IS the rollback for this failure mode -- two owners
+    ///   would mean two refunds for one dead transaction;
+    /// * the lease event does NOT fly: the compensation already happened
+    ///   on this stack, so the reaper has nothing left to do;
+    /// * the guard is CONSUMED, so "disarm before the compensation" is
+    ///   IMPOSSIBLE BY CONSTRUCTION: the early-disarm footgun (a
+    ///   compensation lost with nobody to redo it) has no door here.
+    ///
+    /// A cancellation DURING the compensation (a `select!` kill above it,
+    /// a timeout, a panic inside it) is the one case this guard cannot
+    /// finish: it dies ARMED, the lease event flies, and the event says
+    /// `compensation_interrupted` -- the previous attempt may have
+    /// landed HALFWAY, so the reaper compensates again, idempotently.
+    ///
+    /// The compensation MUST be idempotent: an interruption means the
+    /// business operation may be applied TWICE (half by the interrupted
+    /// attempt, once by the reaper). That is the crate's rollback
+    /// contract -- a refund that runs twice is a double spend.
+    ///
+    /// The deadline is cooperative, so it cannot be checked while the
+    /// compensation is awaited: bound the compensation yourself (your own
+    /// timeout). The armed `rollback_budget_ms` still names an overrun.
+    ///
+    /// # Examples
+    /// ```rust,no_run
+    /// # use snubber::SnubberNode;
+    /// # async fn run(node: &SnubberNode, order: u64) -> Result<(), ()> {
+    /// # fn emergency_cleanup() {}
+    /// # async fn gateway_refund(_order: u64) {}
+    /// # let mut guard = node.enter_auto(emergency_cleanup).expect("admit");
+    /// # guard.set_context(order);
+    /// // The compensation runs IN PLACE and the guard is disarmed AFTER
+    /// // it: "disarm before the compensation" has no door here.
+    /// guard.compensate(async { gateway_refund(order).await; Ok::<(), ()>(()) }).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn compensate<Cf, E>(mut self, compensate: Cf) -> Result<(), E>
+    where
+        Cf: core::future::Future<Output = Result<(), E>>,
+    {
+        // The body is registered as a live rollback body so the phase
+        // view names it like any other -- but WITHOUT the thread-local
+        // marker, which does not survive an await.
+        let node = Arc::clone(&self.node);
+        let epoch = self.arming.header.epoch;
+        let task_id = self.arming.header.task_id;
+        let budget_ms = self.rollback_budget_ms;
+        let mut stamp = RollbackStamp::begin_async(&node, epoch, task_id, budget_ms);
+        // The compensation is IN FLIGHT from here on. If this future is
+        // cancelled DURING the await, the guard dies with the flag set and
+        // the reaper is told that the previous attempt may have landed
+        // HALFWAY (the flag rides the lease event).
+        self.mark_compensation_started();
+        let compensated = compensate.await;
+        self.mark_compensation_finished();
+        let stalled = stamp.finish();
+        let site = stalled.map(|elapsed| self.rollback_stall_site(elapsed));
+        // Disarm the sync body and settle WITHOUT a lease event: the
+        // compensation already happened on this stack.
+        self.settle_compensated();
+        if let Some(site) = site {
+            record_rollback_stall(&node, site);
+        }
+        compensated
     }
 
     /// Settle WITHOUT a rollback body and WITHOUT a lease event: the
