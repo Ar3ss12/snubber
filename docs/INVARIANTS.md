@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following twenty-nine invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–29 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake and the token payload):
+The state machine of `snubber` guarantees that the following thirty invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–30 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order and the token payload):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -845,15 +845,18 @@ re-reads the occupancy under the mutex before it parks).
 
 The slot is released OUTSIDE the node mutex, so the park decision is not
 serialized against the settle by a lock. The waiter ANNOUNCES itself
-before it re-reads the occupancy; the settle reads the announcement only
-AFTER the release. The two orders are fenced, so they cannot both miss
-each other: the waiter either sees the freed slot and admits ITSELF, or
-the settle sees the announcement and hands the slot over.
+before it re-reads the occupancy, and the settle's "is somebody waiting?"
+and its release are ONE atomic step on the packed word: the settle reads
+the word ONCE, and the release IS the compare-exchange that revalidates
+that read. The two orders cannot both miss each other: the waiter either sees the freed
+slot and admits ITSELF, or the settle sees the announcement and hands
+the slot over.
 
-- The announcement is one atomic counter plus a fence (`park_announce`);
-  the settle's read is a fence plus a SeqCst load
-  (`waiters_pending_fenced`). It is a HINT, never a second copy of the
-  queue: the queue itself stays mutex-protected.
+- The announcement is ONE compare-exchange on the packed word
+  (`park_announce`): the waiter count rides in the SAME word as the slot
+  count, so the settle's question and its release are one atomic step.
+  It is a HINT, never a second copy of the queue: the queue itself stays
+  mutex-protected.
 - A waiter that admits itself withdraws the announcement; a waiter that
   really parks keeps it -- the announcement IS the queued depth.
 - The settled slot travels with the woken waiter as a RESERVATION
@@ -861,11 +864,11 @@ the settle sees the announcement and hands the slot over.
 
 Verification: `tests/lock_free_settle.rs` (a source gate that the
 announcement sits between the branch's first occupancy read and the
-re-read that decides to park, that the settle reads the depth AFTER the
-release; a behavioural check that a waiter parking during a settle is
-always woken; the waiter DEPTH chain — three waiters, one slot, every
-hand-off pops exactly one waiter and the gauge ends at zero; the
-self-admit arm — a waiter that finds the slot free admits itself and
+re-read that decides to park, and that the settle decides and releases
+in ONE exchange; a behavioural check that a waiter parking during a
+settle is always woken; the waiter DEPTH chain — three waiters, one
+slot, every hand-off pops exactly one waiter and the gauge ends at zero;
+the self-admit arm — a waiter that finds the slot free admits itself and
 withdraws its announcement; the breaker position read from the book;
 and the fault settle booking a fault and NOT a commit).
 
@@ -891,6 +894,36 @@ every wire, and `payload[..TOKEN_DATA_LEN]` is the only app data on any of them.
 Verification: `tests/wire_seal.rs` (the tail on the sealed, the authenticated
 and the legacy path; the wire-independent decode; the tail never carrying
 app data; the armed token the emergency handler receives).
+
+
+### Invariant 30: A queued task is never barged in front of
+
+A settle that frees a slot while a waiter is QUEUED does not release the
+slot into the open: it TRANSFERS it. The waiter count rides in the same
+packed word as the slot count, so "is somebody waiting?" is answered
+ATOMICALLY with the release, and the transfer keeps the occupancy at the
+ceiling for the whole hand-off. A fresh arrival therefore finds a FULL
+bulkhead and is refused or parks — it can never take the slot that
+belongs to a task that has been waiting.
+
+- The transfer is the settle's DECISION, not a step after it: a settle
+  that read the depth and THEN released would open the window again, and
+  the count would have to live beside the word instead of inside it.
+- The transferred slot is ALREADY counted: the hand-off grants it
+  without a second exchange, and the waiter redeems it on its next poll
+  (Invariant 12).
+- A hand-off that finds no waiter (the announcement was withdrawn in
+  between) gives the slot straight back: the occupancy never leaks.
+- The boundary that remains: a waiter that has NOT announced yet is not
+  in the queue, so an arrival in that window may still take the slot. The
+  announcement IS the queue membership.
+
+Verification: `tests/async_fairness.rs` (a fresh arrival cannot barge in
+front of a queued waiter: a racer hammers the node while the holder
+settles and is NEVER admitted) and `tests/lock_free_settle.rs` (source
+gates: the waiter count lives in the packed word, the release and the
+decision are ONE atomic step on that word, and the settle reaches the mutex
+only through the transfer flag).
 
 
 ## 2. Verification Protocol
@@ -1103,7 +1136,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the twenty-nine invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the thirty invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

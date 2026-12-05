@@ -394,7 +394,24 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
 
 ### Fixed
 
-- The payload TAIL meant two different things on two wires. The 28 B
+- A fresh arrival could BARGE in front of a task that was already queued.
+  The settle frees the slot outside the node mutex and only then hands it
+  to the queue, and the occupancy dropped to zero in between: an arrival
+  that claimed the slot in that window took the place of the queued waiter
+  -- the FIFO law of the async queue was broken in the one place the
+  reservation could not cover it. The waiter count now rides in the SAME
+  atomic word as the slot count, so "is somebody waiting?" is answered
+  ATOMICALLY with the release, and a settle that finds a queued waiter
+  TRANSFERS the slot instead of releasing it -- the occupancy stays at the
+  ceiling for the whole hand-off, so the fresh arrival finds a full
+  bulkhead and is refused. Tripwires: `tests/async_fairness.rs` (a racer
+  hammers the node while the holder settles and is never admitted) and
+  `tests/lock_free_settle.rs` (source gates: the waiter count lives in the
+  packed word, the release and the decision are ONE atomic step on that
+  word, and
+  the settle reaches the mutex only through the transfer flag).
+- The payload TAIL meant two different things on two wires.
+ The 28 B
   payload is 24 B of app data plus a 4 B frame seal — but only the
   SEALED wire carries that seal, so a token decoded from the
   AUTHENTICATED wire arrived with a ZERO tail that a reader could

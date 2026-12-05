@@ -879,6 +879,13 @@ wake and the woken task's re-poll. The waiter redeems the slot on its next
 poll; its admission check still runs from scratch (breaker, epoch, rate),
 but the bulkhead is already satisfied.
 
+The slot is also never released INTO the open: while a waiter is queued the
+settle TRANSFERS the slot (the occupancy stays at the ceiling) instead of
+freeing it, so a fresh arrival finds a full bulkhead and cannot take the
+place of a task that has been waiting. The waiter count rides in the same
+atomic word as the slot count, so the question "is somebody waiting?" and
+the release are one atomic step — there is no window between them.
+
 A waiter that is DROPPED before it polls (cancelled) or whose admission is
 refused GIVES THE SLOT BACK, and the node hands it to the next waiter: the
 baton never stops, and a cancelled task never holds a slot hostage.
@@ -2185,8 +2192,9 @@ When a user reports *"it lags"*, ask for one line:
 [DIAG 0x8FA3 worker bulkhead_starvation 92%]
 ```
 
-That line is `diagnostic_line(&node, anomaly, &snap)` — a FNV-1a hash
-over the counters plus the verdict. No screenshots, no guessing.
+That line is `diagnostic_line(&anomaly.node, &anomaly, &snap)` — a FNV-1a
+hash over the counters plus the verdict. The first argument is the
+`&NodeLabel` the anomaly carries. No screenshots, no guessing.
 
 ### Snapshot diff: what changed since the last sample
 

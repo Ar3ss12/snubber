@@ -1239,6 +1239,24 @@ struct ParkedWaiter {
 /// The low half of the admission word: the live slot count.
 const SLOT_MASK: u64 = u32::MAX as u64;
 
+/// The breaker code: bits 32..33 of the admission word.
+const BREAKER_SHIFT: u32 = 32;
+const BREAKER_MASK: u64 = 0b11 << BREAKER_SHIFT;
+
+/// The WAITER COUNT: bits 34..63 of the admission word.
+///
+/// F44: the count lives in the SAME word as the slot count, so "is
+/// somebody waiting?" is answered ATOMICALLY with the release of a
+/// slot. Two atomics would leave a window: the settle could read "no
+/// waiters", release the slot, and a fresh arrival could take it before
+/// the queue was handed over -- a barge in front of a task that had
+/// already waited.
+const WAITER_SHIFT: u32 = 34;
+const WAITER_MASK: u64 = !0u64 << WAITER_SHIFT;
+/// The waiter count saturates here: a billion parked waiters is not a
+/// real number, and the field must never carry into the slot bits.
+const WAITER_MAX: u64 = WAITER_MASK >> WAITER_SHIFT;
+
 /// Breaker position as a wire code (the high half of the admission word).
 #[inline]
 fn breaker_code(state: BreakerState) -> u32 {
@@ -1272,10 +1290,13 @@ fn breaker_from_code(code: u32) -> BreakerState {
 /// re-reads and sees `Open`. Two separate atomics would leave a window
 /// where a live admission slips in behind an open breaker.
 ///
-/// WORD LAYOUT: low 32 bits = live slots, high 32 bits = breaker code.
-/// The count is `u32` (four billion live guards is not a real number) and
-/// the ceiling is enforced BY the compare-exchange, so the count can
-/// never exceed `max_in_flight + 1`.
+/// WORD LAYOUT: low 32 bits = live slots, bits 32..33 = breaker code,
+/// bits 34..63 = the WAITER COUNT (F44). The count is `u32` (four
+/// billion live guards is not a real number) and the ceiling is enforced
+/// BY the compare-exchange, so the count can never exceed
+/// `max_in_flight + 1`. The waiter count rides in the SAME word, so the
+/// release of a slot and the question "is somebody waiting?" are ONE
+/// atomic step -- see [`AdmissionBook::release_or_transfer`].
 ///
 /// ONE BOOK, THREE OWNERS: the node handle, the ledger and the books
 /// inside it share this `Arc`. A SECOND book would be the "1 = 1 + 0 + 0"
@@ -1302,12 +1323,10 @@ struct AdmissionBook {
     /// it are ordered by the atomic RMW order -- a total order, not the
     /// mutex's, and the streak is a heuristic either way.
     streak: AtomicU32,
-    /// Parked async waiters (the queue depth).
-    ///
-    /// The lock-free settle reads it to decide whether it must take the
-    /// mutex for the hand-off. The QUEUE itself stays mutex-protected:
-    /// the counter is the depth gauge, the deque is the queue.
-    waiters_pending: AtomicUsize,
+    // The WAITER COUNT is NOT a field of its own: it rides in the packed
+    // word (F44), beside the slot count. The QUEUE itself stays
+    // mutex-protected: the count is the depth gauge, the deque is the
+    // queue.
     /// The cooperative preempt request (Phase 1): set by a `Critical`
     /// admission that found pure-`Background` occupancy, cleared when
     /// a victim settles. A flag, not a book -- the lock-free settle
@@ -1344,7 +1363,6 @@ impl AdmissionBook {
             total_started: AtomicU64::new(0),
             committed: AtomicU64::new(0),
             streak: AtomicU32::new(0),
-            waiters_pending: AtomicUsize::new(0),
             preempt_requested: AtomicBool::new(false),
             failure_window,
         }
@@ -1398,9 +1416,12 @@ impl AdmissionBook {
         self.streak.store(0, Ordering::Release);
     }
 
-    /// Parked async waiters.
+    /// Parked async waiters (the depth gauge).
+    ///
+    /// The count rides in the packed word (F44), so this read is a
+    /// snapshot of the same word the slot count lives in.
     fn waiters_pending(&self) -> usize {
-        self.waiters_pending.load(Ordering::Acquire)
+        ((self.word.load(Ordering::Acquire) & WAITER_MASK) >> WAITER_SHIFT) as usize
     }
 
     /// Announce a park intent.
@@ -1413,7 +1434,22 @@ impl AdmissionBook {
     /// ordering the argument needs: either the waiter sees the release,
     /// or the settle sees the announce.
     fn park_announce(&self) {
-        self.waiters_pending.fetch_add(1, Ordering::SeqCst);
+        // ONE compare-exchange on the packed word: the announce and the
+        // slot count share a word, so the settle release and this
+        // announce are TOTALLY ORDERED (F44). The settle either sees
+        // this waiter and transfers the slot, or this waiter sees the
+        // released slot and admits ITSELF. One of the two always
+        // happens -- no lost wakeup.
+        self.update_word(|w| {
+            let waiters = (w & WAITER_MASK) >> WAITER_SHIFT;
+            if waiters >= WAITER_MAX {
+                // Saturated: the depth stops here (a billion parked
+                // waiters is not a real number) and the announce stays
+                // visible.
+                return None;
+            }
+            Some((w & !WAITER_MASK) | ((waiters + 1) << WAITER_SHIFT))
+        });
         core::sync::atomic::fence(Ordering::SeqCst);
     }
 
@@ -1422,35 +1458,19 @@ impl AdmissionBook {
         self.waiter_left();
     }
 
-    /// The parked-waiter depth, read the way the settle needs it.
-    ///
-    /// The settle reads the depth AFTER it released the slot, so the read
-    /// carries a SeqCst fence: the release (a store) and this load must
-    /// not be reordered, or the handshake above breaks.
-    fn waiters_pending_fenced(&self) -> usize {
-        core::sync::atomic::fence(Ordering::SeqCst);
-        self.waiters_pending.load(Ordering::SeqCst)
-    }
-
     /// A waiter left the queue (granted, evicted or cancelled).
     fn waiter_left(&self) {
-        // A CAS loop, not `fetch_sub`: a wrapped counter would read as
-        // "billions of waiters" and every settle would take the mutex.
-        let mut cur = self.waiters_pending.load(Ordering::Acquire);
-        loop {
-            if cur == 0 {
-                return;
+        // A CAS loop on the packed word, not `fetch_sub`: a wrapped
+        // counter would read as "billions of waiters" and every settle
+        // would take the mutex. The exchange touches the waiter bits
+        // ONLY -- the slot count is never disturbed (F44).
+        self.update_word(|w| {
+            let waiters = (w & WAITER_MASK) >> WAITER_SHIFT;
+            if waiters == 0 {
+                return None;
             }
-            match self.waiters_pending.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+            Some((w & !WAITER_MASK) | ((waiters - 1) << WAITER_SHIFT))
+        });
     }
 
     /// The cooperative preempt request (Phase 1).
@@ -1470,7 +1490,9 @@ impl AdmissionBook {
 
     /// The breaker position, read lock-free.
     fn breaker(&self) -> BreakerState {
-        breaker_from_code((self.word.load(Ordering::Acquire) >> 32) as u32)
+        breaker_from_code(
+            ((self.word.load(Ordering::Acquire) & BREAKER_MASK) >> BREAKER_SHIFT) as u32,
+        )
     }
 
     /// Publish a breaker transition, preserving the live slot count.
@@ -1485,7 +1507,7 @@ impl AdmissionBook {
             // blend the old position with the new one (`Open | HalfOpen`
             // reads back as `Closed`) and a cleared count would erase
             // live admissions.
-            let next = (w & SLOT_MASK) | (code << 32);
+            let next = (w & !BREAKER_MASK) | (code << BREAKER_SHIFT);
             if next == w {
                 None
             } else {
@@ -1550,7 +1572,9 @@ impl AdmissionBook {
         let ceiling = ceiling.min(u32::MAX as usize);
         let mut cur = self.word.load(Ordering::Acquire);
         loop {
-            if breaker_from_code((cur >> 32) as u32) != BreakerState::Closed {
+            if breaker_from_code(((cur & BREAKER_MASK) >> BREAKER_SHIFT) as u32)
+                != BreakerState::Closed
+            {
                 return false;
             }
             let slots = (cur & SLOT_MASK) as usize;
@@ -1558,8 +1582,10 @@ impl AdmissionBook {
                 return false;
             }
             // `slots < ceiling <= u32::MAX`, so the increment cannot carry
-            // into the breaker bits.
-            let next = cur + 1;
+            // into the breaker bits -- and the waiter count is NOT touched
+            // (F44): the fast path never reads the queue, the bulkhead
+            // ceiling alone decides.
+            let next = (cur & !SLOT_MASK) | (slots as u64 + 1);
             match self
                 .word
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -1586,7 +1612,7 @@ impl AdmissionBook {
             if slots >= ceiling {
                 return false;
             }
-            let next = cur + 1;
+            let next = (cur & !SLOT_MASK) | (slots as u64 + 1);
             match self
                 .word
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
@@ -1612,18 +1638,60 @@ impl AdmissionBook {
         self.release_count();
     }
 
-    /// Release ONE live slot.
+    /// Release ONE live slot, or TRANSFER it to the queue (F44).
+    ///
+    /// ONE compare-exchange decides both, because the waiter count rides
+    /// in the SAME word as the slot count: "is somebody waiting?" is
+    /// answered ATOMICALLY with the release.
+    ///
+    /// * a waiter is queued -> the slot is TRANSFERRED: the count does NOT
+    ///   drop, the waiter inherits it, and the bulkhead stays FULL for
+    ///   the whole hand-off. A fresh arrival therefore cannot take the
+    ///   freed slot in the window between the release and the hand-off --
+    ///   the FIFO law holds;
+    /// * nobody is queued -> the slot is RELEASED as usual.
     ///
     /// ORDER: the histogram moves FIRST, then the aggregate — so the
     /// histogram can never exceed the aggregate at any instant (the
     /// `hard_clamp_slots` law, kept BY CONSTRUCTION instead of by repair).
     /// The release fence between the two keeps that order visible to a
     /// reader that samples both counters.
-    fn release(&self, lane: usize) {
+    ///
+    /// THE HANDSHAKE: the announce of a waiter and this exchange are
+    /// RMWs on the same word, so they are totally ordered. If the
+    /// announce came first, this sees the waiter and transfers the slot;
+    /// if this came first, the announce read the word AFTER this
+    /// exchange, so the waiter sees the released slot and admits ITSELF.
+    /// One of the two always happens -- no lost wakeup, and no barge.
+    ///
+    /// Returns `true` when the slot was TRANSFERRED: the caller MUST hand
+    /// it over to the queue. `false` when it was released.
+    fn release_or_transfer(&self, lane: usize) -> bool {
         let lane = lane.min(Priority::MAX_INDEX);
         self.lanes[lane].fetch_sub(1, Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Release);
-        self.release_count();
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            let slots = (cur & SLOT_MASK) as usize;
+            if slots == 0 {
+                // Nothing to release: the aggregate cannot go below zero.
+                return false;
+            }
+            let waiters = (cur & WAITER_MASK) >> WAITER_SHIFT;
+            if waiters > 0 {
+                // TRANSFER: the slot stays counted. The waiter inherits
+                // it, and the count never dips -- nobody can barge.
+                return true;
+            }
+            let next = (cur & !SLOT_MASK) | (slots as u64 - 1);
+            match self
+                .word
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return false,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Drop the aggregate by one (no histogram, no gauge).
@@ -1633,7 +1701,7 @@ impl AdmissionBook {
             if slots == 0 {
                 None
             } else {
-                Some(w - 1)
+                Some((w & !SLOT_MASK) | (slots - 1))
             }
         });
     }
@@ -5302,8 +5370,8 @@ impl SnubberNode {
             }
             let waker = match held_lane {
                 Some(lane) => {
-                    release_slot_inner(&mut inner, lane);
-                    hand_off_slot(&mut inner)
+                    let transferred = release_slot_inner(&mut inner, lane);
+                    hand_off_slot(&mut inner, transferred)
                 }
                 None => None,
             };
@@ -5319,15 +5387,21 @@ impl SnubberNode {
             // after the slot came back must not be erased by a late
             // `store(0)`.
             book.book_commit();
+            let mut transferred = false;
             if let Some(lane) = held_lane {
-                book.release(lane);
+                // F44: the release and the question "is somebody waiting?"
+                // are ONE compare-exchange. A queued waiter gets the slot
+                // TRANSFERRED (the count never drops), so a fresh arrival
+                // cannot barge in front of it.
+                transferred = book.release_or_transfer(lane);
                 if book.in_flight() == 0 {
                     book.set_preempt_requested(false);
                 }
             }
-            if book.waiters_pending_fenced() > 0 {
+            if transferred {
+                // The slot is already counted for the waiter: hand it over.
                 let mut inner = self.lock();
-                let waker = hand_off_slot(&mut inner);
+                let waker = hand_off_slot(&mut inner, true);
                 drop(inner);
                 waker
             } else {
@@ -5357,8 +5431,8 @@ impl SnubberNode {
             }
             let waker = match held_lane {
                 Some(lane) => {
-                    release_slot_inner(&mut inner, lane);
-                    hand_off_slot(&mut inner)
+                    let transferred = release_slot_inner(&mut inner, lane);
+                    hand_off_slot(&mut inner, transferred)
                 }
                 None => None,
             };
@@ -5656,7 +5730,7 @@ impl SnubberNode {
         // a waiter that decides to park must ANNOUNCE itself BEFORE it
         // re-reads the occupancy. The settle releases, THEN reads the depth;
         // the waiter announces, THEN reads the occupancy. With the fences
-        // in `park_announce` / `waiters_pending_fenced` the two orders force
+        // in `park_announce` / `release_or_transfer` the two orders force
         // one of the two to see the other: either this waiter sees the freed
         // slot and admits ITSELF, or the settle sees the announced waiter
         // and hands the slot over. Without the announce the settle could
@@ -5995,9 +6069,11 @@ impl SnubberNode {
                 // not hold a slot hostage.
                 state.revoke();
                 // The permit was RESERVED, never booked: it goes back
-                // without touching the histogram or the gauge.
-                inner.admission.undo_reserve();
-                let handoff = hand_off_slot(&mut inner);
+                // without touching the histogram or the gauge -- and
+                // WITHOUT dropping the count (F44): the next waiter
+                // INHERITS it (a transfer, not a release-and-reserve), so
+                // the count never dips while the queue is not empty.
+                let handoff = hand_off_slot(&mut inner, true);
                 (None, handoff)
             } else {
                 // A state identifies exactly one queue entry (re-parks
@@ -6017,7 +6093,7 @@ impl SnubberNode {
                 // RESERVATION, so a fresh arrival cannot barge in front
                 // of it either.
                 let handoff = if inner.admission.in_flight() < inner.max_in_flight {
-                    hand_off_slot(&mut inner)
+                    hand_off_slot(&mut inner, false)
                 } else {
                     None
                 };
@@ -6561,14 +6637,20 @@ fn preempt_victims(inner: &NodeInner, priority: Priority) -> bool {
 /// `settle_implicit` funnels here — one owner, no drift, no
 /// double-bookkeeping.
 #[inline]
-fn release_slot_inner(inner: &mut NodeInner, lane: usize) {
+fn release_slot_inner(inner: &mut NodeInner, lane: usize) -> bool {
     // The occupancy lives in the lock-free book: the histogram moves FIRST
-    // (inside `release`), then the aggregate — so the histogram can never
-    // exceed the aggregate at any instant.
-    inner.admission.release(lane);
+    // (inside `release_or_transfer`), then the aggregate — so the histogram
+    // can never exceed the aggregate at any instant.
+    //
+    // The return value is the TRANSFER flag (F44): `true` means the slot
+    // was NOT released — a waiter is queued and inherits it — so the caller
+    // MUST hand it over. The count never dips, so a fresh arrival cannot
+    // barge in front of the queued waiter.
+    let transferred = inner.admission.release_or_transfer(lane);
     if inner.admission.in_flight() == 0 {
         inner.admission.set_preempt_requested(false);
     }
+    transferred
 }
 
 /// Hand the node's free slot to the NEXT queued waiter.
@@ -6578,32 +6660,52 @@ fn release_slot_inner(inner: &mut NodeInner, lane: usize) {
 /// next poll. A fresh arrival can no longer barge in front of a task
 /// that already queued — the wake is a RESERVATION, not a hint.
 ///
+/// `transferred` says HOW the slot reached the queue (F44):
+/// * `true` — the settle TRANSFERRED it: the count never dropped, so the
+///   waiter inherits a slot that is ALREADY counted. Nothing is reserved
+///   here, and the count must not dip: a fresh arrival must not be able
+///   to take it;
+/// * `false` — the slot was RELEASED: the aggregate sits one below the
+///   ceiling, and the reservation books the slot for the waiter.
+///
 /// Without a free slot (the bulkhead is still full) the wake stays a
 /// hint: the waiter re-parks, exactly as before.
 ///
 /// Returns the waker to wake OUTSIDE the lock (PHASE B).
-fn hand_off_slot(inner: &mut NodeInner) -> Option<core::task::Waker> {
-    // NO FREE SLOT: do not pop anybody. A wake without a slot would be
-    // a HINT, and a hinted waiter re-parks at the BACK of the queue —
-    // that scrambles the very order the queue promises. The queue stays
-    // untouched; the next settle that really frees a slot hands it over.
-    if inner.admission.in_flight() >= inner.max_in_flight {
-        return None;
+fn hand_off_slot(inner: &mut NodeInner, transferred: bool) -> Option<core::task::Waker> {
+    if !transferred {
+        // NO FREE SLOT: do not pop anybody. A wake without a slot would be
+        // a HINT, and a hinted waiter re-parks at the BACK of the queue —
+        // that scrambles the very order the queue promises. The queue stays
+        // untouched; the next settle that really frees a slot hands it over.
+        if inner.admission.in_flight() >= inner.max_in_flight {
+            return None;
+        }
+        // The permit travels WITH the waiter: the slot is RESERVED now (the
+        // aggregate moves, the histogram does not — a reservation is not yet
+        // an admission) and the waiter redeems it on its next poll.
+        //
+        // The ceiling is the bulkhead limit, NOT the overbook limit: a
+        // hand-off TRANSFERS a freed slot, it never overbooks. A fast-path
+        // admission that took the freed slot in between makes the reserve
+        // fail, and the wake stays a hint (the waiter re-parks).
+        if !inner.admission.reserve(inner.max_in_flight) {
+            return None;
+        }
     }
-    // The permit travels WITH the waiter: the slot is RESERVED now (the
-    // aggregate moves, the histogram does not — a reservation is not yet
-    // an admission) and the waiter redeems it on its next poll.
-    //
-    // The ceiling is the bulkhead limit, NOT the overbook limit: a
-    // hand-off TRANSFERS a freed slot, it never overbooks. A fast-path
-    // admission that took the freed slot in between makes the reserve
-    // fail, and the wake stays a hint (the waiter re-parks).
-    if !inner.admission.reserve(inner.max_in_flight) {
-        return None;
-    }
+    // A TRANSFERRED slot is already counted (the settle never released
+    // it): the waiter inherits it, and the count does not dip. A RELEASED
+    // slot was reserved just above, so the count already moved. Either
+    // way the permit travels WITH the waiter.
     let Some(waiter) = inner.waiters.pop_front() else {
-        // Nobody to hand it to: the reservation goes straight back.
-        inner.admission.undo_reserve();
+        // Nobody to hand it to: the slot goes straight back. A transferred
+        // slot only moves the aggregate (its histogram is already down),
+        // a reserved one gives the reservation back.
+        if transferred {
+            inner.admission.release_count();
+        } else {
+            inner.admission.undo_reserve();
+        }
         return None;
     };
     inner.admission.waiter_left();
@@ -7501,8 +7603,8 @@ impl<F: FnOnce()> TrackedGuard<F> {
         }
         let waker = {
             let mut inner = lock_ledger(&self.node);
-            release_slot_inner(&mut inner, lane);
-            let waker = hand_off_slot(&mut inner);
+            let transferred = release_slot_inner(&mut inner, lane);
+            let waker = hand_off_slot(&mut inner, transferred);
             // The node lock is released BEFORE the wake (PHASE B).
             drop(inner);
             waker
@@ -7554,8 +7656,8 @@ impl<F: FnOnce()> TrackedGuard<F> {
                 book.set_breaker(BreakerState::Closed);
                 inner.half_open_probe = false;
             }
-            release_slot_inner(&mut inner, lane);
-            let waker = hand_off_slot(&mut inner);
+            let transferred = release_slot_inner(&mut inner, lane);
+            let waker = hand_off_slot(&mut inner, transferred);
             // The node lock is released BEFORE the wake (PHASE B).
             drop(inner);
             waker
@@ -7570,17 +7672,20 @@ impl<F: FnOnce()> TrackedGuard<F> {
             // would never trip. The locked arm has always reset before
             // the release; this arm now matches it.
             book.book_commit();
-            book.release(lane);
+            // F44: the release and the question "is somebody waiting?"
+            // are ONE compare-exchange. A queued waiter gets the slot
+            // TRANSFERRED (the count never drops), so a fresh arrival
+            // cannot barge in front of it. A waiter that parks right after
+            // this exchange finds the free slot under the lock and admits
+            // itself -- no park, no lost wakeup.
+            let transferred = book.release_or_transfer(lane);
             if book.in_flight() == 0 {
                 book.set_preempt_requested(false);
             }
-            // The hand-off needs the queue: take the mutex ONLY when a
-            // waiter is actually parked. A waiter that parks right after
-            // this check finds the free slot under the lock and admits
-            // itself -- no park, no lost wakeup.
-            if book.waiters_pending_fenced() > 0 {
+            if transferred {
+                // The slot is already counted for the waiter: hand it over.
                 let mut inner = lock_ledger(&node);
-                let waker = hand_off_slot(&mut inner);
+                let waker = hand_off_slot(&mut inner, true);
                 drop(inner);
                 waker
             } else {
@@ -7655,7 +7760,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // mutex.
         let settled_at_ms = now_ms();
         let mut inner = lock_ledger(&self.node);
-        release_slot_inner(&mut inner, lane);
+        let transferred = release_slot_inner(&mut inner, lane);
         // A timed-out probe is a probe FAILURE: without this the
         // `half_open_probe` flag stayed armed forever and the breaker
         // wedged in HalfOpen (every admission read "probe in flight").
@@ -7708,7 +7813,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // exactly as on the commit path. A hint here would let a fresh
         // arrival barge in front of a task that has been queued since the
         // start (F34).
-        let waker = hand_off_slot(&mut inner);
+        let waker = hand_off_slot(&mut inner, transferred);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);
@@ -7768,7 +7873,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         self.release_profile();
         let waker = {
             let mut inner = lock_ledger(&node);
-            release_slot_inner(&mut inner, lane);
+            let transferred = release_slot_inner(&mut inner, lane);
             inner.stats.explicit_aborts = inner.stats.explicit_aborts.saturating_add(1);
             // Planned aborts do NOT feed the breaker streak — but a
             // failed probe still re-opens: a probe that aborts confirmed
@@ -7779,7 +7884,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             }
             // The freed slot travels WITH the woken waiter (a RESERVATION),
             // exactly as on the commit path (F34).
-            let waker = hand_off_slot(&mut inner);
+            let waker = hand_off_slot(&mut inner, transferred);
             // The node lock is released BEFORE the wake (PHASE B).
             drop(inner);
             waker
@@ -7822,7 +7927,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             ..self.arming.clone()
         };
         let mut inner = lock_ledger(&self.node);
-        release_slot_inner(&mut inner, lane);
+        let transferred = release_slot_inner(&mut inner, lane);
         inner.stats.implicit_drops = inner.stats.implicit_drops.saturating_add(1);
         note_outcome(&mut inner, true);
         inner.stats.window_outcomes = inner.window_outcomes;
@@ -7834,7 +7939,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             inner.half_open_probe = false;
         }
         let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::ImplicitDrop, 0);
-        let waker = hand_off_slot(&mut inner);
+        let waker = hand_off_slot(&mut inner, transferred);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);

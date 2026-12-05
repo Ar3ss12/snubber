@@ -294,20 +294,24 @@ fn the_park_handshake_announces_before_the_occupancy_re_read() {
          decides to park -- a read in between re-opens the lost wakeup"
     );
 
-    // 2. The settle reads the depth AFTER it released the slot.
+    // 2. The settle releases the slot AND asks "is somebody waiting?" in
+    //    ONE compare-exchange (F44). Two steps would leave the window:
+    //    the settle could read "no waiters", release the slot, and a
+    //    fresh arrival could take it before the queue was handed over --
+    //    a barge in front of a task that had already waited.
     let settle = source
         .find("LOCK-FREE SETTLE (F39)")
         .expect("the lock-free settle is gone");
     let tail = &source[settle..];
-    let release = tail
-        .find("book.release(lane)")
-        .expect("the slot release is gone");
-    let depth = tail
-        .find("waiters_pending_fenced()")
-        .expect("the fenced depth read is gone -- the settle must fence its read");
     assert!(
-        release < depth,
-        "TRIPWIRE FIRED: the settle must release the slot BEFORE it reads the depth"
+        tail.contains("book.release_or_transfer(lane)"),
+        "TRIPWIRE FIRED: the lock-free settle must release-or-transfer the slot"
+    );
+    assert!(
+        !source.contains("waiters_pending_fenced"),
+        "TRIPWIRE FIRED: the settle must not read the waiter depth BESIDE the
+         release -- the release and the question \"is somebody waiting?\" are
+         ONE compare-exchange (the count rides in the packed word)"
     );
 }
 
@@ -535,16 +539,18 @@ fn the_success_settle_books_before_it_considers_the_mutex() {
             .unwrap_or(tail.len());
         let head = &tail[..cut];
         assert!(
-            head.contains("book.release("),
-            "TRIPWIRE FIRED: the lock-free settle must release the slot in the book"
+            head.contains("book.release_or_transfer("),
+            "TRIPWIRE FIRED: the lock-free settle must release-or-transfer the slot in the book"
         );
         assert!(
             head.contains("book.book_commit()"),
             "TRIPWIRE FIRED: the lock-free settle must book the outcome in the book"
         );
         assert!(
-            head.contains("waiters_pending"),
-            "TRIPWIRE FIRED: the mutex may only be reached through the waiter check"
+            head.contains("if transferred"),
+            "TRIPWIRE FIRED: the mutex may only be reached through the transfer flag
+             -- a settle that released the slot and THEN asked would open the barge
+             window"
         );
         for forbidden in ["lock_ledger", "self.lock()", ".books.lock()"] {
             assert!(
@@ -610,8 +616,8 @@ fn the_streak_reset_precedes_the_slot_release() {
             .find("book.book_commit()")
             .expect("the lock-free settle must book the outcome in the book");
         let release = head
-            .find("book.release(lane)")
-            .expect("the lock-free settle must release the slot in the book");
+            .find("book.release_or_transfer(lane)")
+            .expect("the lock-free settle must release-or-transfer the slot in the book");
         assert!(
             commit < release,
             "TRIPWIRE FIRED: the success settle must reset the failure streak BEFORE
@@ -700,5 +706,98 @@ fn the_waiter_re_checks_the_occupancy_under_the_mutex() {
         reread < park,
         "TRIPWIRE FIRED: the occupancy re-read must come BEFORE the park decision
          -- the re-read is what turns a freed slot into a self-admission"
+    );
+}
+
+/// SOURCE GATE: the waiter count rides in the SAME packed word as the
+/// slot count (F44).
+///
+/// The settle must decide "is somebody waiting?" ATOMICALLY with the
+/// release of the slot. Two atomics leave a window: the settle reads
+/// "no waiters", releases the slot, and a fresh arrival claims it
+/// before the queue is handed over -- a barge in front of a task that
+/// had already waited (the FIFO law of the async queue).
+#[test]
+fn the_waiter_count_rides_in_the_packed_word() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+
+    // 1. There is NO separate waiter counter beside the word any more.
+    assert!(
+        !source.contains("waiters_pending: AtomicUsize"),
+        "TRIPWIRE FIRED: the waiter count must live INSIDE the packed word, not
+         beside it -- two atomics leave the barge window open"
+    );
+
+    // 2. The depth gauge reads the count out of that word.
+    let at = source
+        .find("fn waiters_pending(&self) -> usize")
+        .expect("the depth gauge is gone -- the waiter count has no reader");
+    let body = &source[at..(at + 400).min(source.len())];
+    assert!(
+        body.contains("WAITER_MASK"),
+        "TRIPWIRE FIRED: the depth gauge must read the waiter count out of the
+         packed word (F44)"
+    );
+
+    // 3. The release and the question are ONE compare-exchange.
+    let at = source
+        .find("fn release_or_transfer(&self, lane: usize) -> bool")
+        .expect(
+            "release_or_transfer is gone -- the settle no longer hands a slot to
+             the queue without releasing it first",
+        );
+    let body = &source[at..(at + 2_500).min(source.len())];
+    let waiters = body
+        .find("(cur & WAITER_MASK) >> WAITER_SHIFT")
+        .expect("the transfer must read the waiter count out of the packed word");
+    let exchange = body
+        .find("compare_exchange_weak")
+        .expect("the transfer must be ONE compare-exchange");
+    assert!(
+        waiters < exchange,
+        "TRIPWIRE FIRED: the waiter count must be read INSIDE the exchange that
+         releases the slot -- a separate read leaves the window open"
+    );
+}
+
+/// SOURCE GATE: the settle TRANSFERS the slot to the queue instead of
+/// releasing it into the open (F44).
+///
+/// The bulkhead must stay FULL while the hand-off runs: a fresh arrival
+/// that finds room would take the slot that belongs to the queued
+/// waiter. The transfer keeps the count, so the ceiling alone refuses
+/// the newcomer -- and the hand-off grants the slot without a second
+/// exchange.
+#[test]
+fn the_settle_transfers_the_slot_instead_of_releasing_it() {
+    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let marker = "LOCK-FREE SETTLE (F39)";
+    let mut blocks = 0usize;
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find(marker) {
+        blocks += 1;
+        let tail = &rest[at..];
+        let cut = tail
+            .find("lock_ledger")
+            .into_iter()
+            .chain(tail.find("self.lock()"))
+            .min()
+            .unwrap_or(tail.len());
+        let head = &tail[..cut];
+        assert!(
+            head.contains("release_or_transfer"),
+            "TRIPWIRE FIRED: the lock-free settle must release-or-transfer the slot"
+        );
+        assert!(
+            head.contains("if transferred"),
+            "TRIPWIRE FIRED: the mutex may only be reached through the transfer flag
+             -- a settle that released the slot and THEN asked opens the barge
+             window"
+        );
+        rest = &rest[at + marker.len()..];
+    }
+    assert_eq!(
+        blocks, 2,
+        "the sync and the erased success settle must both exist"
     );
 }

@@ -575,3 +575,122 @@ fn a_granted_waiter_whose_lease_expired_gives_the_slot_back() {
         "the slot came home: no reservation leaked"
     );
 }
+
+/// THE BARGE WINDOW (F44): a fresh arrival may not take the slot that
+/// belongs to a task that is ALREADY QUEUED.
+///
+/// The window: the settle releases the slot outside the mutex and only
+/// then hands it over. Before F44 the count dropped to zero in between,
+/// and a fresh arrival that claimed the slot in that window took the
+/// place of the queued waiter -- the FIFO law broken in the one place
+/// the reservation could not cover it.
+///
+/// The fix: the waiter count rides in the SAME word as the slot count, so
+/// the settle TRANSFERS the slot (the count never drops) whenever a
+/// waiter is queued. The bulkhead stays FULL for the whole hand-off and
+/// the ceiling alone refuses the newcomer.
+///
+/// The racer hammers the node while the holder settles. It must NEVER be
+/// admitted while the waiter is queued.
+#[test]
+fn a_fresh_arrival_cannot_barge_in_front_of_a_queued_waiter() {
+    use std::sync::atomic::AtomicBool;
+
+    // Miri interprets every thread on one host core: the rounds and the
+    // attempt floor are scaled there (the law: scale, never ignore), and
+    // the wall-clock deadlines below are the only bound.
+    const ROUNDS: usize = if cfg!(miri) { 4 } else { 40 };
+    const ATTEMPTS: usize = if cfg!(miri) { 4 } else { 20 };
+    for round in 0..ROUNDS {
+        let node = SnubberNode::builder("fair/barge")
+            .max_in_flight(1)
+            .queue_capacity(4)
+            .build();
+        let holder = node.enter(1, 1, || {}).expect("slot 1");
+
+        // B parks: it is announced and queued.
+        let (b_wakes, b_waker) = CountingWake::new();
+        let mut cx_b = Context::from_waker(&b_waker);
+        let mut b = Box::pin(node.enter_async(2, 2, || {}));
+        assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
+        assert_eq!(node.queue_depth(), 1, "B is in the queue");
+
+        // The racer: a fresh arrival that tries to take the slot while
+        // the settle hands it over.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let racer = {
+            let node = node.clone();
+            let attempts = Arc::clone(&attempts);
+            let admitted = Arc::clone(&admitted);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(guard) = node.enter_auto(|| {}) {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                        guard.commit();
+                    }
+                }
+            })
+        };
+
+        // Before the settle the bulkhead is full: the racer is refused
+        // every time.
+        let before = attempts.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) < before + ATTEMPTS {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: the racer never ran"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            0,
+            "round {round}: no room before the settle"
+        );
+
+        // The settle: the slot is TRANSFERRED to B, never released into
+        // the open. The bulkhead stays full for the whole hand-off.
+        holder.commit();
+        assert_eq!(b_wakes.count(), 1, "the settle handed the slot to B");
+
+        // The racer keeps hammering: it must NOT be admitted -- the slot
+        // belongs to the queued waiter.
+        let after = attempts.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) < after + ATTEMPTS {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: the racer stopped running"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            0,
+            "round {round}: a fresh arrival took the slot of a QUEUED waiter -- the \
+             FIFO law is broken"
+        );
+        assert_eq!(node.in_flight(), 1, "the transferred slot is still counted");
+        assert!(!node.bulkhead_has_room(), "the bulkhead stayed full");
+
+        // B redeems the slot; only then may a fresh arrival in.
+        stop.store(true, Ordering::SeqCst);
+        racer.join().expect("racer");
+        let guard = match b.as_mut().poll(&mut cx_b) {
+            Poll::Ready(Ok(guard)) => guard,
+            Poll::Ready(Err(err)) => panic!("B must be admitted, got {err:?}"),
+            Poll::Pending => panic!("B must be admitted, got Pending"),
+        };
+        assert_eq!(guard.header().task_id, 2, "B keeps its place");
+        guard.commit();
+        assert!(
+            node.bulkhead_has_room(),
+            "the slot came home with the last settle"
+        );
+    }
+}
