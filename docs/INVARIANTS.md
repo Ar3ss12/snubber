@@ -951,9 +951,12 @@ all reach the reaper with the stage the transaction actually reached.
 
 Verification: `tests/lease_binding.rs` (the stage and the context ride
 every non-commit exit, `commit()` is silent, and a full mailbox is booked
-as `BufferOverflow`) and the lab `experiments/tokio-select` (the reaper
+as `BufferOverflow`) and the local `tokio::select!` lab (the reaper
 sees the stage without the author mirroring it, sees it on the planned
-abort too, and the overflow lands in the node's books).
+abort too, and the overflow lands in the node's books). The lab is a
+scratch crate: it lives under `experiments/` (gitignored) and is excluded
+from `cargo package`, so the shipped evidence for this invariant is the
+test suite, not the lab.
 
 ### Invariant 32: The reaper parks on a WAKER, never on a clock
 
@@ -979,8 +982,10 @@ A reaper that waits for a death must not burn CPU and must not guess.
 
 Verification: `tests/lease_receiver.rs` (the task parks, the sender wakes
 it, a dropped wait retires its waker, the channel ends) and the lab
-`experiments/tokio-select` (the Tokio reaper polled the mailbox THREE
-times for one death and ended on its own).
+the local `tokio::select!` lab (the Tokio reaper polled the mailbox
+THREE times for one death and ended on its own). The lab is a scratch
+crate under `experiments/` (gitignored, excluded from `cargo package`);
+the shipped evidence for this invariant is `tests/lease_receiver.rs`.
 
 ## 2. Verification Protocol
 

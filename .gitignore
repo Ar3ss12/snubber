@@ -46,6 +46,14 @@ RESEARCH_ECOSYSTEM_BINDINGS.md
 PLAN*.md
 .qoder/
 
+# Scratch crates: the measurement labs (the `tokio::select!` reaper lab and
+# friends) are LOCAL artifacts. They depend on crates.io crates the library
+# itself never depends on (tokio), they are not part of the published crate
+# (Cargo.toml excludes the folder from `cargo package`), and nothing in the
+# CI lane runs them. Keeping them out of the index leaves the repository a
+# zero-dependency crate with one build graph.
+experiments/
+
 # Release-gate manifests: the per-version list of declared API breaks is a
 # local audit artifact. Gate 6 reads it from the working tree, so removing it
 # from the index does not weaken the gate on the host that releases — it only
