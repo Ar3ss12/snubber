@@ -4,12 +4,15 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## 0.8.0 — unreleased
+## 0.8.0 — 2026-12-05
 
 The admission fast path is LOCK-FREE: a minted-coordinate admission claims
 its slot with one compare-exchange and never takes the node mutex, and so
-does the SUCCESSFUL SETTLE (see Added). One library change, and it is a correctness fix: the rollback phase
-view is now PER BODY instead of per node (see Fixed). The pipe protocol is the
+does the SUCCESSFUL SETTLE (see Added). Two library changes, and both are
+correctness fixes: the rollback phase view is now PER BODY instead of per
+node, and the fast path can no longer BARGE in front of a task that is
+already queued -- a settle that finds a waiter TRANSFERS the slot to the
+queue instead of releasing it into the open (see Fixed). The pipe protocol is the
 second: every wire frame now carries a checksum, and the drain keeps a
 TABLE of armed transactions instead of one slot (see Fixed). The rest of
 the release is about what the project can prove about itself: the bench
@@ -684,6 +687,30 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   `test_readme_does_not_advertise_what_the_crate_cannot_see` fails if the frame
   returns in any spelling: the heading, `platform monitor`, `blind spot`, or any
   of `OpenInputDesktop` / `SetWindowsHookEx` / `SendInput` / `mouse_event`.
+
+### Tests
+
+- The suite is **717 passed / 0 failed / 7 ignored** (83 unit + 592
+  integration in 80 files + 42 doc-tests) on the 0.8.0 tree. The count is
+  the TESTS, not the `test result:` LINES: a captured run can repeat a
+  suite's summary line, and the raw sum over-counts by 26 on this tree.
+- The ANTI-BARGE law got three tripwires: a SOURCE gate that the waiter
+  count rides in the packed admission word and is read INSIDE the
+  compare-exchange, a SOURCE gate that both lock-free settle arms use
+  `release_or_transfer` and the `transferred` branch
+  (`tests/lock_free_settle.rs`), and a BEHAVIOURAL check that a fresh
+  arrival is never admitted while a waiter is queued -- a racer hammers
+  the node while the holder settles, and the racer is refused every time
+  (`tests/async_fairness.rs`).
+- Miri: the library (82 passed + 1 miri-ignored) and 35 integration suites,
+  0 UB. The `profiling` dwell lane needs a SCALED budget under Miri
+  (`max_wait_ms` 20 ms native, 10,000 ms under Miri): the refusal it
+  reports reproduces on the pre-change tree too, so it is a host-speed
+  reading and not a regression.
+- The bench was re-measured on this tree and the evidence artifact was
+  replaced: `docs/evidence/2026-12-05_bench_snapshot_barge_transfer.md`.
+  `BENCHMARKS.md` cites that file and no other, and the doc gate re-derives
+  every latency number from it.
 
 ### Documentation
 

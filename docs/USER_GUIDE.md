@@ -797,12 +797,15 @@ wire-epoch gate all live behind that one mutex.
 
 **The park handshake.** The slot is released OUTSIDE the mutex, so a
 waiter that decides to park cannot rely on the lock to serialize its
-decision against the settle. It ANNOUNCES itself first (one atomic
-counter plus a fence), and the settle reads that counter only AFTER the
-release. The two orders are fenced, so they cannot both miss each other:
-the waiter either sees the freed slot and admits itself, or the settle
-sees the announcement and hands the slot over. A parked waiter is always
-woken — no task waits for a wake that never comes.
+decision against the settle. It ANNOUNCES itself first, and the settle's
+"is somebody waiting?" and its release are ONE atomic step on the packed
+admission word: the waiter count rides in the SAME word as the slot count,
+so the settle reads it INSIDE the same exchange that releases the slot.
+The two orders cannot both miss each other: the waiter either sees the
+freed slot and admits itself, or the settle sees the announcement and
+hands the slot over. A parked waiter is always woken — no task waits for a
+wake that never comes, and a fresh arrival can never barge in front of a
+queued waiter.
 
 **Where the fast path applies.** Minted coordinates (`enter_auto`,
 `enter_async_auto`, the `auto` family), no rate limiter, no overbooking
@@ -816,7 +819,9 @@ aside.
 position, the `committed` column, the failure streak and the queue depth
 live in ONE atomic book; the mutex keeps no second copy. Two counters
 that must agree, and a settle that updates one of them, is how a bulkhead
-starts lying about its depth.
+starts lying about its depth. The queue depth is not even a second atomic:
+it rides INSIDE the packed word, so the settle reads it and releases the
+slot in one step.
 
 Measured by the crate's own bench (release, Criterion): the uncontended
 row and the 6-thread contended row are both in

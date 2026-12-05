@@ -156,6 +156,11 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
   answer with `retry_after_ms` and queue depth; shedding is counted, never a
   fake success, and under the default policies capacity pressure never trips
   a breaker.
+* **A queued task is never barged in front of.** The queue is FIFO-fair: a
+  settle that finds a waiter hands the slot over instead of releasing it
+  into the open, so the bulkhead stays full for the whole hand-off and a
+  fresh arrival is refused. The node also names itself: the telemetry
+  carries the node's name, never a marker.
 * **Async without a runtime.** `enter_async_auto` parks on
   `core::task::Waker`: 0% CPU while waiting, no Tokio or async-std
   dependency.
@@ -234,7 +239,7 @@ Cost shapes; measured figures live in exactly one place.
 |---|---|
 | guard arm + `commit` | stack move + owned-field drop, zero heap allocation |
 | node admission (bulkhead + breaker) | lock-free: one compare-exchange on the packed admission word, no mutex; no clock read unless a lease or token bucket is armed |
-| successful settle (`commit`) | lock-free: the failure-streak reset, the committed column and the slot release are atomic RMWs on the one admission book; the node mutex is taken only to hand the freed slot to a parked waiter |
+| successful settle (`commit`) | lock-free: the failure-streak reset, the committed column and the slot release are atomic RMWs on the one admission book; the node mutex is taken only to hand the freed slot to a parked waiter -- and the slot is TRANSFERRED to the queue, not released into the open |
 | async wait | `core::task::Waker` parking, 0% CPU |
 | child-death rescue | one 44 B frame over the pipe, classified at EOF |
 | health snapshot | 512 B, zero allocation, CRC32 |
