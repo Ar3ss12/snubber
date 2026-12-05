@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following thirty-five invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–35 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off and the slot that outlives the death):
+The state machine of `snubber` guarantees that the following thirty-six invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–36 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1071,6 +1071,39 @@ transaction until the compensation is done, the node looks busy until the
 reaper drains its tail, the overflow names the transaction it lost, the
 re-entrant compensation is refused, a commit releases the slot at once,
 and a node without a reaper releases it at the settle).
+
+### Invariant 36: an INTERRUPTED compensation is never silent
+
+The in-place compensation (`scoped_async`) runs on a LIVE stack, but the
+stack can die under it: a `select!` kill above the compensation, a
+timeout, or a panic inside it. The interrupted attempt is NOT resumed --
+whatever it had already applied stays applied -- so the transaction may
+be HALF-COMPENSATED and the reaper has to compensate AGAIN.
+
+- The guard carries the fact: the in-place compensation marks itself IN
+  FLIGHT before the await and clears the mark when it finishes. A guard
+  that DIES with the mark set lost its compensation mid-flight.
+- The mark rides the lease event (`LeaseEvent.compensation_interrupted`):
+  the reaper is told "compensate, and the last attempt may have landed
+  halfway" instead of a plain "compensate".
+- The node counts the interruptions in its own column
+  (`SnubberNode::compensation_interruptions()`, and
+  `rollback_phase().interrupted`). The counter is NOT in the `stats()`
+  snapshot: that one is a fixed wire frame.
+- The guard is NOT disarmed before the compensation:
+  `settle_compensated()` means "the compensation already ran". Disarming
+  early stops the lease event from flying, and the compensation is lost
+  with nobody to redo it -- the API documents the order, the crate's own
+  `scoped_async` keeps it.
+- The compensation MUST be idempotent: an interruption means the
+  business operation may be applied TWICE (half by the interrupted
+  attempt, once by the reaper). That is the crate's rollback contract,
+  and the flag is what makes the requirement VISIBLE.
+
+Verification: `tests/lease_slot_law.rs` (a cancelled compensation tells
+the reaper it may be half-applied and the node counts it, a FINISHED
+compensation is not an interruption, a plain death is not an
+interruption).
 
 ## 2. Verification Protocol
 

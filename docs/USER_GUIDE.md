@@ -1144,6 +1144,15 @@ happen in place.** A dead stack (a `select!` kill, a panic unwind) has no
 `.await` left to run -- only a reaper can compensate it. A live stack that
 returned `Err` has one, and uses it (see below).
 
+The event carries ONE more fact: `compensation_interrupted`. It is `true`
+only when the transaction died WHILE its in-place compensation was in
+flight -- a `select!` kill above the compensation, a timeout, or a panic
+inside it. The interrupted attempt may have landed HALFWAY (whatever it
+applied stays applied), so the reaper is told "compensate again, and the
+last attempt may have landed halfway" instead of a plain "compensate".
+`SnubberNode::compensation_interruptions()` counts them, and the live
+phase view shows the same number in `rollback_phase().interrupted`.
+
 The stage lives in the guard, so the caller never mirrors it into a second
 object. `checkpoint_ctx(stage, label, context)` sets stage, label and key in
 one call.
@@ -1216,6 +1225,19 @@ The sync rollback body is DISARMED on the `Err` path
 (`TrackedGuard::settle_compensated`): the in-place compensation IS the
 rollback for that failure mode, and two owners would mean two refunds for
 one dead transaction.
+
+**Disarm AFTER the compensation, never before.** `settle_compensated()`
+means "the compensation already ran": it disarms the guard AND stops the
+lease event from flying. Disarm it BEFORE the compensation and a
+cancellation in between loses the compensation with nobody to redo it --
+the node books a clean planned abort and the reaper hears nothing. The
+crate's `scoped_async` keeps that order (the disarm happens after the
+`await`); if you compensate by hand, keep it too.
+
+A cancellation DURING the compensation does not lose it: the guard is
+still armed, so its death fires the lease event -- and the event says
+`compensation_interrupted`, because the interrupted attempt may have
+landed halfway.
 
 Two honest limits:
 
@@ -1307,6 +1329,51 @@ The price is throughput: the reaper's speed is the bulkhead's speed. A
 slow compensation holds its slot, and a slow reaper holds every slot it
 owns. That is the point -- the alternative is a bulkhead that measures
 nothing.
+
+### 7d. One reaper, many resource types (the enum, zero allocations)
+
+The lease channel is NOT generic: it carries `LeaseDelivery`, and the
+delivery carries a `u64` business key -- never an object. So ONE node's
+reaper already hears about every resource type the transaction touched.
+
+The RESOURCE hand-off is the typed half: `ResourceChannel::pair::<T>`
+makes a channel for ONE concrete type, and the reaper that closes it
+knows that type. That is deliberate (no `Box<dyn Any>`, no type
+erasure, no allocation), but it leaves one shape unsupported: a single
+reaper that closes resources of MANY types at runtime.
+
+You do not need type erasure for that -- you need an ENUM:
+
+```rust
+enum MyResource {
+    Tcp(TcpStream),
+    Outbox(Outbox),
+}
+
+let (rtx, mut rrx) = ResourceChannel::pair::<MyResource>(64);
+let reaper = tokio::spawn(async move {
+    while let Some(res) = rrx.recv_async().await {
+        match res {
+            MyResource::Tcp(s) => { let _ = s.shutdown().await; }
+            MyResource::Outbox(o) => o.flush().await,
+        }
+    }
+});
+```
+
+ONE channel, ONE reaper, ZERO allocations: the enum IS the type erasure,
+and it is checked at compile time. The alternatives are worse:
+
+| shape | what it costs |
+|---|---|
+| `Box<dyn Future<Output = ()> + Send>` per compensation | an allocation exactly when the service may be choking on memory, plus `'static` + `Send` (no `LocalSet`, no `Rc`) |
+| `Arc<dyn Closer>` | the allocation moves to the resource's creation, and the close still needs a boxed future (MSRV 1.70 has no RPITIT) |
+| `Box<dyn Any>` | a box per resource plus a downcast |
+
+A `!Send` resource is fine as long as the channel stays on ITS thread:
+the payload makes the channel `!Send`, so it lives on the LocalSet that
+owns it. Only a CROSS-thread reaper needs `Send` -- that is a property
+of threads, not of the crate.
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:

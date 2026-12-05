@@ -26,6 +26,7 @@ business key of the transaction that did not make it.
 <!-- api-breaks
 LeaseChannel::fire
 LeaseEvent.context
+LeaseEvent.compensation_interrupted
 FaultRecord.context
 -->
 
@@ -58,6 +59,13 @@ FaultRecord.context
   failed on, so a lost reaper event is an answer ("order 4711") instead of
   a shrug ("something"). The added field is the reported break:
   `FaultRecord.context`.
+- `LeaseEvent` gained the `compensation_interrupted` field: the event now
+  says that the in-place compensation was CUT SHORT (the scope was
+  cancelled while it was in flight), so the transaction may be
+  half-compensated and the reaper has to compensate AGAIN. The added
+  field is the reported break: `LeaseEvent.compensation_interrupted`.
+  `LeaseEvent::new` keeps its four arguments; the new builder
+  `with_interrupted_compensation` sets the flag.
 
 ### Added
 
@@ -85,9 +93,30 @@ FaultRecord.context
 - `SlotPermit`: the slot itself, detached from its guard. It is NOT
   `Clone` (a clone would release the slot twice) and it has no TTL: its
   `Drop` releases the slot exactly once.
+- `SnubberNode::compensation_interruptions()`: how many in-place
+  compensations were interrupted on this node. The counter is the node's
+  own column (lock-free, exact) and the live phase view shows the same
+  number in `rollback_phase().interrupted` -- deliberately NOT in the
+  `stats()` snapshot, which is a fixed wire frame.
+- The User Guide documents the shape that needs no type erasure: ONE
+  reaper for MANY resource types through a user-side `enum`
+  (USER_GUIDE 7d). One channel, one reaper, zero allocations -- and a
+  `!Send` resource stays on its own thread, because the payload makes
+  the channel `!Send`.
 
 ### Fixed
 
+- An INTERRUPTED in-place compensation is no longer silent. The scope can
+  die UNDER the compensation (a `select!` kill above it, a timeout, a
+  panic inside it): the interrupted attempt is not resumed, whatever it
+  had applied stays applied, and the transaction may be
+  half-compensated. The lease event now carries
+  `compensation_interrupted`, so the reaper is told "compensate again,
+  and the last attempt may have landed halfway" instead of a plain
+  "compensate", and `SnubberNode::compensation_interruptions()` counts
+  them. The guard is NOT disarmed before the compensation: the disarm
+  happens AFTER the await, so a cancellation in between still reaches the
+  reaper.
 - The bulkhead no longer counts a DEAD transaction as done. The guard used
   to release its slot at the settle, so a cancelled task let the next
   arrival into the perimeter while the reaper had not even picked the
@@ -127,7 +156,7 @@ FaultRecord.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **763 passed / 0 failed / 7 ignored** (83 unit + 634
+- The suite is now **766 passed / 0 failed / 7 ignored** (83 unit + 637
   integration in 85 files + 46 doc-tests).
 - The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
   parks on a waker, the sender wakes it, a DROPPED wait retires its waker
@@ -143,12 +172,16 @@ FaultRecord.context
   vanishing. The count is the TESTS, not the
   `test result:` LINES: a captured run can repeat a suite's summary line, and
   the raw sum over-counts by 26 on this tree.
-- The new `tests/lease_slot_law.rs` (6 tests) pins the slot law: the slot stays
+- The new `tests/lease_slot_law.rs` (9 tests) pins the slot law: the slot stays
   with the DEAD transaction until the compensation is done, the node looks
   busy until the reaper drains its tail (the shutdown barrier), the
   `BufferOverflow` record NAMES the transaction it lost, a re-entrant
   compensation is refused instead of deadlocking, a commit releases the
   slot at once, and a node without a reaper releases it at the settle.
+  Three more pin the INTERRUPTION law: a compensation cancelled mid-flight
+  tells the reaper it may be half-applied (and the node counts it), a
+  FINISHED compensation is not an interruption, and a plain death is not
+  an interruption either.
 - Four new bench rows for the paths 0.8.0 introduced and left unmeasured: the
   live occupancy gauge (`SnubberNode::in_flight` -- one atomic load, no
   mutex), the telemetry name (`NodeLabel::new` -- the visible prefix plus an

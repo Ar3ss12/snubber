@@ -16,7 +16,21 @@
 //! Every ordering here is an EVENT (a channel handshake, a drop), never a
 //! duration: the suite is Miri-safe.
 
-use snubber::{EnterError, FaultKind, LeaseChannel, SnubberNode};
+use snubber::{EnterError, FaultKind, LeaseChannel, SnubberError, SnubberNode};
+use std::future::Future;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+/// A waker that does nothing: the futures under test are driven by hand.
+fn noop_waker() -> Waker {
+    fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VT)
+    }
+    unsafe fn wake(_: *const ()) {}
+    unsafe fn wake_by_ref(_: *const ()) {}
+    unsafe fn drop(_: *const ()) {}
+    static VT: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) }
+}
 
 /// The core law: the slot is released when the COMPENSATION is done,
 /// not when the guard died.
@@ -199,6 +213,121 @@ fn a_committed_transaction_releases_its_slot_at_once() {
 
 /// A node WITHOUT a reaper keeps the old shape: nobody will compensate,
 /// so the slot comes home at the settle.
+/// The reaper must learn that the previous compensation attempt may
+/// have landed HALFWAY.
+///
+/// The scope is cancelled WHILE the in-place compensation is in flight:
+/// the compensation future is dropped mid-flight, whatever it had already
+/// applied stays applied, and the reaper has to compensate AGAIN. The
+/// event says so -- the difference between "compensate" and "compensate,
+/// and the last attempt may have landed halfway" must not be silent.
+#[test]
+fn a_cancelled_compensation_tells_the_reaper_it_may_be_half_applied() {
+    let (tx, rx) = LeaseChannel::pair(4);
+    let node = SnubberNode::builder("lease/interrupted")
+        .max_in_flight(1)
+        .lease_sink(tx)
+        .build();
+
+    let mut fut = Box::pin(node.scoped_async(
+        || async {
+            // The compensation parks forever: the scope is cancelled
+            // WHILE it is in flight.
+            core::future::pending::<Result<(), &'static str>>().await
+        },
+        async { Err::<u32, &'static str>("work failed") },
+    ));
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "the work fails and the compensation parks"
+    );
+
+    // Cancel the scope mid-compensation.
+    drop(fut);
+
+    let delivery = rx.try_recv().expect("the reaper was told");
+    assert_eq!(delivery.event.kind, Some(FaultKind::ImplicitDrop));
+    assert!(
+        delivery.event.compensation_interrupted,
+        "the reaper must know the previous attempt may have landed HALFWAY"
+    );
+    assert!(
+        delivery.permit.is_some(),
+        "the slot rides the delivery: the effect is still live"
+    );
+    assert_eq!(node.in_flight(), 1, "the slot is still counted");
+    assert_eq!(
+        node.compensation_interruptions(),
+        1,
+        "the node counts the interruption"
+    );
+    assert_eq!(
+        node.rollback_phase().interrupted,
+        1,
+        "the live phase view shows it too"
+    );
+
+    // The reaper is done with the compensation: the slot comes home.
+    drop(delivery);
+    assert_eq!(node.in_flight(), 0);
+}
+
+/// A compensation that RAN TO THE END is not an interruption: the guard
+/// is disarmed, nothing flies, and the counter stays at zero.
+#[test]
+fn a_finished_compensation_is_not_an_interruption() {
+    let (tx, rx) = LeaseChannel::pair(4);
+    let node = SnubberNode::builder("lease/finished")
+        .lease_sink(tx)
+        .build();
+
+    let mut fut = Box::pin(
+        node.scoped_async(|| async { Ok::<(), &'static str>(()) }, async {
+            Err::<u32, &'static str>("work failed")
+        }),
+    );
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Err(SnubberError::Work(_))) => {}
+        other => panic!("expected the work error, got {other:?}"),
+    }
+    assert!(
+        rx.try_recv().is_none(),
+        "a compensated transaction flies nothing: the reaper has no work"
+    );
+    assert_eq!(node.compensation_interruptions(), 0);
+    assert_eq!(
+        node.in_flight(),
+        0,
+        "the slot came home with the compensation"
+    );
+}
+
+/// A death with NO in-place compensation is not an interruption either:
+/// the flag says "the compensation was cut short", not "there was one".
+#[test]
+fn a_plain_death_is_not_an_interruption() {
+    let (tx, rx) = LeaseChannel::pair(4);
+    let node = SnubberNode::builder("lease/plain-death")
+        .lease_sink(tx)
+        .build();
+
+    {
+        let _guard = node.enter_auto(|| {}).expect("admit");
+    }
+
+    let delivery = rx.try_recv().expect("the reaper was told");
+    assert_eq!(delivery.event.kind, Some(FaultKind::ImplicitDrop));
+    assert!(
+        !delivery.event.compensation_interrupted,
+        "no compensation ran, so nothing was interrupted"
+    );
+    assert_eq!(node.compensation_interruptions(), 0);
+}
+
 #[test]
 fn a_node_without_a_reaper_releases_the_slot_at_the_settle() {
     let node = SnubberNode::builder("lease/no-sink")

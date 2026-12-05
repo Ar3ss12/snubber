@@ -2278,6 +2278,14 @@ pub struct RollbackPhase {
     pub max_ms: u64,
     /// Bodies that overran `budget_ms` (own column, never merged).
     pub stalls: u64,
+    /// In-place ASYNC compensations that were INTERRUPTED (the scope
+    /// was cancelled while the compensation was in flight).
+    ///
+    /// The transaction may be HALF-COMPENSATED: whatever the interrupted
+    /// compensation had already applied stays applied. The flag rides
+    /// the lease event, so the reaper knows; this counter is the node's
+    /// own view of the same fact.
+    pub interrupted: u64,
     /// Bodies that ran WITHOUT a registry slot — the node's registry was
     /// full (see [`ROLLBACK_BODY_SLOTS_MAX`]).
     ///
@@ -2645,6 +2653,15 @@ struct RollbackMirror {
     stalls: AtomicU64,
     /// Admissions attempted from this node's own rollback thread.
     reentries: AtomicU64,
+    /// In-place ASYNC compensations that were INTERRUPTED: the scope was
+    /// cancelled (or the compensation panicked) while the compensation was
+    /// IN FLIGHT.
+    ///
+    /// The transaction may be HALF-COMPENSATED: whatever the compensation
+    /// had already applied stays applied. The counter is the node's own
+    /// column (lock-free, exact) and the flag rides the lease event, so
+    /// the reaper is told instead of guessing.
+    interrupted: AtomicU64,
 }
 
 impl RollbackMirror {
@@ -2655,6 +2672,7 @@ impl RollbackMirror {
             max_ms: AtomicU64::new(0),
             stalls: AtomicU64::new(0),
             reentries: AtomicU64::new(0),
+            interrupted: AtomicU64::new(0),
         }
     }
 }
@@ -3378,9 +3396,25 @@ impl SnubberNode {
             budget_ms: self.rollback_budget_ms,
             max_ms: mirror.max_ms.load(Ordering::Relaxed),
             stalls: mirror.stalls.load(Ordering::Relaxed),
-            reentries: mirror.reentries.load(Ordering::Relaxed),
+            interrupted: mirror.interrupted.load(Ordering::Relaxed),
             untracked: mirror.bodies.untracked.load(Ordering::Relaxed),
+            reentries: mirror.reentries.load(Ordering::Relaxed),
         }
+    }
+
+    /// In-place ASYNC compensations that were INTERRUPTED.
+    ///
+    /// The scope was cancelled (or the compensation panicked) while the
+    /// compensation was IN FLIGHT: the transaction may be
+    /// HALF-COMPENSATED, and the reaper was told so through the lease
+    /// event's `compensation_interrupted` flag.
+    ///
+    /// The counter is the node's own column (lock-free, exact). It is
+    /// NOT part of the `stats()` snapshot: that one is a fixed wire
+    /// frame, and a counter does not belong in a frame.
+    #[must_use]
+    pub fn compensation_interruptions(&self) -> u64 {
+        self.inner.rollback.interrupted.load(Ordering::Relaxed)
     }
 
     /// Every LIVE rollback body, OLDEST first.
@@ -4357,7 +4391,7 @@ impl SnubberNode {
         // the honest-`Err` path is async and runs in place, and on a dead
         // stack the lease event is what the reaper acts on. The sync body
         // would be a SECOND compensation for the same failure.
-        let guard = self
+        let mut guard = self
             .enter_async_auto(|| {})
             .await
             .map_err(SnubberError::Admission)?;
@@ -4377,7 +4411,14 @@ impl SnubberNode {
                 let task_id = guard.arming.header.task_id;
                 let budget_ms = guard.rollback_budget_ms;
                 let mut stamp = RollbackStamp::begin_async(&node, epoch, task_id, budget_ms);
+                // The compensation is IN FLIGHT from here on. If the scope
+                // is cancelled DURING the await, the guard dies with the
+                // flag set and the reaper is told that the previous
+                // attempt may have landed HALFWAY (the flag rides the
+                // lease event).
+                guard.mark_compensation_started();
                 let compensated = compensate().await;
+                guard.mark_compensation_finished();
                 let stalled = stamp.finish();
                 let site = stalled.map(|elapsed| guard.rollback_stall_site(elapsed));
                 // Disarm the sync body and settle WITHOUT a lease event:
@@ -5063,6 +5104,7 @@ impl SnubberNode {
                 stage: 0,
                 stage_label: None,
                 context: 0,
+                compensation_in_flight: false,
                 queue_wait_ms: 0,
                 retry_count: 0,
                 profile: None,
@@ -5524,6 +5566,7 @@ impl SnubberNode {
             stage: 0,
             stage_label: None,
             context: 0,
+            compensation_in_flight: false,
             queue_wait_ms: parked_ms,
             retry_count: 0,
             profile: None,
@@ -5561,6 +5604,7 @@ impl SnubberNode {
             stage: 0,
             stage_label: None,
             context: 0,
+            compensation_in_flight: false,
             queue_wait_ms: 0,
             retry_count: 0,
             profile: None,
@@ -5829,6 +5873,7 @@ impl SnubberNode {
                 stage: 0,
                 stage_label: None,
                 context: 0,
+                compensation_in_flight: false,
                 queue_wait_ms: 0,
                 retry_count: 0,
                 profile: None,
@@ -6281,6 +6326,7 @@ impl SnubberNode {
             stage: 0,
             stage_label: None,
             context: 0,
+            compensation_in_flight: false,
             queue_wait_ms: wait_ms,
             retry_count: 0,
             profile: None,
@@ -7421,6 +7467,20 @@ pub struct TrackedGuard<F: FnOnce()> {
     /// event so the reaper knows WHAT to compensate without an external
     /// map. `0` = unset.
     context: u64,
+    /// The in-place ASYNC compensation is IN FLIGHT.
+    ///
+    /// Set by `scoped_async` right before it awaits the compensation and
+    /// cleared the moment the compensation finishes. A guard that DIES
+    /// with this flag set lost its compensation MID-FLIGHT: whatever the
+    /// compensation had already applied stays applied, and the reaper
+    /// has to compensate AGAIN.
+    ///
+    /// The flag rides the lease event, so the reaper is told "compensate,
+    /// and the previous attempt may have landed HALFWAY" instead of a
+    /// plain "compensate". It lives on the guard on purpose: no mirror,
+    /// no lock, no allocation, and no dependence on the order in which
+    /// the dropped futures are torn down.
+    compensation_in_flight: bool,
     queue_wait_ms: u64,
     retry_count: u32,
     /// Opt-in execution profile state. `None` on every default entry path:
@@ -8197,7 +8257,11 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
         });
-        self.emit_lease(Some(FaultKind::Timeout), permit);
+        self.emit_lease(
+            Some(FaultKind::Timeout),
+            permit,
+            self.compensation_in_flight,
+        );
         self.release_profile();
         Err(if spin {
             TimeoutCheck::SpinDetected
@@ -8273,8 +8337,25 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
         });
-        self.emit_lease(None, permit);
+        self.emit_lease(None, permit, self.compensation_in_flight);
         event
+    }
+
+    /// Mark the in-place ASYNC compensation as IN FLIGHT.
+    ///
+    /// Crate-internal: `scoped_async` calls it right before it awaits
+    /// the compensation. A guard that DIES with the flag set lost its
+    /// compensation MID-FLIGHT -- the transaction may be half-compensated
+    /// and the reaper has to know it.
+    pub(crate) fn mark_compensation_started(&mut self) {
+        self.compensation_in_flight = true;
+    }
+
+    /// Mark the in-place compensation as FINISHED (it ran to the end).
+    ///
+    /// After this the guard settles as usual: no interruption to report.
+    pub(crate) fn mark_compensation_finished(&mut self) {
+        self.compensation_in_flight = false;
     }
 
     /// Settle WITHOUT a rollback body and WITHOUT a lease event: the
@@ -8291,6 +8372,15 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// Use it when the compensation could be awaited (the stack was
     /// alive). Use [`abort`](Self::abort) when it could not: then the body
     /// runs here and the reaper is told.
+    ///
+    /// ⚠️ **Disarm AFTER the compensation, never before.** This method
+    /// means "the compensation ALREADY RAN": it disarms the guard AND
+    /// stops the lease event from flying. Call it before the compensation
+    /// and a cancellation in between loses the compensation with nobody
+    /// to redo it -- the node books a clean planned abort and the reaper
+    /// hears nothing. [`SnubberNode::scoped_async`] keeps that order
+    /// (the disarm happens after the `await`); if you compensate by
+    /// hand, keep it too.
     pub fn settle_compensated(mut self) -> SnubberEvent<()> {
         if self.is_passthrough {
             self.settled = true;
@@ -8358,6 +8448,17 @@ impl<F: FnOnce()> TrackedGuard<F> {
         self.settled = true;
         let stage = self.stage;
         let lane = (self.priority.code() as usize).min(Priority::MAX_INDEX);
+        // The in-place compensation was IN FLIGHT when this guard died:
+        // the transaction may be HALF-COMPENSATED and the reaper has to
+        // compensate again. The node counts it (lock-free, exact) and the
+        // lease event carries the flag.
+        let compensation_interrupted = self.compensation_in_flight;
+        if compensation_interrupted {
+            self.node
+                .rollback
+                .interrupted
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let record = FaultRecord {
             kind: FaultKind::ImplicitDrop,
             stage,
@@ -8394,7 +8495,11 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
         });
-        self.emit_lease(Some(FaultKind::ImplicitDrop), permit);
+        self.emit_lease(
+            Some(FaultKind::ImplicitDrop),
+            permit,
+            self.compensation_in_flight,
+        );
     }
 
     /// Report this guard's death to the bound reaper mailbox.
@@ -8409,7 +8514,12 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// kind the node booked (`None` = a planned abort, which books no
     /// kind). ONE source of truth -- the guard -- so the caller never
     /// mirrors the stage into a second object.
-    fn emit_lease(&self, kind: Option<FaultKind>, permit: Option<SlotPermit>) {
+    fn emit_lease(
+        &self,
+        kind: Option<FaultKind>,
+        permit: Option<SlotPermit>,
+        compensation_interrupted: bool,
+    ) {
         let Some(sink) = self.node.lease_sink.as_ref() else {
             // No reaper is bound: nobody will compensate, so the slot
             // comes home NOW (the permit drops right here).
@@ -8421,7 +8531,8 @@ impl<F: FnOnce()> TrackedGuard<F> {
             self.stage,
             kind,
             self.context,
-        );
+        )
+        .with_interrupted_compensation(compensation_interrupted);
         // The slot rides the delivery: the bulkhead keeps counting the
         // transaction until the reaper is done with the compensation.
         let delivery = crate::async_engine::LeaseDelivery { event: ev, permit };

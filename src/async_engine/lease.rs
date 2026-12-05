@@ -56,6 +56,22 @@ pub struct LeaseEvent {
     pub kind: Option<FaultKind>,
     /// Business correlation key (`order_id`, ...); `0` = unset.
     pub context: u64,
+    /// The in-place compensation was INTERRUPTED.
+    ///
+    /// The transaction died WHILE its compensation was in flight: a
+    /// `select!` kill above the compensation, a timeout, or a panic
+    /// inside it. Whatever that compensation had already applied STAYS
+    /// applied, so the transaction may be HALF-COMPENSATED.
+    ///
+    /// The reaper is not merely asked to compensate -- it is told that the
+    /// previous attempt may have landed halfway. The compensation must be
+    /// idempotent (the crate's rollback contract); this flag is what
+    /// makes the difference VISIBLE instead of silent.
+    ///
+    /// `false` for every death that had no in-place compensation (a
+    /// plain implicit drop, a planned abort, a watchdog timeout) and for
+    /// the standalone `AsyncLease`, which owns no compensation.
+    pub compensation_interrupted: bool,
 }
 
 impl LeaseEvent {
@@ -68,7 +84,19 @@ impl LeaseEvent {
             stage,
             kind,
             context,
+            compensation_interrupted: false,
         }
+    }
+
+    /// Mark the event: the in-place compensation was INTERRUPTED.
+    ///
+    /// The reaper has to compensate AGAIN, and the transaction may be
+    /// half-compensated. See
+    /// [`compensation_interrupted`](Self::compensation_interrupted).
+    #[must_use]
+    pub const fn with_interrupted_compensation(mut self, interrupted: bool) -> Self {
+        self.compensation_interrupted = interrupted;
+        self
     }
 }
 
