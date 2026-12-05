@@ -288,7 +288,7 @@ fn async_lease_reaper_reports_stage_on_drop() {
         assert_eq!(lease.context(), 4242);
         // dropped without commit -> fires LeaseEvent to reaper
     }
-    let ev = rx.try_recv().expect("reaper event delivered");
+    let ev = rx.try_recv().expect("reaper event delivered").event;
     assert_eq!(ev.task_id, 101);
     assert_eq!(ev.stage, 3);
     assert_eq!(ev.kind, Some(FaultKind::ImplicitDrop));

@@ -17,7 +17,7 @@ fn an_implicit_drop_fires_the_lease_with_stage_and_context() {
         // exactly ONE lease event.
     }
 
-    let ev = rx.try_recv().expect("reaper sees the death");
+    let ev = rx.try_recv().expect("reaper sees the death").event;
     assert_eq!(ev.stage, 2, "the reaper knows HOW FAR the transaction got");
     assert_eq!(ev.kind, Some(FaultKind::ImplicitDrop));
     assert_eq!(ev.context, 4242, "the reaper knows WHAT to compensate");
@@ -48,7 +48,7 @@ fn a_planned_abort_fires_the_lease_without_a_fault_kind() {
     guard.checkpoint(2, "gateway_charged");
     guard.abort("db_error");
 
-    let ev = rx.try_recv().expect("the reaper MUST hear the abort");
+    let ev = rx.try_recv().expect("the reaper MUST hear the abort").event;
     assert_eq!(ev.stage, 2);
     assert_eq!(
         ev.kind, None,
@@ -76,7 +76,7 @@ fn a_watchdog_timeout_fires_the_lease_with_the_timeout_kind() {
     };
     assert_eq!(verdict, TimeoutCheck::TimedOut);
 
-    let ev = rx.try_recv().expect("the reaper sees the timeout");
+    let ev = rx.try_recv().expect("the reaper sees the timeout").event;
     assert_eq!(ev.kind, Some(FaultKind::Timeout));
     assert_eq!(ev.stage, 2);
 }
@@ -95,7 +95,8 @@ fn a_panicking_body_still_reaches_the_reaper() {
 
     let ev = rx
         .try_recv()
-        .expect("the reaper learns about the panic too");
+        .expect("the reaper learns about the panic too")
+        .event;
     assert_eq!(ev.stage, 2);
     assert_eq!(
         ev.kind,
@@ -126,7 +127,7 @@ fn a_full_mailbox_is_booked_in_the_node() {
     );
     assert_eq!(tx.dropped_full(), 1, "the sender counts the overflow too");
 
-    let ev = rx.try_recv().expect("the first event survived");
+    let ev = rx.try_recv().expect("the first event survived").event;
     assert_eq!(ev.stage, 1);
 }
 
@@ -143,7 +144,7 @@ fn a_context_may_be_set_after_the_admission() {
         assert_eq!(guard.context(), 777);
     }
 
-    let ev = rx.try_recv().expect("event");
+    let ev = rx.try_recv().expect("event").event;
     assert_eq!((ev.stage, ev.context), (2, 777));
 }
 
@@ -160,7 +161,7 @@ fn a_checkpoint_carries_the_stage_the_label_and_the_context() {
         assert_eq!(guard.context(), 88);
     }
 
-    let ev = rx.try_recv().expect("event");
+    let ev = rx.try_recv().expect("event").event;
     assert_eq!((ev.stage, ev.context), (3, 88));
 }
 

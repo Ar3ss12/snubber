@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following thirty invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–30 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order and the token payload):
+The state machine of `snubber` guarantees that the following thirty-five invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–35 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off and the slot that outlives the death):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1040,6 +1040,37 @@ the committed resource never reaches the reaper, a full mailbox counts
 the loss, the channel ends, the receiver parks and is woken, and a
 cancelled scope hands the resource over while the lease event names the
 dead transaction).
+
+### Invariant 35: the slot outlives the death
+
+A guard settling is NOT the end of the transaction. When the node is bound
+to a reaper mailbox, the compensation runs AFTER the settle, and until it
+does the transaction's EFFECT is still live. The slot therefore travels
+into the lease delivery (`LeaseDelivery.permit`) and comes home when the
+DELIVERY is dropped -- not when the guard died.
+
+- The bulkhead bounds the LIVE EFFECT, not the guard's lifetime: a fresh
+  arrival is refused while a compensation is pending.
+- `in_flight() == 0` is a SHUTDOWN BARRIER: no live transaction AND no
+  pending compensation. An executor may stop the world only now.
+- The permit is not `Clone` and has no TTL: its `Drop` releases the slot
+  EXACTLY once (the reaper finished, the reaper died mid-flight, or the
+  mailbox was full), so the slot can neither leak nor come back early.
+- A node WITHOUT a reaper keeps the old shape: nobody will compensate, so
+  the slot comes home at the settle.
+- A full mailbox loses the DELIVERY (and with it the permit, which comes
+  home), and the node books `BufferOverflow` with the business key of the
+  lost transaction: the loss is named, not silent.
+
+The reaper must not re-enter its OWN node: the compensation would wait for
+a slot the reaper itself holds (the sync arm is refused with
+`BulkheadFull`, the async arm would park forever).
+
+Verification: `tests/lease_slot_law.rs` (the slot stays with the dead
+transaction until the compensation is done, the node looks busy until the
+reaper drains its tail, the overflow names the transaction it lost, the
+re-entrant compensation is refused, a commit releases the slot at once,
+and a node without a reaper releases it at the settle).
 
 ## 2. Verification Protocol
 

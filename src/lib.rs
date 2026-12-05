@@ -240,10 +240,10 @@ pub use erased::{ClosurePolicy, ErasedGuard, HoldingSlot, ProbeSlot, SlotKind};
 pub use node::{
     std_mono_ns, BreakerState, EnterError, ExecutionProfile, FaultHook, FaultRecord, FlightSlot,
     GuardSnapshot, LegalMove, NanoClock, OverflowPolicy, RollbackBody, RollbackPhase,
-    RollbackReentrancy, ScopeToken, SnubberError, SnubberNode, SnubberNodeBuilder, SnubberStats,
-    SpawnedGuard, StageKind, StageSpan, StaticNode, SystemClock, TelemetrySink, TimeoutCheck,
-    TrackedGuard, DEFAULT_POLICIES, PROFILE_HAS_CPU, PROFILE_SATURATED, PROFILE_STAGES,
-    PROFILE_STAGE_OVERFLOW, ROLLBACK_BODY_SLOTS_MAX,
+    RollbackReentrancy, ScopeToken, SlotPermit, SnubberError, SnubberNode, SnubberNodeBuilder,
+    SnubberStats, SpawnedGuard, StageKind, StageSpan, StaticNode, SystemClock, TelemetrySink,
+    TimeoutCheck, TrackedGuard, DEFAULT_POLICIES, PROFILE_HAS_CPU, PROFILE_SATURATED,
+    PROFILE_STAGES, PROFILE_STAGE_OVERFLOW, ROLLBACK_BODY_SLOTS_MAX,
 };
 
 #[cfg(feature = "std")]
@@ -312,9 +312,9 @@ pub use pool::{
 #[cfg(feature = "std")]
 pub use async_engine::{
     backpressure_of, classify, enter_paced_async, retry_after_ms, settle_async, AsyncGate,
-    AsyncLease, AsyncResource, EnterFuture, GateError, LeaseChannel, LeaseEvent, LeaseReceiver,
-    LeaseSend, LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal, ResourceChannel,
-    ResourceReceiver, ResourceRecvFuture, ResourceSend, ResourceSender,
+    AsyncLease, AsyncResource, EnterFuture, GateError, LeaseChannel, LeaseDelivery, LeaseEvent,
+    LeaseReceiver, LeaseSend, LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal,
+    ResourceChannel, ResourceReceiver, ResourceRecvFuture, ResourceSend, ResourceSender,
 };
 
 #[cfg(feature = "std")]

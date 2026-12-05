@@ -13,9 +13,20 @@ fault kind the node booked -- and `commit()` stays silent. The caller stops
 mirroring the stage into a second object: the stage lives in the guard, and
 the guard tells the reaper.
 
+The slot travels WITH the death notice. A guard settling is not the end of
+the transaction: the compensation still has to run, and until it does the
+effect is still live. The admission slot now rides inside the delivery
+(`LeaseDelivery.permit`) and comes home when the reaper drops the
+delivery -- after its `.await`. So the bulkhead bounds the LIVE effect
+rather than the guard's lifetime, and `in_flight() == 0` is a real
+shutdown barrier: no live transaction AND no pending compensation. A lost
+compensation is NAMED too: the `BufferOverflow` record carries the
+business key of the transaction that did not make it.
+
 <!-- api-breaks
 LeaseChannel::fire
 LeaseEvent.context
+FaultRecord.context
 -->
 
 ### Breaking changes
@@ -36,6 +47,17 @@ LeaseEvent.context
 - `LeaseChannel::pair` returns a `LeaseSender` and a `LeaseReceiver` (not a
   raw `SyncSender` / `std::sync::mpsc::Receiver`): the mailbox is ours, so
   it can carry wakers. `AsyncLease::new` takes a `LeaseSender`.
+- The reaper's payload is now a `LeaseDelivery` (the notice plus the slot
+  it holds), so the receiving half returns `Option<LeaseDelivery>` instead
+  of `Option<LeaseEvent>`, and `RecvFuture::Output` changed with it. The
+  notice itself is unchanged: `LeaseEvent` stays a `Copy` struct with the
+  same fields, so the payload a user reads (`event.stage`, `event.context`,
+  `event.kind`) is the same -- only the envelope moved.
+- `FaultRecord` gained the `context` field: the business correlation key
+  of the transaction the record is about. A fault now NAMES the order it
+  failed on, so a lost reaper event is an answer ("order 4711") instead of
+  a shrug ("something"). The added field is the reported break:
+  `FaultRecord.context`.
 
 ### Added
 
@@ -57,12 +79,26 @@ LeaseEvent.context
   `std` future that PARKS the task: zero CPU while it waits, woken by the
   sender, cancel-safe (a dropped wait retires its waker), and the channel
   ENDS when the last sender is gone.
+- `LeaseDelivery`: what the reaper receives -- the `LeaseEvent` notice plus
+  the admission slot the dead transaction still holds. Hold the delivery
+  across the compensation and the slot comes home when the delivery drops.
+- `SlotPermit`: the slot itself, detached from its guard. It is NOT
+  `Clone` (a clone would release the slot twice) and it has no TTL: its
+  `Drop` releases the slot exactly once.
 
 ### Fixed
 
+- The bulkhead no longer counts a DEAD transaction as done. The guard used
+  to release its slot at the settle, so a cancelled task let the next
+  arrival into the perimeter while the reaper had not even picked the
+  death notice up -- the compensation ran behind an open door. The slot now
+  travels with the delivery and is released when the reaper is done, so the
+  bulkhead bounds the live EFFECT, and `in_flight() == 0` means "nothing
+  live and nothing pending" -- a shutdown barrier the executor can trust.
 - A full reaper mailbox is no longer a SILENT loss: the node books
   `BufferOverflow` for it, so a missing compensation shows up in the node's
-  telemetry instead of vanishing quietly.
+  telemetry instead of vanishing quietly -- and the record carries the
+  business key, so the loss is NAMED.
 - `AsyncLease::drop` counts the `Full` / `Disconnected` legs instead of
   discarding them.
 - A derived `Clone` on the sender closed the mailbox UNDER the clone: a
@@ -91,8 +127,8 @@ LeaseEvent.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **756 passed / 0 failed / 7 ignored** (83 unit + 628
-  integration in 84 files + 45 doc-tests).
+- The suite is now **763 passed / 0 failed / 7 ignored** (83 unit + 634
+  integration in 85 files + 46 doc-tests).
 - The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
   parks on a waker, the sender wakes it, a DROPPED wait retires its waker
   (cancel-safe), one event goes to exactly one waiter, and the channel ends
@@ -107,6 +143,12 @@ LeaseEvent.context
   vanishing. The count is the TESTS, not the
   `test result:` LINES: a captured run can repeat a suite's summary line, and
   the raw sum over-counts by 26 on this tree.
+- The new `tests/lease_slot_law.rs` (6 tests) pins the slot law: the slot stays
+  with the DEAD transaction until the compensation is done, the node looks
+  busy until the reaper drains its tail (the shutdown barrier), the
+  `BufferOverflow` record NAMES the transaction it lost, a re-entrant
+  compensation is refused instead of deadlocking, a commit releases the
+  slot at once, and a node without a reaper releases it at the settle.
 - Four new bench rows for the paths 0.8.0 introduced and left unmeasured: the
   live occupancy gauge (`SnubberNode::in_flight` -- one atomic load, no
   mutex), the telemetry name (`NodeLabel::new` -- the visible prefix plus an

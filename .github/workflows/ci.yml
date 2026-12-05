@@ -508,6 +508,10 @@ jobs:
           # the Miri lane is where the ownership moves are proved.
           cargo miri test --locked --test scoped_async
           cargo miri test --locked --test resource_reaper
+          # The slot travels with the lease delivery: the permit's Drop is
+          # the release, and the release takes the node lock. Miri audits
+          # that ownership move.
+          cargo miri test --locked --test lease_slot_law
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap

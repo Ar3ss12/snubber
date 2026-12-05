@@ -6,7 +6,9 @@
 //! an EVENT (a channel handshake, a waker), so the suite runs green under
 //! Miri, where a duration is not an order.
 
-use snubber::{FaultKind, LeaseChannel, LeaseEvent, LeaseSend, LeaseSender, RecvFuture};
+use snubber::{
+    FaultKind, LeaseChannel, LeaseDelivery, LeaseEvent, LeaseSend, LeaseSender, RecvFuture,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +29,7 @@ impl Wake for Flag {
 }
 
 /// Poll the future once with the given waker.
-fn poll_once(fut: &mut RecvFuture, waker: &Waker) -> Poll<Option<LeaseEvent>> {
+fn poll_once(fut: &mut RecvFuture, waker: &Waker) -> Poll<Option<LeaseDelivery>> {
     let mut cx = Context::from_waker(waker);
     Pin::new(fut).poll(&mut cx)
 }
@@ -43,8 +45,8 @@ fn try_recv_is_fifo_and_never_blocks() {
     assert_eq!(tx.send(event(1, 1)), LeaseSend::Sent);
     assert_eq!(tx.send(event(2, 2)), LeaseSend::Sent);
     assert_eq!(rx.len(), 2);
-    assert_eq!(rx.try_recv().map(|e| e.task_id), Some(1));
-    assert_eq!(rx.try_recv().map(|e| e.task_id), Some(2));
+    assert_eq!(rx.try_recv().map(|d| d.event.task_id), Some(1));
+    assert_eq!(rx.try_recv().map(|d| d.event.task_id), Some(2));
     assert!(rx.try_recv().is_none());
     assert!(rx.is_empty());
 }
@@ -70,9 +72,9 @@ fn recv_blocks_until_an_event_arrives() {
         tx.send(event(9, 3));
     });
     ready_tx.send(()).expect("handshake");
-    let ev = rx.recv().expect("the event arrives");
-    assert_eq!(ev.task_id, 9);
-    assert_eq!(ev.stage, 3);
+    let delivery = rx.recv().expect("the event arrives");
+    assert_eq!(delivery.event.task_id, 9);
+    assert_eq!(delivery.event.stage, 3);
     sender.join().expect("the sender finished");
 }
 
@@ -99,9 +101,12 @@ fn recv_async_parks_the_task_and_the_sender_wakes_it() {
     );
 
     match poll_once(&mut fut, &waker) {
-        Poll::Ready(Some(ev)) => {
-            assert_eq!(ev.stage, 2);
-            assert_eq!(ev.context, 50, "the business key rides the event");
+        Poll::Ready(Some(delivery)) => {
+            assert_eq!(delivery.event.stage, 2);
+            assert_eq!(
+                delivery.event.context, 50,
+                "the business key rides the event"
+            );
         }
         other => panic!("the parked task must resolve: {other:?}"),
     }
@@ -184,5 +189,5 @@ fn the_sender_counts_its_own_lifetime() {
     assert_eq!(clone.send(event(1, 1)), LeaseSend::Sent);
     assert!(rx.try_recv().is_some());
     drop(clone);
-    assert_eq!(rx.recv(), None, "the last sender closed the channel");
+    assert!(rx.recv().is_none(), "the last sender closed the channel");
 }

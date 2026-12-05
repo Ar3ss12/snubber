@@ -72,18 +72,20 @@ fn sampler_shared_zero_delta_is_sleep_blocked() {
     assert_eq!(node.stats().timeouts_fired, 1);
 }
 
-/// The ceiling is a BUDGET, not a shrine: 0.8.5 spends 8 of the 320 B
-/// on the business correlation key (`context: u64`) the lease event
-/// carries, so the reaper knows WHICH order to compensate without an
-/// external map. No closure, no allocation, no pointer chase -- just the
-/// one number the caller would have had to look up anyway.
+/// The ceiling is a BUDGET, not a shrine: 0.8.5 spends 16 of the
+/// 320 B on the business correlation key (`context: u64`) -- 8 in the
+/// guard itself (the lease event carries it) and 8 in the fault record
+/// (so a fault NAMES the transaction it is about, and the reaper knows
+/// WHICH order to compensate without an external map). No closure, no
+/// allocation, no pointer chase -- just the one number the caller would
+/// have had to look up anyway.
 #[test]
 fn track_guard_stays_within_the_size_ceiling() {
     let size = size_of::<TrackedGuard<fn()>>();
     println!("TrackedGuard<fn()> = {size} bytes");
     assert!(
-        size <= 328,
-        "TrackedGuard grew past the 328 B ceiling: {size} bytes"
+        size <= 336,
+        "TrackedGuard grew past the 336 B ceiling: {size} bytes"
     );
 }
 

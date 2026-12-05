@@ -83,6 +83,15 @@ pub struct FaultRecord {
     pub elapsed_ms: u64,
     /// Number of retries already performed for this logical task (0 = first attempt).
     pub retry_count: u32,
+    /// The BUSINESS correlation key of the transaction (an `order_id`,
+    /// a `reservation_id`, ...): `0` = unset.
+    ///
+    /// It rides the record so a fault NAMES the thing that failed: a
+    /// `BufferOverflow` in the reaper mailbox says WHICH order was not
+    /// compensated, not merely that something was. It is a plain `u64`
+    /// on purpose -- `Copy`, no allocation, and therefore safe to build
+    /// under the node lock (a `String` would not be).
+    pub context: u64,
 }
 
 /// Lightweight state snapshot for inspecting a running guard.
@@ -3158,6 +3167,7 @@ impl SnubberNode {
             let loc = core::panic::Location::caller();
             let mut inner = self.lock();
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::PoisonedPayload,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -3700,6 +3710,7 @@ impl SnubberNode {
             return true;
         }
         let record = FaultRecord {
+            context: 0,
             kind: FaultKind::StaleEpoch,
             node: inner.name.clone(),
             file: loc.file(),
@@ -3737,6 +3748,7 @@ impl SnubberNode {
         let loc = core::panic::Location::caller();
         let mut inner = self.lock();
         let record = FaultRecord {
+            context: 0,
             kind,
             node: inner.name.clone(),
             file: loc.file(),
@@ -3860,6 +3872,7 @@ impl SnubberNode {
         let header = TransactionHeader::new(epoch, task_id);
         let node_name = self.name.clone();
         let arming = FaultRecord {
+            context: 0,
             kind: FaultKind::ImplicitDrop,
             node: node_name,
             file: loc.file(),
@@ -3934,6 +3947,7 @@ impl SnubberNode {
         let mut outcome = Self::record_locked(&mut inner, FaultKind::Preempted, 7);
         drop(inner);
         let record = FaultRecord {
+            context: 0,
             kind: FaultKind::Preempted,
             node: self.name.clone(),
             file: file!(),
@@ -3974,6 +3988,7 @@ impl SnubberNode {
         let header = TransactionHeader::with_generation(generation, epoch, task_id);
         let node_name = self.name.clone();
         let arming = FaultRecord {
+            context: 0,
             kind: FaultKind::ImplicitDrop,
             node: node_name,
             file: loc.file(),
@@ -4871,6 +4886,7 @@ impl SnubberNode {
                 let loc = core::panic::Location::caller();
                 let mut inner = self.lock();
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::PoisonedPayload,
                     node: inner.name.clone(),
                     file: loc.file(),
@@ -4932,6 +4948,7 @@ impl SnubberNode {
         // `alloc::String`, and cloning it under the lock would allocate.
         let node_name = self.name.clone();
         let arming = FaultRecord {
+            context: 0,
             kind: FaultKind::ImplicitDrop,
             node: node_name,
             file: loc.file(),
@@ -5062,6 +5079,7 @@ impl SnubberNode {
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
                 drop(inner);
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::BreakerOpen,
                     ..arming.clone()
                 };
@@ -5074,6 +5092,7 @@ impl SnubberNode {
                     let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
                     drop(inner);
                     let record = FaultRecord {
+                        context: 0,
                         kind: FaultKind::BreakerOpen,
                         ..arming.clone()
                     };
@@ -5107,6 +5126,7 @@ impl SnubberNode {
             let mut outcome = Self::record_locked(&mut inner, FaultKind::StaleEpoch, 2);
             drop(inner);
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::StaleEpoch,
                 ..arming.clone()
             };
@@ -5144,6 +5164,7 @@ impl SnubberNode {
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::Preempted, 7);
                 drop(inner);
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::Preempted,
                     ..arming.clone()
                 };
@@ -5260,6 +5281,7 @@ impl SnubberNode {
                                     Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
                                 drop(inner);
                                 let record = FaultRecord {
+                                    context: 0,
                                     kind: FaultKind::BulkheadFull,
                                     ..arming.clone()
                                 };
@@ -5276,6 +5298,7 @@ impl SnubberNode {
                                 Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
                             drop(inner);
                             let record = FaultRecord {
+                                context: 0,
                                 kind: FaultKind::BulkheadFull,
                                 ..arming.clone()
                             };
@@ -5300,6 +5323,7 @@ impl SnubberNode {
                                 Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
                             drop(inner);
                             let record = FaultRecord {
+                                context: 0,
                                 kind: FaultKind::BulkheadFull,
                                 ..arming.clone()
                             };
@@ -5322,6 +5346,7 @@ impl SnubberNode {
                             Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
                         drop(inner);
                         let record = FaultRecord {
+                            context: 0,
                             kind: FaultKind::BulkheadFull,
                             ..arming.clone()
                         };
@@ -5347,6 +5372,7 @@ impl SnubberNode {
                             Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
                         drop(inner);
                         let record = FaultRecord {
+                            context: 0,
                             kind: FaultKind::BulkheadFull,
                             ..arming.clone()
                         };
@@ -5357,6 +5383,7 @@ impl SnubberNode {
                     let mut outcome = Self::record_locked(&mut inner, FaultKind::EvictedOldest, 4);
                     drop(inner);
                     let record = FaultRecord {
+                        context: 0,
                         kind: FaultKind::EvictedOldest,
                         ..arming.clone()
                     };
@@ -5378,6 +5405,7 @@ impl SnubberNode {
             let mut outcome = Self::record_telemetry_locked(&mut inner, FaultKind::BufferOverflow);
             drop(inner);
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::BufferOverflow,
                 ..arming.clone()
             };
@@ -5403,6 +5431,7 @@ impl SnubberNode {
                 // built OUTSIDE the lock — same contract as every other
                 // rejection arm.
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::RateLimited,
                     ..arming.clone()
                 };
@@ -5438,6 +5467,7 @@ impl SnubberNode {
             let mut outcome = Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
             drop(inner);
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::BulkheadFull,
                 ..arming.clone()
             };
@@ -5455,6 +5485,7 @@ impl SnubberNode {
             let mut outcome = Self::record_locked(&mut inner, FaultKind::StaleEpoch, 2);
             drop(inner);
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::StaleEpoch,
                 ..arming.clone()
             };
@@ -5717,6 +5748,7 @@ impl SnubberNode {
             #[allow(clippy::expect_used)]
             let rb = rollback.take().expect("rollback present on admission");
             let arming = FaultRecord {
+                context: 0,
                 kind: FaultKind::ImplicitDrop,
                 node: self.passthrough_name(),
                 file: loc.file(),
@@ -5760,6 +5792,7 @@ impl SnubberNode {
         {
             let deadline = self.timeout_ms;
             let arming = FaultRecord {
+                context: 0,
                 kind: FaultKind::ImplicitDrop,
                 node: self.name.clone(),
                 file: loc.file(),
@@ -5818,6 +5851,7 @@ impl SnubberNode {
         // 0. Task TTL check: if task waited longer than task_ttl_ms, fail fast.
         if inner.task_ttl_ms > 0 && wait_ms > inner.task_ttl_ms {
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::Timeout,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -5841,6 +5875,7 @@ impl SnubberNode {
         match inner.admission.breaker() {
             BreakerState::Open => {
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::BreakerOpen,
                     node: inner.name.clone(),
                     file: loc.file(),
@@ -5862,6 +5897,7 @@ impl SnubberNode {
             BreakerState::HalfOpen => {
                 if inner.half_open_probe {
                     let record = FaultRecord {
+                        context: 0,
                         kind: FaultKind::BreakerOpen,
                         node: inner.name.clone(),
                         file: loc.file(),
@@ -5897,6 +5933,7 @@ impl SnubberNode {
                 inner.half_open_probe = false;
             }
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::StaleEpoch,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -6019,6 +6056,7 @@ impl SnubberNode {
                     // double-count here.
                 } else {
                     let record = FaultRecord {
+                        context: 0,
                         kind: FaultKind::BufferOverflow,
                         node: inner.name.clone(),
                         file: loc.file(),
@@ -6059,6 +6097,7 @@ impl SnubberNode {
             // `reported[EvictedOldest]` (the unconditional slot), so the
             // `evicted_oldest_total` export is non-zero on this path.
             let evicted_record = evicted_waker.as_ref().map(|_| FaultRecord {
+                context: 0,
                 kind: FaultKind::EvictedOldest,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -6099,6 +6138,7 @@ impl SnubberNode {
                 let mut outcome = Self::record_locked(&mut inner, FaultKind::RateLimited, 6);
                 drop(inner);
                 let record = FaultRecord {
+                    context: 0,
                     kind: FaultKind::RateLimited,
                     node: node_name,
                     file: loc.file(),
@@ -6130,6 +6170,7 @@ impl SnubberNode {
                 inner.half_open_probe = false;
             }
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::BulkheadFull,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -6158,6 +6199,7 @@ impl SnubberNode {
                 inner.half_open_probe = false;
             }
             let record = FaultRecord {
+                context: 0,
                 kind: FaultKind::StaleEpoch,
                 node: inner.name.clone(),
                 file: loc.file(),
@@ -6207,6 +6249,7 @@ impl SnubberNode {
         let rb = rollback.take().expect("rollback present on admission");
         let guard = super::SnubberGuard::new(epoch, task_id, rb);
         let arming = FaultRecord {
+            context: 0,
             kind: FaultKind::ImplicitDrop,
             node: node_name,
             file: loc.file(),
@@ -6630,8 +6673,17 @@ impl SnubberNode {
         if let Some((level_u32, used, cap)) = outcome.console_slot {
             let level = level_from_u32(level_u32);
             if outcome.frame {
+                // The business key rides the line WHEN it is set: a fault
+                // that names the order is actionable, a fault without a
+                // key is not. The line stays byte-identical when the key
+                // is unset (0).
+                let ctx = if record.context == 0 {
+                    String::new()
+                } else {
+                    format!(" ctx={}", record.context)
+                };
                 outcome.line = Some(format!(
-                    "[PROTECTION:ALERT] node=\"{}\" kind={:?} count={} depth={} file={} line={}",
+                    "[PROTECTION:ALERT] node=\"{}\" kind={:?} count={} depth={} file={} line={}{ctx}",
                     record.node,
                     record.kind,
                     outcome.snapshot.reported[record.kind.index()],
@@ -6647,8 +6699,13 @@ impl SnubberNode {
                     Some(d) => format!(" — {d}"),
                     None => String::new(),
                 };
+                let ctx = if record.context == 0 {
+                    String::new()
+                } else {
+                    format!(" ctx={}", record.context)
+                };
                 outcome.line = Some(format!(
-                    "[protection:{}][{:?}] {:?} at {}:{} ({}) — {text}{detail} [used {used}/{cap}]",
+                    "[protection:{}][{:?}] {:?}{ctx} at {}:{} ({}) — {text}{detail} [used {used}/{cap}]",
                     record.node, level, record.kind, record.file, record.line, record.header,
                 ));
             }
@@ -6737,6 +6794,7 @@ struct RollbackStallSite {
 fn record_rollback_stall(node: &Arc<NodeLedger>, site: RollbackStallSite) {
     let mut inner = lock_ledger(node);
     let record = FaultRecord {
+        context: 0,
         kind: FaultKind::RollbackStall,
         node: inner.name.clone(),
         file: site.file,
@@ -7392,6 +7450,79 @@ pub enum TimeoutCheck {
     DeadlockSuspected,
 }
 
+/// The admission slot, DETACHED from its guard.
+///
+/// A guard owns its slot until it settles -- but a settlement is not the
+/// end of the TRANSACTION: when the node is bound to a reaper mailbox,
+/// the compensation still has to run, and until it does the
+/// transaction's EFFECT is still live. Releasing the slot at the
+/// settlement would let the next arrival walk into the perimeter while
+/// the compensation is still running -- the bulkhead would stop bounding
+/// the live effect (and the node would look idle while the reaper still
+/// has a tail).
+///
+/// So the slot travels INTO the lease delivery and comes home when the
+/// reaper is done with it. The permit is the proof:
+///
+/// * it is NOT `Clone` -- a clone would release the slot twice;
+/// * its `Drop` releases it EXACTLY once, whether the reaper finished the
+///   compensation, died mid-flight, or the mailbox was too full to take
+///   the delivery (the undelivered permit drops inside the send).
+///
+/// The slot therefore lives exactly as long as the compensation needs it,
+/// and never longer: it cannot leak, and it cannot be released early by
+/// accident.
+#[must_use = "a SlotPermit holds a bulkhead slot -- keep it until the compensation is done"]
+pub struct SlotPermit {
+    node: Arc<NodeLedger>,
+    lane: usize,
+}
+
+impl SlotPermit {
+    /// The priority lane this slot was counted in.
+    #[must_use]
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+}
+
+impl core::fmt::Debug for SlotPermit {
+    /// A summary, never the ledger: the permit is a SLOT, and the node's
+    /// books are read through `stats()`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotPermit")
+            .field("lane", &self.lane)
+            .finish()
+    }
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        let node = Arc::clone(&self.node);
+        let lane = self.lane;
+        // F44: the release and the question "is somebody waiting?" are ONE
+        // atomic step -- a queued waiter inherits the slot, so a fresh
+        // arrival cannot barge in front of it.
+        let book = Arc::clone(&node.admission);
+        let transferred = book.release_or_transfer(lane);
+        if book.in_flight() == 0 {
+            // The node drained: the preempt request must not outlive the
+            // occupancy it was raised for.
+            book.set_preempt_requested(false);
+        }
+        if transferred {
+            // The slot is already counted for the waiter: hand it over.
+            let mut inner = lock_ledger(&node);
+            let waker = hand_off_slot(&mut inner, true);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+}
+
 /// Feed BOTH breaker modes from one settled outcome: reset the
 /// consecutive streak on success, advance it + the windowed batch
 /// on failure, trip by whichever mode fires first.
@@ -7997,7 +8128,9 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // mutex.
         let settled_at_ms = now_ms();
         let mut inner = lock_ledger(&self.node);
-        let transferred = release_slot_inner(&mut inner, lane);
+        // NO slot release here: the compensation still has to run, so the
+        // transaction's effect is still live and the bulkhead must keep
+        // counting it. The slot travels to the reaper.
         // A timed-out probe is a probe FAILURE: without this the
         // `half_open_probe` flag stayed armed forever and the breaker
         // wedged in HalfOpen (every admission read "probe in flight").
@@ -8029,6 +8162,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let record = FaultRecord {
             kind: FaultKind::Timeout,
             node: node_name,
+            context: self.context,
             file: loc.file(),
             line: loc.line(),
             header,
@@ -8050,19 +8184,20 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // exactly as on the commit path. A hint here would let a fresh
         // arrival barge in front of a task that has been queued since the
         // start (F34).
-        let waker = hand_off_slot(&mut inner, transferred);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);
-        if let Some(w) = waker {
-            w.wake();
-        }
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&self.node, self.rollback_stall_site(elapsed_ms));
         }
         // The watchdog is the one death the guard can NAME: the reaper
-        // gets the timeout kind, not a guess.
-        self.emit_lease(Some(FaultKind::Timeout));
+        // gets the timeout kind, not a guess -- and the slot it holds
+        // stays held until the compensation is done.
+        let permit = Some(SlotPermit {
+            node: Arc::clone(&self.node),
+            lane,
+        });
+        self.emit_lease(Some(FaultKind::Timeout), permit);
         self.release_profile();
         Err(if spin {
             TimeoutCheck::SpinDetected
@@ -8111,9 +8246,11 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let is_probe = self.is_probe;
         let lane = (self.priority.code() as usize).min(Priority::MAX_INDEX);
         self.release_profile();
-        let waker = {
+        {
             let mut inner = lock_ledger(&node);
-            let transferred = release_slot_inner(&mut inner, lane);
+            // NO slot release here: the compensation still has to run, so
+            // the transaction's effect is still live and the bulkhead
+            // must keep counting it. The slot travels to the reaper.
             inner.stats.explicit_aborts = inner.stats.explicit_aborts.saturating_add(1);
             // Planned aborts do NOT feed the breaker streak — but a
             // failed probe still re-opens: a probe that aborts confirmed
@@ -8122,23 +8259,21 @@ impl<F: FnOnce()> TrackedGuard<F> {
                 inner.admission.set_breaker(BreakerState::Open);
                 inner.half_open_probe = false;
             }
-            // The freed slot travels WITH the woken waiter (a RESERVATION),
-            // exactly as on the commit path (F34).
-            let waker = hand_off_slot(&mut inner, transferred);
-            // The node lock is released BEFORE the wake (PHASE B).
+            // The node lock is released BEFORE the event flies (PHASE B).
             drop(inner);
-            waker
-        };
-        if let Some(w) = waker {
-            w.wake();
         }
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&node, self.rollback_stall_site(elapsed_ms));
         }
         // A planned abort books NO fault kind (the node only counts
         // `explicit_aborts`), but the transaction still needs
-        // compensating: the reaper MUST hear about it.
-        self.emit_lease(None);
+        // compensating: the reaper MUST hear about it — and the slot it
+        // holds stays held until the compensation is done.
+        let permit = Some(SlotPermit {
+            node: Arc::clone(&self.node),
+            lane,
+        });
+        self.emit_lease(None, permit);
         event
     }
 
@@ -8206,8 +8341,11 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// Bullet 3 — slot leak, CLOSED BY CONSTRUCTION (not by audit):
     /// every settle path (`commit` / `abort` / `check_timeout` timeout /
     /// THIS function) releases the live occupancy exactly once,
-    /// guarded by `self.settled`. The slot lifetime == the guard lifetime:
-    /// success, `?`, panic, timeout — the counter always comes home.
+    /// guarded by `self.settled`. The slot lifetime == the guard lifetime
+    /// when NO reaper is bound (success, `?`, panic, timeout — the counter
+    /// always comes home). WITH a reaper bound, the slot travels into the
+    /// lease delivery and comes home when the delivery drops — the
+    /// transaction is still live until its compensation is done (F50).
     /// `EvictOldest` admission deliberately overbooks by one (the evicted
     /// owner's drop settles as its own implicit-drop — honest accounting).
     /// Pass-through dummy: mark settled, touch nothing (rollback already
@@ -8223,6 +8361,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let record = FaultRecord {
             kind: FaultKind::ImplicitDrop,
             stage,
+            context: self.context,
             stage_label: self.stage_label,
             queue_wait_ms: self.queue_wait_ms,
             elapsed_ms: elapsed_since_stamp(self.armed_at_ms),
@@ -8230,7 +8369,9 @@ impl<F: FnOnce()> TrackedGuard<F> {
             ..self.arming.clone()
         };
         let mut inner = lock_ledger(&self.node);
-        let transferred = release_slot_inner(&mut inner, lane);
+        // NO slot release here: the transaction's EFFECT is still live
+        // until the compensation finishes, and the bulkhead must keep
+        // counting it. The slot travels to the reaper in the delivery.
         inner.stats.implicit_drops = inner.stats.implicit_drops.saturating_add(1);
         note_outcome(&mut inner, true);
         inner.stats.window_outcomes = inner.window_outcomes;
@@ -8242,17 +8383,18 @@ impl<F: FnOnce()> TrackedGuard<F> {
             inner.half_open_probe = false;
         }
         let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::ImplicitDrop, 0);
-        let waker = hand_off_slot(&mut inner, transferred);
         drop(inner);
         publish_fault_arc(&self.node, &mut outcome, &record);
         SnubberNode::emit(outcome, record);
-        if let Some(w) = waker {
-            w.wake();
-        }
         // The reaper learns the death AFTER the node settled: the books
-        // are consistent, the slot is home, and only then does the
-        // business side get told to compensate.
-        self.emit_lease(Some(FaultKind::ImplicitDrop));
+        // are consistent, and only then does the business side get told
+        // to compensate. The slot rides the delivery: it comes home when
+        // the compensation is done, not when the guard died.
+        let permit = Some(SlotPermit {
+            node: Arc::clone(&self.node),
+            lane,
+        });
+        self.emit_lease(Some(FaultKind::ImplicitDrop), permit);
     }
 
     /// Report this guard's death to the bound reaper mailbox.
@@ -8267,8 +8409,11 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// kind the node booked (`None` = a planned abort, which books no
     /// kind). ONE source of truth -- the guard -- so the caller never
     /// mirrors the stage into a second object.
-    fn emit_lease(&self, kind: Option<FaultKind>) {
+    fn emit_lease(&self, kind: Option<FaultKind>, permit: Option<SlotPermit>) {
         let Some(sink) = self.node.lease_sink.as_ref() else {
+            // No reaper is bound: nobody will compensate, so the slot
+            // comes home NOW (the permit drops right here).
+            drop(permit);
             return;
         };
         let ev = crate::async_engine::LeaseEvent::new(
@@ -8277,7 +8422,10 @@ impl<F: FnOnce()> TrackedGuard<F> {
             kind,
             self.context,
         );
-        if sink.send(ev) == crate::async_engine::LeaseSend::Full {
+        // The slot rides the delivery: the bulkhead keeps counting the
+        // transaction until the reaper is done with the compensation.
+        let delivery = crate::async_engine::LeaseDelivery { event: ev, permit };
+        if sink.send(delivery) == crate::async_engine::LeaseSend::Full {
             // The mailbox is FULL: the reaper would never learn that this
             // transaction died. Book it in the node instead of letting the
             // event vanish silently.
@@ -8296,6 +8444,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let loc = core::panic::Location::caller();
         let mut inner = lock_ledger(&self.node);
         let record = FaultRecord {
+            context: self.context,
             kind: FaultKind::BufferOverflow,
             node: inner.name.clone(),
             file: loc.file(),

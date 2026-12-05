@@ -72,6 +72,58 @@ impl LeaseEvent {
     }
 }
 
+/// One lease DELIVERY: the death notice AND the slot it still holds.
+///
+/// The notice is [`LeaseEvent`] (a `Copy` struct: what died, at which
+/// stage, for which business key). The permit is NOT copyable: it is the
+/// admission slot, and it comes home when the delivery is dropped -- i.e.
+/// when the reaper is done with the compensation.
+///
+/// Keeping the slot inside the delivery is what makes the bulkhead
+/// honest: a cancelled transaction is still LIVE (its effect is still
+/// being undone), so it keeps its slot until the compensation finishes,
+/// and a fresh arrival cannot walk into the perimeter meanwhile.
+///
+/// Hold the delivery across the compensation:
+///
+/// ```rust,no_run
+/// # use snubber::LeaseReceiver;
+/// # async fn refund_gateway(_order: u64, _stage: u32) {}
+/// # async fn reaper(rx: &LeaseReceiver) {
+/// while let Some(delivery) = rx.recv_async().await {
+///     let ev = delivery.event;                      // Copy: the notice
+///     refund_gateway(ev.context, ev.stage).await;   // the delivery is alive here
+/// }   // <- the slot comes home HERE, after the compensation
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct LeaseDelivery {
+    /// The death notice: the stage, the business key, the fault kind.
+    pub event: LeaseEvent,
+    /// The admission slot, held until this delivery is dropped.
+    pub permit: Option<crate::node::SlotPermit>,
+}
+
+impl LeaseDelivery {
+    /// Build a delivery without a slot (a standalone lease: no node, no
+    /// slot to hold).
+    #[must_use]
+    pub const fn notice(event: LeaseEvent) -> Self {
+        Self {
+            event,
+            permit: None,
+        }
+    }
+}
+
+impl From<LeaseEvent> for LeaseDelivery {
+    /// A bare event becomes a delivery WITHOUT a slot: the caller has no
+    /// node to hold one for.
+    fn from(event: LeaseEvent) -> Self {
+        Self::notice(event)
+    }
+}
+
 /// The outcome of one lease send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaseSend {
@@ -95,7 +147,7 @@ pub enum LeaseSend {
 /// `Arc` clone only -- no `Arc<dyn Fn>` closure is built per request.
 #[derive(Debug)]
 pub struct LeaseSender {
-    inner: MailboxSender<LeaseEvent>,
+    inner: MailboxSender<LeaseDelivery>,
 }
 
 impl Clone for LeaseSender {
@@ -116,8 +168,17 @@ impl LeaseSender {
     /// A `Full` mailbox is counted in [`dropped_full`](Self::dropped_full)
     /// and a dead reaper in [`dropped_gone`](Self::dropped_gone): the
     /// event never disappears without a trace.
-    pub fn send(&self, ev: LeaseEvent) -> LeaseSend {
-        match self.inner.send(ev) {
+    ///
+    /// A bare [`LeaseEvent`] is accepted as well: it becomes a delivery
+    /// WITHOUT a slot (a standalone lease has no node to hold one for).
+    pub fn send(&self, delivery: impl Into<LeaseDelivery>) -> LeaseSend {
+        let (verdict, returned) = self.inner.send(delivery.into());
+        // The undelivered delivery is dropped HERE, OUTSIDE the mailbox
+        // lock: its permit releases a bulkhead slot (and takes the node
+        // lock), and no node lock may ever be taken under the mailbox
+        // lock.
+        drop(returned);
+        match verdict {
             MailboxSend::Sent => LeaseSend::Sent,
             MailboxSend::Full => LeaseSend::Full,
             MailboxSend::Disconnected => LeaseSend::Disconnected,
@@ -154,13 +215,13 @@ impl LeaseSender {
 ///   with any executor (Tokio included): no `tokio` types are involved.
 #[derive(Clone, Debug)]
 pub struct LeaseReceiver {
-    inner: MailboxReceiver<LeaseEvent>,
+    inner: MailboxReceiver<LeaseDelivery>,
 }
 
 impl LeaseReceiver {
     /// Take one event if one is waiting. `None` when the mailbox is empty.
     #[must_use]
-    pub fn try_recv(&self) -> Option<LeaseEvent> {
+    pub fn try_recv(&self) -> Option<LeaseDelivery> {
         self.inner.try_recv()
     }
 
@@ -168,7 +229,7 @@ impl LeaseReceiver {
     ///
     /// `None` when every sender is gone. Do NOT call this from an async
     /// task -- use [`recv_async`](Self::recv_async) there.
-    pub fn recv(&self) -> Option<LeaseEvent> {
+    pub fn recv(&self) -> Option<LeaseDelivery> {
         self.inner.recv()
     }
 
@@ -183,7 +244,8 @@ impl LeaseReceiver {
     /// use snubber::LeaseReceiver;
     ///
     /// async fn reaper(rx: &LeaseReceiver) {
-    ///     while let Some(ev) = rx.recv_async().await {
+    ///     while let Some(delivery) = rx.recv_async().await {
+    ///         let ev = delivery.event;
     ///         let _ = (ev.stage, ev.context);
     ///     }
     /// }
@@ -224,7 +286,7 @@ impl LeaseReceiver {
 /// `Waker` runs foreign executor code.
 #[must_use = "recv_async parks until an event arrives -- await it"]
 pub struct RecvFuture {
-    inner: MailboxRecvFuture<LeaseEvent>,
+    inner: MailboxRecvFuture<LeaseDelivery>,
 }
 
 // The cancellation-safety lives in the mailbox: the parked waker is
@@ -232,7 +294,7 @@ pub struct RecvFuture {
 // entry dropped AFTER the lock (dropping a `Waker` runs executor code).
 
 impl Future for RecvFuture {
-    type Output = Option<LeaseEvent>;
+    type Output = Option<LeaseDelivery>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Unpin: the inner is an Arc plus an Option<Arc<AtomicBool>>.
@@ -255,7 +317,7 @@ impl LeaseChannel {
     /// Build with `cap` slots (1024 recommended for a storm fence).
     #[must_use]
     pub fn pair(cap: usize) -> (LeaseSender, LeaseReceiver) {
-        let inner = Mailbox::<LeaseEvent>::new(cap);
+        let inner = Mailbox::<LeaseDelivery>::new(cap);
         (
             LeaseSender {
                 inner: MailboxSender::new(Arc::clone(&inner)),
@@ -270,8 +332,8 @@ impl LeaseChannel {
     /// `BufferOverflow`, on `Disconnected` count `ChannelDisconnected`.
     /// Returns `true` if the reaper will see it.
     #[must_use = "LeaseChannel::fire reports whether the reaper will see the event -- count the false leg, never drop it"]
-    pub fn fire(tx: &LeaseSender, ev: LeaseEvent) -> bool {
-        tx.send(ev) == LeaseSend::Sent
+    pub fn fire(tx: &LeaseSender, delivery: impl Into<LeaseDelivery>) -> bool {
+        tx.send(delivery) == LeaseSend::Sent
     }
 }
 
@@ -348,7 +410,9 @@ impl Drop for AsyncLease {
                 Some(FaultKind::ImplicitDrop),
                 self.context,
             );
-            let _ = self.tx.send(ev);
+            // A standalone lease owns NO node slot, so the delivery carries
+            // no permit: there is nothing to hold.
+            let _ = self.tx.send(LeaseDelivery::notice(ev));
         }
     }
 }

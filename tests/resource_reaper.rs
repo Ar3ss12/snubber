@@ -158,8 +158,11 @@ fn a_cancelled_scope_hands_the_resource_over_and_tells_the_reaper() {
     drop(fut);
 
     let ev = lrx.try_recv().expect("the reaper learned what died");
-    assert_eq!(ev.kind, Some(FaultKind::ImplicitDrop));
-    assert_eq!(ev.context, 9001, "the business key rides the death notice");
+    assert_eq!(ev.event.kind, Some(FaultKind::ImplicitDrop));
+    assert_eq!(
+        ev.event.context, 9001,
+        "the business key rides the death notice"
+    );
     let got = rrx.try_recv().expect("the reaper owns the resource");
     assert_eq!(got.id, 3);
     assert!(
@@ -168,5 +171,11 @@ fn a_cancelled_scope_hands_the_resource_over_and_tells_the_reaper() {
     );
     let stats = node.stats();
     assert_eq!(stats.implicit_drops, 1);
+    assert_eq!(
+        node.in_flight(),
+        1,
+        "the slot stays until the compensation is done"
+    );
+    drop(ev);
     assert_eq!(node.in_flight(), 0, "the slot came home");
 }

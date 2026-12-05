@@ -1669,9 +1669,10 @@ fn test_no_run_fences_match_header() {
         }
     }
 
-    // 7 = the six pre-0.8.5 fences + `SnubberNode::scoped_async`
-    // (the in-place async compensation, added in 0.8.5).
-    const EXPECTED: usize = 7;
+    // 8 = the six pre-0.8.5 fences + `SnubberNode::scoped_async`
+    // (the in-place async compensation, added in 0.8.5) + the lease
+    // delivery (the reaper holds the slot across the compensation).
+    const EXPECTED: usize = 8;
     assert_eq!(
         fences.len(),
         EXPECTED,

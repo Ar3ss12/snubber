@@ -116,18 +116,24 @@ impl<T> Mailbox<T> {
     }
 
     /// Hand one value over without ever blocking.
-    pub(crate) fn send(&self, value: T) -> MailboxSend {
-        let (waiters, verdict) = {
+    ///
+    /// The value comes BACK when it could not be delivered (`Full` /
+    /// `Disconnected`): the caller drops it OUTSIDE the mailbox lock.
+    /// That matters because a value may own a permit, and dropping a
+    /// permit releases a bulkhead slot (and takes the node lock) -- no
+    /// node lock may ever be taken under the mailbox lock.
+    pub(crate) fn send(&self, value: T) -> (MailboxSend, Option<T>) {
+        let (waiters, verdict, returned) = {
             let mut st = self.lock_state();
             if st.closed {
                 self.dropped_gone.fetch_add(1, Ordering::Relaxed);
-                (Vec::new(), MailboxSend::Disconnected)
+                (Vec::new(), MailboxSend::Disconnected, Some(value))
             } else if st.queue.len() >= self.cap {
                 self.dropped_full.fetch_add(1, Ordering::Relaxed);
-                (Vec::new(), MailboxSend::Full)
+                (Vec::new(), MailboxSend::Full, Some(value))
             } else {
                 st.queue.push_back(value);
-                (core::mem::take(&mut st.waiters), MailboxSend::Sent)
+                (core::mem::take(&mut st.waiters), MailboxSend::Sent, None)
             }
         };
         // Wake OUTSIDE the lock: `Waker::wake` runs foreign executor code
@@ -136,7 +142,7 @@ impl<T> Mailbox<T> {
             waiter.waker.wake();
         }
         self.cond.notify_one();
-        verdict
+        (verdict, returned)
     }
 
     /// Take one value if one is waiting.
@@ -211,7 +217,7 @@ impl<T> MailboxSender<T> {
     }
 
     /// Hand one value over without ever blocking.
-    pub(crate) fn send(&self, value: T) -> MailboxSend {
+    pub(crate) fn send(&self, value: T) -> (MailboxSend, Option<T>) {
         self.inner.send(value)
     }
 

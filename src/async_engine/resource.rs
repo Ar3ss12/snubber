@@ -82,7 +82,12 @@ impl<T> ResourceSender<T> {
     /// counted. A hand-off that could fail silently would be worse than
     /// the synchronous drop it replaces.
     pub fn send(&self, resource: T) -> ResourceSend {
-        match self.inner.send(resource) {
+        let (verdict, returned) = self.inner.send(resource);
+        // The undelivered resource is dropped HERE, outside the mailbox
+        // lock: its `Drop` is the app's teardown, and no foreign drop may
+        // run under the mailbox lock.
+        drop(returned);
+        match verdict {
             MailboxSend::Sent => ResourceSend::Sent,
             MailboxSend::Full => ResourceSend::Full,
             MailboxSend::Disconnected => ResourceSend::Disconnected,

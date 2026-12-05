@@ -294,8 +294,9 @@ let guard = node.enter(1, 1, || laser_off())?.with_cpu_sampler_shared(Arc::new(s
 
 `with_cpu_sampler_shared` is the only sampler path that allocates (the
 `Arc` you pass is the allocation); the guard stores one fat pointer and
-`TrackedGuard<fn()>` stays 328 B (320 B plus the 8-byte business context
-the lease event carries). The closure is typed
+`TrackedGuard<fn()>` stays 336 B (320 B plus the 8-byte business context
+the lease event carries and the 8 bytes the fault record spends on the
+same key, so a fault names the transaction it is about). The closure is typed
 `dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe`, so the
 guard keeps the auto traits it had before 0.7.0 (a bare `dyn Fn` would
 strip them). When both samplers are attached, the shared one wins.
@@ -1148,8 +1149,10 @@ object. `checkpoint_ctx(stage, label, context)` sets stage, label and key in
 one call.
 
 A FULL mailbox is never a silent loss: the node books `BufferOverflow` for
-it, so a missing compensation shows up in the node's telemetry. The sender
-counts the losses too (`dropped_full()` / `dropped_gone()`).
+it, so a missing compensation shows up in the node's telemetry -- and the
+record NAMES the transaction it lost (`FaultRecord.context`), so "order
+4711 was not compensated" is an answer, not "something was lost". The
+sender counts the losses too (`dropped_full()` / `dropped_gone()`).
 
 `AsyncLease` is the standalone twin: no node, the same bounded mailbox, the
 same `LeaseEvent`. Its `Drop` counts the overflow legs instead of discarding
@@ -1170,9 +1173,10 @@ runtime:
 // The reaper: a plain `std` future, polled by Tokio -- no `spawn_blocking`,
 // no `tokio::sync::mpsc`, no sleep, no spin.
 let reaper = tokio::spawn(async move {
-    while let Some(ev) = rx.recv_async().await {
-        gateway.refund(ev.context, ev.stage).await;   // WHAT and HOW FAR
-    }
+    while let Some(delivery) = rx.recv_async().await {
+        let ev = delivery.event;                      // WHAT and HOW FAR
+        gateway.refund(ev.context, ev.stage).await;   // the slot is held HERE
+    }   // <- the slot comes home after the compensation
 });
 ```
 
@@ -1255,6 +1259,54 @@ handed over dies here -- counted, not silent. The reaper waits on a
 Two channels, two kinds of truth: the LEASE events say WHICH transaction
 died (stage + business key), the RESOURCE mailbox carries the object to
 close. Each has exactly one owner.
+
+### 7c. The slot outlives the death (`LeaseDelivery`)
+
+A guard settling is NOT the end of the transaction. When the node is bound
+to a reaper mailbox, the compensation still has to run -- and until it does,
+the transaction's EFFECT is still live. Releasing the slot at the settle
+would let the next arrival walk into the perimeter while the compensation
+was still running: the bulkhead would stop bounding the live effect.
+
+So the slot travels INTO the delivery:
+
+```rust
+let reaper = tokio::spawn(async move {
+    while let Some(delivery) = rx.recv_async().await {
+        let ev = delivery.event;                      // Copy: the notice
+        gateway.refund(ev.context, ev.stage).await;   // the delivery is ALIVE here
+    }   // <- the slot comes home HERE, after the compensation
+});
+```
+
+`LeaseDelivery` is the notice plus the slot:
+
+| | |
+|---|---|
+| `delivery.event` | `LeaseEvent` -- `Copy`: the stage, the business key, the fault kind |
+| `delivery.permit` | the admission slot, released when the DELIVERY is dropped |
+
+The permit is not `Clone` (a clone would release the slot twice) and it
+has no TTL: its `Drop` releases the slot EXACTLY once -- the reaper
+finished the compensation, the reaper died mid-flight, or the mailbox was
+too full to take the delivery. The slot can neither leak nor come back
+early.
+
+Two consequences worth knowing:
+
+* **`in_flight() == 0` is a SHUTDOWN BARRIER.** It means "no live
+  transaction AND no pending compensation". An executor may stop the world
+  only now -- not when the guards died, which is when the old shape
+  released the slots and let the reaper's tail die with the process.
+* **The reaper must not re-enter its own node.** The compensation would
+  wait for a slot the reaper itself holds: the sync arm is refused
+  (`BulkheadFull`), the async arm would park forever. Compensate against
+  another node -- or against none.
+
+The price is throughput: the reaper's speed is the bulkhead's speed. A
+slow compensation holds its slot, and a slow reaper holds every slot it
+owns. That is the point -- the alternative is a bulkhead that measures
+nothing.
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:

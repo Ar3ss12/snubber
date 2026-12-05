@@ -223,15 +223,22 @@ fn a_cancelled_scope_is_the_only_path_that_fires_the_reaper() {
         !compensated.load(Ordering::SeqCst),
         "a dead stack cannot await the compensation"
     );
-    let ev = rx.try_recv().expect("the reaper was told");
-    assert_eq!(ev.kind, Some(FaultKind::ImplicitDrop));
+    let delivery = rx.try_recv().expect("the reaper was told");
+    assert_eq!(delivery.event.kind, Some(FaultKind::ImplicitDrop));
     let stats = node.stats();
     assert_eq!(stats.implicit_drops, 1);
     assert_eq!(stats.explicit_aborts, 0);
     assert_eq!(
         node.in_flight(),
+        1,
+        "the slot stays with the dead transaction: its effect is still live"
+    );
+    // The reaper is done: the delivery drops, and the slot comes home.
+    drop(delivery);
+    assert_eq!(
+        node.in_flight(),
         0,
-        "the slot came home with the dead guard"
+        "the slot came home with the compensation"
     );
 }
 
@@ -283,8 +290,11 @@ fn a_planned_abort_still_runs_the_body_and_fires_the_reaper() {
         ran.load(Ordering::SeqCst),
         "a planned abort runs the body: there was no live stack to await on"
     );
-    let ev = rx.try_recv().expect("the reaper was told");
-    assert_eq!(ev.kind, None, "a planned abort books no fault kind");
+    let delivery = rx.try_recv().expect("the reaper was told");
+    assert_eq!(
+        delivery.event.kind, None,
+        "a planned abort books no fault kind"
+    );
     let stats = node.stats();
     assert_eq!(stats.explicit_aborts, 1);
 }
@@ -357,8 +367,14 @@ fn the_books_conserve_across_a_mixed_run() {
     assert_eq!(stats.explicit_aborts, 1);
     assert_eq!(stats.implicit_drops, 1);
     assert_eq!(stats.poison_recoveries, 0);
-    assert_eq!(node.in_flight(), 0, "every slot came home exactly once");
     let events = rx.try_recv().expect("only the dead stack told the reaper");
-    assert_eq!(events.kind, Some(FaultKind::ImplicitDrop));
+    assert_eq!(events.event.kind, Some(FaultKind::ImplicitDrop));
     assert!(rx.try_recv().is_none(), "the other two paths flew nothing");
+    assert_eq!(
+        node.in_flight(),
+        1,
+        "the dead transaction still holds its slot: its compensation is pending"
+    );
+    drop(events);
+    assert_eq!(node.in_flight(), 0, "every slot came home exactly once");
 }
