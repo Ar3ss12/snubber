@@ -312,8 +312,9 @@ pub use pool::{
 #[cfg(feature = "std")]
 pub use async_engine::{
     backpressure_of, classify, enter_paced_async, retry_after_ms, settle_async, AsyncGate,
-    AsyncLease, EnterFuture, GateError, LeaseChannel, LeaseEvent, LeaseReceiver, LeaseSend,
-    LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal,
+    AsyncLease, AsyncResource, EnterFuture, GateError, LeaseChannel, LeaseEvent, LeaseReceiver,
+    LeaseSend, LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal, ResourceChannel,
+    ResourceReceiver, ResourceRecvFuture, ResourceSend, ResourceSender,
 };
 
 #[cfg(feature = "std")]
@@ -685,6 +686,25 @@ impl<F: FnOnce()> SnubberGuard<F> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         SnubberEvent::Committed {
             header: self.header,
+        }
+    }
+
+    /// Disarm the rollback WITHOUT running it and report `Aborted`.
+    ///
+    /// The compensation for this failure already happened ELSEWHERE -- in
+    /// place, on a live stack (see
+    /// [`SnubberNode::scoped_async`](crate::SnubberNode::scoped_async)) --
+    /// so the body is DROPPED, never called. A body that ran here would be
+    /// a SECOND compensation for ONE failure: two refunds for one dead
+    /// transaction is exactly the double-spend this crate refuses to
+    /// paper over.
+    #[inline]
+    pub fn disarm(mut self, reason: &'static str) -> SnubberEvent<()> {
+        let _ = self.rollback.take();
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        SnubberEvent::Aborted {
+            header: self.header,
+            reason,
         }
     }
 

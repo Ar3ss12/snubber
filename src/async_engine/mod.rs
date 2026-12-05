@@ -6,7 +6,9 @@
 pub mod entry;
 pub mod gate;
 pub mod lease;
+pub(crate) mod mailbox;
 pub mod pace;
+pub mod resource;
 pub mod settle;
 
 pub use entry::{EnterFuture, ProfiledEnterFuture};
@@ -15,4 +17,8 @@ pub use lease::{
     AsyncLease, LeaseChannel, LeaseEvent, LeaseReceiver, LeaseSend, LeaseSender, RecvFuture,
 };
 pub use pace::enter_paced_async;
+pub use resource::{
+    AsyncResource, ResourceChannel, ResourceReceiver, ResourceRecvFuture, ResourceSend,
+    ResourceSender,
+};
 pub use settle::settle_async;

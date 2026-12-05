@@ -1114,11 +1114,18 @@ silent -- a successful transaction needs no compensation.
 let (tx, rx) = LeaseChannel::pair(256);
 let node = SnubberNode::builder("orders").lease_sink(tx).build();
 
-let mut guard = node.enter_auto(|| refund())?;
+let mut guard = node.enter_auto(|| hold.release())?;   // EMERGENCY, sync, idempotent
 guard.checkpoint(2, "gateway_charged");
 guard.set_context(order_id);   // the business key, set AFTER the admission
 // ... step 3 fails -> guard.abort("db_error") ...
 ```
+
+**ONE owner per failure.** The sync body is the EMERGENCY cleanup: it must
+be idempotent and it must not need an `.await` (the crate's rollback
+contract says so -- `send-money-twice` is NOT idempotent, so a refund does
+NOT belong there). The BUSINESS compensation is the reaper's job, it runs
+once, and it is triggered by the event. Put the refund in BOTH places and
+you refund twice: that is the double-spend this binding removes.
 
 The reaper sees `stage = 2` and `context = order_id` -- it knows WHICH order
 to compensate, and it needs no external map from task id to business object.
@@ -1126,9 +1133,15 @@ to compensate, and it needs no external map from task id to business object.
 | Exit | `LeaseEvent.kind` | What the reaper does |
 |---|---|---|
 | `commit()` | (nothing flies) | nothing to compensate |
+| `scoped_async` on `Err` | (nothing flies) | nothing to compensate -- the compensation ran IN PLACE |
 | implicit drop (`return`, `?`, panic unwind) | `Some(ImplicitDrop)` | undo up to `stage` |
 | `abort(reason)` | `None` -- a planned abort books no fault kind | undo up to `stage` |
 | `check_timeout()` -> `Err` | `Some(Timeout)` | undo up to `stage` |
+
+The rule behind the table: **the event flies when the compensation did NOT
+happen in place.** A dead stack (a `select!` kill, a panic unwind) has no
+`.await` left to run -- only a reaper can compensate it. A live stack that
+returned `Err` has one, and uses it (see below).
 
 The stage lives in the guard, so the caller never mirrors it into a second
 object. `checkpoint_ctx(stage, label, context)` sets stage, label and key in
@@ -1171,6 +1184,77 @@ on its own.
 The mailbox is BOUNDED: the ceiling is the queue length, an overflow is
 counted (`dropped_full()` / `dropped_gone()`), and the node books
 `BufferOverflow` for the events that could not land.
+
+### 7a. The honest `Err` compensates IN PLACE (`scoped_async`)
+
+There is exactly ONE failure mode where the stack is still alive: the work
+returned `Err`. The task is running, the executor is right there, and
+there is no reason to ship the compensation to another task -- it can be
+AWAITED here, with the slot still held (backpressure) and no lock held.
+
+```rust
+let receipt = node
+    .scoped_async(
+        || async { gateway.refund(order_id).await },  // runs ONLY on Err
+        async { charge().await },                    // the work
+    )
+    .await?;
+```
+
+| Exit | What runs | Lease event |
+|---|---|---|
+| `Ok` | the guard commits | nothing flies |
+| `Err` | the compensation, IN PLACE, before the error reaches you | nothing flies |
+| the compensation ALSO fails | -- | nothing flies, and the error carries BOTH failures (`SnubberError::CompensationFailed`) |
+| cancelled / panic unwind | the reaper compensates (the stack is dead) | `Some(ImplicitDrop)` |
+
+The sync rollback body is DISARMED on the `Err` path
+(`TrackedGuard::settle_compensated`): the in-place compensation IS the
+rollback for that failure mode, and two owners would mean two refunds for
+one dead transaction.
+
+Two honest limits:
+
+* the compensation MUST be idempotent -- a scope cancelled DURING the
+  compensation leaves the reaper to compensate too;
+* the deadline is cooperative, so it cannot be checked while the
+  compensation is awaited: bound the compensation yourself (your own
+  timeout). The armed `rollback_budget_ms` still names an overrun.
+
+### 7b. The guard owns the TRANSACTION, not the RESOURCE (`AsyncResource`)
+
+A cancelled scope drops its futures SYNCHRONOUSLY, on the spot: there is
+no `.await` left to run there. A resource that needs an ASYNC teardown (a
+TLS `close_notify`, a flushed outbox, a graceful protocol shutdown) would
+therefore die mid-flight on the dead stack.
+
+The law: **the guard bounds the life of a TRANSACTION (a slot, a stage, a
+rollback). Your resources are YOUR objects.** When the resource needs an
+async teardown, hand it over:
+
+```rust
+let (rtx, mut rrx) = ResourceChannel::pair::<TcpStream>(64);
+let reaper = tokio::spawn(async move {
+    while let Some(stream) = rrx.recv_async().await {
+        let _ = stream.shutdown().await;   // the async teardown, on a LIVE stack
+    }
+});
+
+// inside the transaction:
+let armed = AsyncResource::new(stream, rtx.clone());
+// ... the scope dies here -> the resource is MOVED to the reaper ...
+// ... or, on success: let back = armed.into_inner();   // the caller keeps it
+```
+
+`AsyncResource` holds the resource in an `Option<T>` and MOVES it into a
+bounded typed mailbox on `Drop`: the hand-off never blocks, a full mailbox
+COUNTS the loss (`dropped_full()`), and a resource that could not be
+handed over dies here -- counted, not silent. The reaper waits on a
+`core::task::Waker` and burns ZERO CPU while it waits.
+
+Two channels, two kinds of truth: the LEASE events say WHICH transaction
+died (stage + business key), the RESOURCE mailbox carries the object to
+close. Each has exactly one owner.
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:

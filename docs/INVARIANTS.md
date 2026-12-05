@@ -981,11 +981,65 @@ A reaper that waits for a death must not burn CPU and must not guess.
   resolves with `None` instead of parking forever.
 
 Verification: `tests/lease_receiver.rs` (the task parks, the sender wakes
-it, a dropped wait retires its waker, the channel ends) and the lab
-the local `tokio::select!` lab (the Tokio reaper polled the mailbox
-THREE times for one death and ended on its own). The lab is a scratch
-crate under `experiments/` (gitignored, excluded from `cargo package`);
-the shipped evidence for this invariant is `tests/lease_receiver.rs`.
+it, a dropped wait retires its waker, the channel ends) and the local
+`tokio::select!` lab (the Tokio reaper polled the mailbox THREE times for
+one death and ended on its own). The lab is a scratch crate under
+`experiments/` (gitignored, excluded from `cargo package`); the shipped
+evidence for this invariant is `tests/lease_receiver.rs`.
+
+### Invariant 33: ONE owner per failure
+
+A failure has exactly ONE compensation owner. Two owners for one dead
+transaction is a double spend.
+
+- The honest `Err` -- the work returned an error and the STACK IS STILL
+  ALIVE -- is compensated IN PLACE: `SnubberNode::scoped_async` awaits
+  the compensation right there, with the slot still held (backpressure)
+  and no lock held. The sync rollback body is DISARMED, never run
+  (`TrackedGuard::settle_compensated`).
+- A dead stack (a `select!` kill, a panic unwind) has no `.await` left:
+  the lease event fires and the reaper compensates.
+- A planned abort and a watchdog timeout keep the event: there was no
+  live stack to await on.
+
+The rule the event obeys: **the lease event flies when the compensation
+did NOT happen in place.** The event is a DEATH NOTICE, not a duplicate
+compensation order.
+
+The compensation MUST be idempotent: a scope cancelled DURING the
+compensation leaves the reaper to compensate too (the crate's rollback
+contract -- `send-money-twice` is not idempotent, so a refund does not
+belong in a sync rollback body).
+
+Verification: `tests/scoped_async.rs` (the compensation runs in place,
+the sync body is disarmed, the event flies only for the cancelled scope,
+the slot is held until the compensation ends, a failed compensation
+carries BOTH errors).
+
+### Invariant 34: the guard owns the TRANSACTION, not the RESOURCE
+
+`TrackedGuard` bounds the life of a transaction: a slot, a stage, a
+rollback. It does not own your resources, and a resource that needs an
+ASYNC teardown cannot be closed on a dead stack -- there is no `.await`
+there.
+
+- `AsyncResource<T>` holds the resource in an `Option<T>`: the owner can
+  TAKE it back (`into_inner`), and on `Drop` the resource is MOVED into
+  a bounded typed mailbox that the reaper task owns.
+- The hand-off never blocks. A full mailbox COUNTS the loss
+  (`dropped_full()`); the resource that could not be handed over dies
+  HERE, on the dead stack -- counted, not silent.
+- The reaper waits on a `core::task::Waker` and burns ZERO CPU while it
+  waits; the channel ENDS when the last sender is gone.
+- The lease events and the resource mailbox are TWO channels with TWO
+  kinds of truth: a DEATH NOTICE (stage + business key) and a RESOURCE
+  (the object to close). Each has exactly one owner.
+
+Verification: `tests/resource_reaper.rs` (the hand-off moves the resource,
+the committed resource never reaches the reaper, a full mailbox counts
+the loss, the channel ends, the receiver parks and is woken, and a
+cancelled scope hands the resource over while the lease event names the
+dead transaction).
 
 ## 2. Verification Protocol
 

@@ -1669,7 +1669,9 @@ fn test_no_run_fences_match_header() {
         }
     }
 
-    const EXPECTED: usize = 6;
+    // 7 = the six pre-0.8.5 fences + `SnubberNode::scoped_async`
+    // (the in-place async compensation, added in 0.8.5).
+    const EXPECTED: usize = 7;
     assert_eq!(
         fences.len(),
         EXPECTED,

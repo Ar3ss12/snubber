@@ -19,13 +19,12 @@
 //!   the node actually booked. The caller keeps ONE source of truth (the
 //!   guard) instead of duplicating the stage in a second object.
 
+use super::mailbox::{Mailbox, MailboxReceiver, MailboxRecvFuture, MailboxSend, MailboxSender};
 use crate::policy::FaultKind;
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use core::task::{Context, Poll};
+use std::sync::Arc;
 
 /// One lease event: what died, at which stage, for which business key.
 ///
@@ -84,62 +83,10 @@ pub enum LeaseSend {
     Disconnected,
 }
 
-/// One parked receiver: the waker plus the identity that retires it.
-#[derive(Debug)]
-struct LeaseWaiter {
-    waker: Waker,
-    /// Identity of the future that parked this waker: `Arc::ptr_eq`
-    /// matches THIS future and no sibling (a shared waker would make a
-    /// `will_wake`-based removal erase both).
-    identity: Arc<AtomicBool>,
-}
-
-/// The mailbox state under its lock.
-#[derive(Debug)]
-struct LeaseState {
-    queue: VecDeque<LeaseEvent>,
-    /// No sender left: the receiver sees the end of the channel.
-    closed: bool,
-    waiters: Vec<LeaseWaiter>,
-}
-
-/// The bounded mailbox behind the sender/receiver pair.
-#[derive(Debug)]
-struct LeaseInner {
-    state: Mutex<LeaseState>,
-    /// Signals the BLOCKING receiver (`recv()`); the async path uses the
-    /// waker list instead.
-    cond: Condvar,
-    cap: usize,
-    /// Live senders: the count decides when the channel closes.
-    senders: AtomicU64,
-    dropped_full: AtomicU64,
-    dropped_gone: AtomicU64,
-}
-
-impl LeaseInner {
-    /// Lock or recover: a poisoned mailbox never panics the caller.
-    fn lock_state(&self) -> MutexGuard<'_, LeaseState> {
-        match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    /// The channel is over: wake every waiter and the blocking readers.
-    fn close(&self) {
-        let waiters = {
-            let mut st = self.lock_state();
-            st.closed = true;
-            core::mem::take(&mut st.waiters)
-        };
-        // Wake OUTSIDE the lock: `Waker::wake` runs foreign executor code.
-        for waiter in waiters {
-            waiter.waker.wake();
-        }
-        self.cond.notify_all();
-    }
-}
+// The mailbox itself is the GENERIC one (`super::mailbox`): the lease
+// events and the resource hand-off are the same machine with a different
+// payload, and two implementations would be two sets of laws to keep in
+// sync.
 
 /// A cheap, cloneable handle to a bounded reaper mailbox.
 ///
@@ -148,17 +95,17 @@ impl LeaseInner {
 /// `Arc` clone only -- no `Arc<dyn Fn>` closure is built per request.
 #[derive(Debug)]
 pub struct LeaseSender {
-    inner: Arc<LeaseInner>,
+    inner: MailboxSender<LeaseEvent>,
 }
 
 impl Clone for LeaseSender {
     fn clone(&self) -> Self {
         // The clone is a LIVE sender: the channel must stay open while it
-        // exists, so the count goes up with it. A derived `Clone` would
-        // silently skip this and close the channel under the clone.
-        self.inner.senders.fetch_add(1, Ordering::Relaxed);
+        // exists, so the count goes up with it. The counting lives in the
+        // mailbox (a derived `Clone` here would skip it and close the
+        // channel under the clone -- F47).
         Self {
-            inner: Arc::clone(&self.inner),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -170,57 +117,29 @@ impl LeaseSender {
     /// and a dead reaper in [`dropped_gone`](Self::dropped_gone): the
     /// event never disappears without a trace.
     pub fn send(&self, ev: LeaseEvent) -> LeaseSend {
-        let (waiters, verdict) = {
-            let mut st = self.inner.lock_state();
-            if st.closed {
-                self.inner.dropped_gone.fetch_add(1, Ordering::Relaxed);
-                (Vec::new(), LeaseSend::Disconnected)
-            } else if st.queue.len() >= self.inner.cap {
-                self.inner.dropped_full.fetch_add(1, Ordering::Relaxed);
-                (Vec::new(), LeaseSend::Full)
-            } else {
-                st.queue.push_back(ev);
-                (core::mem::take(&mut st.waiters), LeaseSend::Sent)
-            }
-        };
-        // Wake OUTSIDE the lock: `Waker::wake` runs foreign executor code
-        // and may take executor locks.
-        for waiter in waiters {
-            waiter.waker.wake();
+        match self.inner.send(ev) {
+            MailboxSend::Sent => LeaseSend::Sent,
+            MailboxSend::Full => LeaseSend::Full,
+            MailboxSend::Disconnected => LeaseSend::Disconnected,
         }
-        self.inner.cond.notify_one();
-        verdict
     }
 
     /// Events lost to a full mailbox.
     #[must_use]
     pub fn dropped_full(&self) -> u64 {
-        self.inner.dropped_full.load(Ordering::Relaxed)
+        self.inner.dropped_full()
     }
 
     /// Events lost to a disconnected reaper.
     #[must_use]
     pub fn dropped_gone(&self) -> u64 {
-        self.inner.dropped_gone.load(Ordering::Relaxed)
+        self.inner.dropped_gone()
     }
 
     /// The mailbox capacity (the hard ceiling).
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.inner.cap
-    }
-}
-
-impl Drop for LeaseSender {
-    fn drop(&mut self) {
-        // The count is balanced by construction (every sender increments
-        // on clone/new and decrements here), so the fetch never wraps.
-        let left = self.inner.senders.fetch_sub(1, Ordering::AcqRel);
-        if left == 1 {
-            // The LAST sender is gone: the receiver sees the end of the
-            // channel instead of waiting forever.
-            self.inner.close();
-        }
+        self.inner.capacity()
     }
 }
 /// The receiving half of the bounded mailbox.
@@ -235,15 +154,14 @@ impl Drop for LeaseSender {
 ///   with any executor (Tokio included): no `tokio` types are involved.
 #[derive(Clone, Debug)]
 pub struct LeaseReceiver {
-    inner: Arc<LeaseInner>,
+    inner: MailboxReceiver<LeaseEvent>,
 }
 
 impl LeaseReceiver {
     /// Take one event if one is waiting. `None` when the mailbox is empty.
     #[must_use]
     pub fn try_recv(&self) -> Option<LeaseEvent> {
-        let mut st = self.inner.lock_state();
-        st.queue.pop_front()
+        self.inner.try_recv()
     }
 
     /// Take one event, BLOCKING the calling thread until one arrives.
@@ -251,19 +169,7 @@ impl LeaseReceiver {
     /// `None` when every sender is gone. Do NOT call this from an async
     /// task -- use [`recv_async`](Self::recv_async) there.
     pub fn recv(&self) -> Option<LeaseEvent> {
-        let mut st = self.inner.lock_state();
-        loop {
-            if let Some(ev) = st.queue.pop_front() {
-                return Some(ev);
-            }
-            if st.closed {
-                return None;
-            }
-            st = match self.inner.cond.wait(st) {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-        }
+        self.inner.recv()
     }
 
     /// Wait for one event ASYNCHRONOUSLY (no spin, no sleep, no CPU).
@@ -284,15 +190,14 @@ impl LeaseReceiver {
     /// ```
     pub fn recv_async(&self) -> RecvFuture {
         RecvFuture {
-            inner: Arc::clone(&self.inner),
-            identity: None,
+            inner: self.inner.recv_async(),
         }
     }
 
     /// Events waiting in the mailbox right now.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock_state().queue.len()
+        self.inner.len()
     }
 
     /// Is the mailbox empty right now?
@@ -319,81 +224,20 @@ impl LeaseReceiver {
 /// `Waker` runs foreign executor code.
 #[must_use = "recv_async parks until an event arrives -- await it"]
 pub struct RecvFuture {
-    inner: Arc<LeaseInner>,
-    /// Identity of THIS future's parked waker (`Arc::ptr_eq` matches).
-    identity: Option<Arc<AtomicBool>>,
+    inner: MailboxRecvFuture<LeaseEvent>,
 }
 
-impl Drop for RecvFuture {
-    fn drop(&mut self) {
-        if let Some(flag) = self.identity.take() {
-            // Identity-matched removal: only THIS future's entry is
-            // retired, never a sibling's.
-            let removed = {
-                let mut st = self.inner.lock_state();
-                st.waiters
-                    .iter()
-                    .position(|w| Arc::ptr_eq(&w.identity, &flag))
-                    .map(|pos| st.waiters.swap_remove(pos))
-            };
-            // The retired entry owns a `Waker`, whose Drop runs executor
-            // code and may take executor locks -- drop it AFTER the lock.
-            drop(removed);
-        }
-    }
-}
+// The cancellation-safety lives in the mailbox: the parked waker is
+// retired by the inner future's `Drop`, identity-matched, with the retired
+// entry dropped AFTER the lock (dropping a `Waker` runs executor code).
 
 impl Future for RecvFuture {
     type Output = Option<LeaseEvent>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Unpin: the fields are an Arc plus an Option<Arc<AtomicBool>>.
+        // Unpin: the inner is an Arc plus an Option<Arc<AtomicBool>>.
         let this = self.get_mut();
-        // Clone BEFORE the lock: `Waker::clone` runs foreign vtable code
-        // and may allocate; no executor code under the mailbox lock.
-        let waker = cx.waker().clone();
-        let mut st = this.inner.lock_state();
-        if let Some(ev) = st.queue.pop_front() {
-            // Awake: retire our parked waker (if any) and drop it AFTER
-            // the lock.
-            let retired = this.identity.as_ref().and_then(|flag| {
-                st.waiters
-                    .iter()
-                    .position(|w| Arc::ptr_eq(&w.identity, flag))
-                    .map(|pos| st.waiters.swap_remove(pos))
-            });
-            drop(st);
-            drop(retired);
-            return Poll::Ready(Some(ev));
-        }
-        if st.closed {
-            drop(st);
-            return Poll::Ready(None);
-        }
-        // Park: register (or refresh) OUR waker -- identity-matched, so
-        // a repeated poll never duplicates our entry.
-        if let Some(flag) = this.identity.as_ref() {
-            if let Some(slot) = st
-                .waiters
-                .iter_mut()
-                .find(|w| Arc::ptr_eq(&w.identity, flag))
-            {
-                if !slot.waker.will_wake(&waker) {
-                    let old = core::mem::replace(&mut slot.waker, waker);
-                    drop(st);
-                    // The replaced waker is dropped AFTER the lock.
-                    drop(old);
-                }
-                return Poll::Pending;
-            }
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        this.identity = Some(Arc::clone(&flag));
-        st.waiters.push(LeaseWaiter {
-            waker,
-            identity: flag,
-        });
-        Poll::Pending
+        Pin::new(&mut this.inner).poll(cx)
     }
 }
 
@@ -411,24 +255,14 @@ impl LeaseChannel {
     /// Build with `cap` slots (1024 recommended for a storm fence).
     #[must_use]
     pub fn pair(cap: usize) -> (LeaseSender, LeaseReceiver) {
-        let cap = cap.max(1);
-        let inner = Arc::new(LeaseInner {
-            state: Mutex::new(LeaseState {
-                queue: VecDeque::new(),
-                closed: false,
-                waiters: Vec::new(),
-            }),
-            cond: Condvar::new(),
-            cap,
-            senders: AtomicU64::new(1),
-            dropped_full: AtomicU64::new(0),
-            dropped_gone: AtomicU64::new(0),
-        });
+        let inner = Mailbox::<LeaseEvent>::new(cap);
         (
             LeaseSender {
-                inner: Arc::clone(&inner),
+                inner: MailboxSender::new(Arc::clone(&inner)),
             },
-            LeaseReceiver { inner },
+            LeaseReceiver {
+                inner: MailboxReceiver::new(inner),
+            },
         )
     }
 

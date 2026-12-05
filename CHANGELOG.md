@@ -91,8 +91,8 @@ LeaseEvent.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **740 passed / 0 failed / 7 ignored** (83 unit + 613
-  integration in 82 files + 44 doc-tests).
+- The suite is now **756 passed / 0 failed / 7 ignored** (83 unit + 628
+  integration in 84 files + 45 doc-tests).
 - The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
   parks on a waker, the sender wakes it, a DROPPED wait retires its waker
   (cancel-safe), one event goes to exactly one waiter, and the channel ends
@@ -121,6 +121,40 @@ LeaseEvent.context
   number from it. The deltas against the previous artifact are the HOST's
   noise floor, not a claim: the rows no code change could touch moved as
   much as the contended ones.
+- `SnubberNode::scoped_async(compensate, work)`: the async scope with an
+  IN-PLACE compensation. On `Err` the compensation is AWAITED right there,
+  with the slot still held (backpressure) and no lock held -- the stack is
+  alive, so there is no reason to ship the compensation to another task. The
+  sync rollback body is DISARMED (never run), so ONE failure has ONE
+  compensation owner. If the compensation fails too, the error carries BOTH
+  failures (`SnubberError::CompensationFailed`).
+- `TrackedGuard::settle_compensated`: settle a guard whose compensation
+  already happened elsewhere -- the body is disarmed, the books mirror an
+  abort, and NO lease event flies (the reaper has nothing left to do).
+- `AsyncResource<T>` + `ResourceChannel` / `ResourceSender<T>` /
+  `ResourceReceiver<T>`: the typed hand-off for a resource that needs an
+  ASYNC teardown. The guard owns the TRANSACTION, not the resource: on a
+  cancelled stack the resource is MOVED into a bounded typed mailbox and the
+  reaper task closes it on a live stack. The hand-off never blocks and a
+  full mailbox COUNTS the loss instead of hiding it.
+- The lease event now obeys ONE rule: **it flies when the compensation did
+  NOT happen in place.** The event is a death notice, not a duplicate
+  compensation order.
+- The documented lease recipe no longer compensates TWICE: the sync rollback
+  body is the EMERGENCY, idempotent cleanup, and the business refund is the
+  reaper's single job. A refund in a sync rollback body broke the crate's
+  own rollback contract (`send-money-twice` is not idempotent).
+- The bounded mailbox is now ONE generic implementation
+  (`async_engine::mailbox`) behind two payload types -- the lease events and
+  the resource hand-off -- instead of two machines with two sets of laws.
+- The new `tests/scoped_async.rs` (9 tests) pins the in-place compensation:
+  it runs before the error reaches the caller, the sync body is disarmed, the
+  event flies only for a cancelled scope, the slot is held until the
+  compensation ends, and a failed compensation carries both errors. The new
+  `tests/resource_reaper.rs` (6 tests) pins the typed hand-off: the resource
+  reaches the reaper, a committed one never does, a full mailbox counts the
+  loss, the channel ends, and a cancelled scope hands the resource over
+  while the lease event names the dead transaction.
 
 ## 0.8.0 — 2026-12-05
 

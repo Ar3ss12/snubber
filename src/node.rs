@@ -2057,6 +2057,19 @@ pub enum SnubberError<E> {
     /// Protected work unit returned an error `Err(E)`.
     /// Rollback was executed via RAII before returning.
     Work(E),
+    /// The work failed AND the in-place compensation failed.
+    ///
+    /// The transaction is dead twice over: the work returned `Err(work)`
+    /// and the compensation that was supposed to undo it returned
+    /// `Err(error)`. Both are kept: the caller must know that the
+    /// compensation did NOT happen -- a silent half-compensation is the
+    /// one failure this crate refuses to hide behind a single error.
+    CompensationFailed {
+        /// The error the protected work returned.
+        work: E,
+        /// The error the in-place compensation returned.
+        error: E,
+    },
 }
 
 impl<E: core::fmt::Display> core::fmt::Display for SnubberError<E> {
@@ -2064,6 +2077,10 @@ impl<E: core::fmt::Display> core::fmt::Display for SnubberError<E> {
         match self {
             Self::Admission(err) => write!(f, "protection admission refusal: {err:?}"),
             Self::Work(err) => write!(f, "protected work failed: {err}"),
+            Self::CompensationFailed { work, error } => write!(
+                f,
+                "protected work failed ({work}) AND its compensation failed ({error})"
+            ),
         }
     }
 }
@@ -2073,6 +2090,7 @@ impl<E: std::error::Error + 'static> std::error::Error for SnubberError<E> {
         match self {
             Self::Admission(_) => None,
             Self::Work(err) => Some(err),
+            Self::CompensationFailed { error, .. } => Some(error),
         }
     }
 }
@@ -2707,6 +2725,14 @@ struct RollbackStamp<'a> {
     budget_ms: u64,
     /// TLS value this body replaced (see [`RollbackStamp::close`]).
     prev_body: usize,
+    /// `true` when this body owns the thread-local re-entrancy marker.
+    ///
+    /// `false` for an ASYNC compensation: the marker says "this thread is
+    /// inside a rollback body", and a body that spans an `.await` does
+    /// NOT own the thread any more -- the executor may run other tasks
+    /// there. Holding the marker across an await would make those tasks
+    /// look like re-entrant admissions.
+    tls: bool,
     billed: bool,
     /// The registry slot THIS body owns (`None` = the registry was full,
     /// so the phase view cannot name this body).
@@ -2741,6 +2767,33 @@ impl<'a> RollbackStamp<'a> {
             armed_at_ms,
             budget_ms,
             prev_body,
+            tls: true,
+            billed: false,
+            slot,
+        }
+    }
+
+    /// Begin an ASYNC compensation body: the same registry slot, the same
+    /// budget, but NO thread-local marker.
+    ///
+    /// The body spans an `.await`, so it does not own the thread: the
+    /// executor may run other tasks on it, and the thread-local
+    /// "inside a rollback body" pointer would then mark THEIR admissions
+    /// as re-entrant. The registry slot and the budget are kept -- the
+    /// async compensation IS a rollback body and the phase view must name
+    /// it like any other.
+    fn begin_async(ledger: &'a NodeLedger, epoch: u64, task_id: u64, budget_ms: u64) -> Self {
+        let mirror = &ledger.rollback;
+        let armed_at_ms = if budget_ms > 0 { now_ms() } else { 0 };
+        mirror.active.fetch_add(1, Ordering::Relaxed);
+        let stamped_ms = if budget_ms > 0 { armed_at_ms } else { IDLE_MS };
+        let slot = mirror.bodies.claim(epoch, task_id, stamped_ms);
+        Self {
+            ledger,
+            armed_at_ms,
+            budget_ms,
+            prev_body: 0,
+            tls: false,
             billed: false,
             slot,
         }
@@ -2773,7 +2826,9 @@ impl<'a> RollbackStamp<'a> {
             mirror.bodies.release(slot);
         }
         mirror.active.fetch_sub(1, Ordering::Relaxed);
-        rollback_body_leave(self.prev_body);
+        if self.tls {
+            rollback_body_leave(self.prev_body);
+        }
         if self.budget_ms == 0 {
             return None;
         }
@@ -4226,6 +4281,100 @@ impl SnubberNode {
             Err(err) => {
                 guard.abort("work_error");
                 Err(SnubberError::Work(err))
+            }
+        }
+    }
+
+    /// Async scope with an IN-PLACE async compensation.
+    ///
+    /// The honest-`Err` case is the ONE failure mode where the stack is
+    /// still alive: the future returned an error, the task keeps running,
+    /// the executor is right there. Nothing has to be shipped to another
+    /// task -- the compensation can be AWAITED here, with the slot still
+    /// held (backpressure) and no lock held.
+    ///
+    /// * `Ok` -- the guard commits, silently, as always.
+    /// * `Err` -- the sync rollback body is DISARMED (never run) and
+    ///   `compensate()` is awaited HERE. The compensation IS the rollback
+    ///   for this failure mode: two owners would mean two refunds for one
+    ///   dead transaction. No lease event flies -- the reaper has nothing
+    ///   left to do.
+    /// * the compensation failed too -- the error carries BOTH failures
+    ///   ([`SnubberError::CompensationFailed`]); a silent half-compensation
+    ///   is the one thing this crate refuses to hide.
+    /// * the scope was CANCELLED (a `select!` kill, a panic unwind) --
+    ///   the guard drops, the sync body runs, the lease event flies and
+    ///   the reaper compensates. There is no `.await` left to run here:
+    ///   the stack is dead.
+    ///
+    /// The compensation MUST be idempotent: a scope cancelled DURING the
+    /// compensation leaves the reaper to compensate too (the crate's
+    /// rollback contract demands idempotency -- a refund that runs twice
+    /// is a double spend).
+    ///
+    /// The deadline is cooperative, so it cannot be checked while the
+    /// compensation is awaited: bound the compensation itself (your own
+    /// timeout). The armed `rollback_budget_ms` still names an overrun.
+    ///
+    /// # Examples
+    /// ```rust,no_run
+    /// # async fn run() -> Result<(), snubber::SnubberError<&'static str>> {
+    /// use snubber::SnubberNode;
+    /// let node = SnubberNode::builder("orders").build();
+    /// // The work and the compensation share ONE error type.
+    /// let work = async { Ok::<u32, &'static str>(42) };
+    /// let compensate = || async { Ok::<(), &'static str>(()) };
+    /// let receipt = node.scoped_async(compensate, work).await?;
+    /// # let _ = receipt;
+    /// # Ok(()) }
+    /// ```
+    pub async fn scoped_async<T, E, C, Cf, W>(
+        &self,
+        compensate: C,
+        work: W,
+    ) -> Result<T, SnubberError<E>>
+    where
+        C: FnOnce() -> Cf,
+        Cf: core::future::Future<Output = Result<(), E>>,
+        W: core::future::Future<Output = Result<T, E>>,
+    {
+        // The guard is armed with an EMPTY sync body: the compensation of
+        // the honest-`Err` path is async and runs in place, and on a dead
+        // stack the lease event is what the reaper acts on. The sync body
+        // would be a SECOND compensation for the same failure.
+        let guard = self
+            .enter_async_auto(|| {})
+            .await
+            .map_err(SnubberError::Admission)?;
+        match work.await {
+            Ok(outcome) => {
+                guard.commit();
+                Ok(outcome)
+            }
+            Err(err) => {
+                // The compensation runs HERE: the stack is alive, the slot
+                // is STILL HELD (backpressure), and no lock is held. The
+                // body is registered as a live rollback body so the phase
+                // view names it like any other -- but WITHOUT the
+                // thread-local marker, which does not survive an await.
+                let node = Arc::clone(&guard.node);
+                let epoch = guard.arming.header.epoch;
+                let task_id = guard.arming.header.task_id;
+                let budget_ms = guard.rollback_budget_ms;
+                let mut stamp = RollbackStamp::begin_async(&node, epoch, task_id, budget_ms);
+                let compensated = compensate().await;
+                let stalled = stamp.finish();
+                let site = stalled.map(|elapsed| guard.rollback_stall_site(elapsed));
+                // Disarm the sync body and settle WITHOUT a lease event:
+                // the compensation already happened on this stack.
+                guard.settle_compensated();
+                if let Some(site) = site {
+                    record_rollback_stall(&node, site);
+                }
+                match compensated {
+                    Ok(()) => Err(SnubberError::Work(err)),
+                    Err(error) => Err(SnubberError::CompensationFailed { work: err, error }),
+                }
             }
         }
     }
@@ -7990,6 +8139,65 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // `explicit_aborts`), but the transaction still needs
         // compensating: the reaper MUST hear about it.
         self.emit_lease(None);
+        event
+    }
+
+    /// Settle WITHOUT a rollback body and WITHOUT a lease event: the
+    /// caller already compensated IN PLACE.
+    ///
+    /// The sync body is DISARMED, not run: the in-place compensation IS
+    /// the rollback for this failure mode, and two owners would mean two
+    /// refunds for one dead transaction. The books mirror [`abort`](Self::abort)
+    /// (a planned failure: no fault kind, no breaker streak,
+    /// `explicit_aborts` + 1), and NO lease event flies -- the reaper has
+    /// nothing left to do, because the compensation already happened on
+    /// this stack.
+    ///
+    /// Use it when the compensation could be awaited (the stack was
+    /// alive). Use [`abort`](Self::abort) when it could not: then the body
+    /// runs here and the reaper is told.
+    pub fn settle_compensated(mut self) -> SnubberEvent<()> {
+        if self.is_passthrough {
+            self.settled = true;
+            let event = SnubberEvent::Aborted {
+                header: self.arming.header,
+                reason: "compensated",
+            };
+            self.release_profile();
+            return event;
+        }
+        // Same single-settle invariant as the commit and abort arms: the
+        // slot is `Some` exactly once, and a double settle is a bug worth
+        // hearing about, not a silent no-op.
+        #[allow(clippy::expect_used)]
+        let guard = self.guard.take().expect("guard already settled");
+        // Disarm: the body is DROPPED, never run. The compensation already
+        // happened in place -- running the body now would be a second
+        // compensation for one failure.
+        let event = guard.disarm("compensated");
+        self.settled = true;
+        let node = self.node.clone();
+        let is_probe = self.is_probe;
+        let lane = (self.priority.code() as usize).min(Priority::MAX_INDEX);
+        self.release_profile();
+        let waker = {
+            let mut inner = lock_ledger(&node);
+            let transferred = release_slot_inner(&mut inner, lane);
+            inner.stats.explicit_aborts = inner.stats.explicit_aborts.saturating_add(1);
+            // A probe that fails confirms the downstream is still degraded:
+            // same law as `abort`.
+            if is_probe {
+                inner.admission.set_breaker(BreakerState::Open);
+                inner.half_open_probe = false;
+            }
+            let waker = hand_off_slot(&mut inner, transferred);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            waker
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
         event
     }
 

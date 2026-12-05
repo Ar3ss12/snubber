@@ -503,6 +503,11 @@ jobs:
           cargo miri test --locked --test minted_epoch_space
           cargo miri test --locked --test lease_binding
           cargo miri test --locked --test lease_receiver
+          # The in-place compensation (scoped_async) and the typed resource
+          # hand-off (AsyncResource) move values across a cancelled stack:
+          # the Miri lane is where the ownership moves are proved.
+          cargo miri test --locked --test scoped_async
+          cargo miri test --locked --test resource_reaper
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
