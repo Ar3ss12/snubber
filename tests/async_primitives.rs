@@ -266,17 +266,15 @@ fn paced_enter_uses_your_sleep_not_threads() {
 #[test]
 fn bounded_lease_try_send_counts_overflow() {
     let (tx, _rx) = LeaseChannel::pair(2);
-    let mut full = 0u64;
-    let mut gone = 0u64;
-    let mk = |t| snubber::LeaseEvent {
-        task_id: t,
-        stage: 1,
-        kind: FaultKind::ImplicitDrop,
-    };
-    assert!(LeaseChannel::fire(&tx, mk(1), &mut full, &mut gone));
-    assert!(LeaseChannel::fire(&tx, mk(2), &mut full, &mut gone));
-    assert!(!LeaseChannel::fire(&tx, mk(3), &mut full, &mut gone));
-    assert_eq!((full, gone), (1, 0), "overflow counted, RAM fenced");
+    let mk = |t| snubber::LeaseEvent::new(t, 1, Some(FaultKind::ImplicitDrop), 0);
+    assert!(LeaseChannel::fire(&tx, mk(1)));
+    assert!(LeaseChannel::fire(&tx, mk(2)));
+    assert!(!LeaseChannel::fire(&tx, mk(3)));
+    assert_eq!(
+        (tx.dropped_full(), tx.dropped_gone()),
+        (1, 0),
+        "overflow counted, RAM fenced"
+    );
 }
 
 #[test]
@@ -285,13 +283,16 @@ fn async_lease_reaper_reports_stage_on_drop() {
     {
         let mut lease = AsyncLease::new(tx.clone(), 101);
         lease.set_stage(3);
+        lease.set_context(4242);
         assert_eq!(lease.stage(), 3);
+        assert_eq!(lease.context(), 4242);
         // dropped without commit -> fires LeaseEvent to reaper
     }
     let ev = rx.try_recv().expect("reaper event delivered");
     assert_eq!(ev.task_id, 101);
     assert_eq!(ev.stage, 3);
-    assert_eq!(ev.kind, FaultKind::ImplicitDrop);
+    assert_eq!(ev.kind, Some(FaultKind::ImplicitDrop));
+    assert_eq!(ev.context, 4242);
 
     // Committed lease sends nothing to reaper:
     {
@@ -299,7 +300,7 @@ fn async_lease_reaper_reports_stage_on_drop() {
         lease.set_stage(2);
         lease.commit();
     }
-    assert!(rx.try_recv().is_err(), "committed lease sends nothing");
+    assert!(rx.try_recv().is_none(), "committed lease sends nothing");
 }
 
 #[test]

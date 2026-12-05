@@ -501,6 +501,8 @@ jobs:
           # a replayed CALLER epoch must still be. The split is hand-written
           # coordination, so it runs under Miri.
           cargo miri test --locked --test minted_epoch_space
+          cargo miri test --locked --test lease_binding
+          cargo miri test --locked --test lease_receiver
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap

@@ -559,6 +559,7 @@ pub struct SnubberNodeBuilder {
     memory_soft_kb: u64,
     memory_hard_kb: u64,
     preempt_policy: PreemptPolicy,
+    lease_sink: Option<crate::async_engine::LeaseSender>,
 }
 
 // [ANCHOR: BUILDER] — node builder, presets (desktop/embedded/server).
@@ -596,6 +597,7 @@ impl SnubberNodeBuilder {
             pressure_fn: None,
             passthrough: false,
             preempt_policy: PreemptPolicy::BackgroundOnly,
+            lease_sink: None,
         }
     }
 
@@ -1079,6 +1081,34 @@ impl SnubberNodeBuilder {
         self
     }
 
+    /// Bind a bounded reaper mailbox to this node.
+    ///
+    /// From now on EVERY non-commit settle of a typed guard
+    /// ([`TrackedGuard`]) flies one [`crate::LeaseEvent`] into `sink`:
+    /// the stage reached, the business context and the fault kind the node
+    /// booked. `commit()` stays silent (nothing to compensate).
+    ///
+    /// The caller keeps ONE source of truth -- the guard -- instead of
+    /// mirroring the stage into a second object. The sink is a cheap
+    /// cloneable handle (`Arc` + counters), so no closure is allocated per
+    /// request and the guard grows by zero bytes.
+    ///
+    /// A FULL mailbox is not swallowed: the node books `BufferOverflow`, so
+    /// a lost lease event is visible in the node's telemetry.
+    ///
+    /// ```rust
+    /// use snubber::{LeaseChannel, SnubberNode};
+    ///
+    /// let (tx, rx) = LeaseChannel::pair(64);
+    /// let node = SnubberNode::builder("orders").lease_sink(tx).build();
+    /// drop((node, rx));
+    /// ```
+    #[must_use]
+    pub fn lease_sink(mut self, sink: crate::async_engine::LeaseSender) -> Self {
+        self.lease_sink = Some(sink);
+        self
+    }
+
     /// Build the node.
     #[must_use]
     pub fn build(self) -> SnubberNode {
@@ -1115,6 +1145,7 @@ impl SnubberNodeBuilder {
                 // handles. The ledger's handle exists so a guard can reach
                 // the book WITHOUT the mutex (a lock-free settle).
                 admission: Arc::clone(&admission),
+                lease_sink: self.lease_sink,
                 books: Mutex::new(NodeInner {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
@@ -2617,6 +2648,13 @@ struct NodeLedger {
     /// two books (F1): the ledger's handle and `NodeInner`'s point at
     /// the same allocation.
     admission: Arc<AdmissionBook>,
+    /// Optional reaper sink: the node reports every NON-COMMIT settle of a
+    /// typed guard as a `LeaseEvent` (stage + business context + fault kind).
+    ///
+    /// The sink lives on the LEDGER, not on the node handle: the guard
+    /// already carries this `Arc`, so it reaches the sink without a lock
+    /// and without growing the guard by a pointer.
+    lease_sink: Option<crate::async_engine::LeaseSender>,
 }
 
 // Ledger whose rollback body is running on THIS thread (`0` = none).
@@ -3705,6 +3743,15 @@ impl SnubberNode {
     /// (same slot as the `reported` field of [`SnubberStats`]).
     pub fn reported(&self) -> [u64; FaultKind::COUNT] {
         self.lock().stats.reported
+    }
+
+    /// The reaper mailbox bound to this node (`None` = no lease binding).
+    ///
+    /// Read-only: the node owns the sink, the caller observes the loss
+    /// counters (`dropped_full` / `dropped_gone`).
+    #[must_use]
+    pub fn lease_sink(&self) -> Option<&crate::async_engine::LeaseSender> {
+        self.inner.lease_sink.as_ref()
     }
 }
 
@@ -4849,6 +4896,7 @@ impl SnubberNode {
                 armed_cpu_ms: 0,
                 stage: 0,
                 stage_label: None,
+                context: 0,
                 queue_wait_ms: 0,
                 retry_count: 0,
                 profile: None,
@@ -5295,6 +5343,7 @@ impl SnubberNode {
             armed_cpu_ms: 0,
             stage: 0,
             stage_label: None,
+            context: 0,
             queue_wait_ms: parked_ms,
             retry_count: 0,
             profile: None,
@@ -5331,6 +5380,7 @@ impl SnubberNode {
             armed_cpu_ms: 0,
             stage: 0,
             stage_label: None,
+            context: 0,
             queue_wait_ms: 0,
             retry_count: 0,
             profile: None,
@@ -5596,6 +5646,7 @@ impl SnubberNode {
                 priority: Priority::Normal,
                 stage: 0,
                 stage_label: None,
+                context: 0,
                 queue_wait_ms: 0,
                 retry_count: 0,
                 profile: None,
@@ -6037,6 +6088,7 @@ impl SnubberNode {
             priority: Priority::Normal,
             stage: 0,
             stage_label: None,
+            context: 0,
             queue_wait_ms: wait_ms,
             retry_count: 0,
             profile: None,
@@ -7158,6 +7210,10 @@ pub struct TrackedGuard<F: FnOnce()> {
     armed_cpu_ms: u64,
     stage: u32,
     stage_label: Option<&'static str>,
+    /// Business correlation key (an `order_id`, ...): rides the lease
+    /// event so the reaper knows WHAT to compensate without an external
+    /// map. `0` = unset.
+    context: u64,
     queue_wait_ms: u64,
     retry_count: u32,
     /// Opt-in execution profile state. `None` on every default entry path:
@@ -7285,6 +7341,38 @@ impl<F: FnOnce()> TrackedGuard<F> {
     pub fn checkpoint(&mut self, stage: u32, label: &'static str) {
         self.stage = stage;
         self.stage_label = Some(label);
+    }
+
+    /// Attach the business correlation key (an `order_id`, a
+    /// `reservation_id`, ...).
+    ///
+    /// It rides the lease event the node fires on every non-commit
+    /// settle, so the reaper learns WHICH order to compensate -- no
+    /// external map from task id to business object.
+    ///
+    /// May be set AFTER the admission: in a real flow the id often only
+    /// exists once step 1 has run (`let order_id = db.insert_pending()?`).
+    #[inline]
+    pub fn set_context(&mut self, context: u64) {
+        self.context = context;
+    }
+
+    /// The business correlation key (`0` = unset).
+    #[inline]
+    #[must_use]
+    pub const fn context(&self) -> u64 {
+        self.context
+    }
+
+    /// Checkpoint + business key in one call.
+    ///
+    /// Same bookkeeping as [`checkpoint`](Self::checkpoint) plus the
+    /// correlation key: one call names the stage, the label and the order.
+    #[inline]
+    pub fn checkpoint_ctx(&mut self, stage: u32, label: &'static str, context: u64) {
+        self.stage = stage;
+        self.stage_label = Some(label);
+        self.context = context;
     }
 
     /// Timed checkpoint: close the previous stage and attribute its wall time.
@@ -7823,6 +7911,9 @@ impl<F: FnOnce()> TrackedGuard<F> {
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&self.node, self.rollback_stall_site(elapsed_ms));
         }
+        // The watchdog is the one death the guard can NAME: the reaper
+        // gets the timeout kind, not a guess.
+        self.emit_lease(Some(FaultKind::Timeout));
         self.release_profile();
         Err(if spin {
             TimeoutCheck::SpinDetected
@@ -7895,6 +7986,10 @@ impl<F: FnOnce()> TrackedGuard<F> {
         if let Some(elapsed_ms) = stalled_ms {
             record_rollback_stall(&node, self.rollback_stall_site(elapsed_ms));
         }
+        // A planned abort books NO fault kind (the node only counts
+        // `explicit_aborts`), but the transaction still needs
+        // compensating: the reaper MUST hear about it.
+        self.emit_lease(None);
         event
     }
 
@@ -7946,6 +8041,69 @@ impl<F: FnOnce()> TrackedGuard<F> {
         if let Some(w) = waker {
             w.wake();
         }
+        // The reaper learns the death AFTER the node settled: the books
+        // are consistent, the slot is home, and only then does the
+        // business side get told to compensate.
+        self.emit_lease(Some(FaultKind::ImplicitDrop));
+    }
+
+    /// Report this guard's death to the bound reaper mailbox.
+    ///
+    /// Fires on EVERY non-commit exit: an implicit drop (an early
+    /// `return`, a `?`, or a panic unwind -- the guard cannot tell those
+    /// three apart at `Drop` time), a planned abort and a watchdog
+    /// timeout. `commit()` is silent: the transaction succeeded, there is
+    /// nothing to compensate.
+    ///
+    /// The event carries the stage, the business context and the fault
+    /// kind the node booked (`None` = a planned abort, which books no
+    /// kind). ONE source of truth -- the guard -- so the caller never
+    /// mirrors the stage into a second object.
+    fn emit_lease(&self, kind: Option<FaultKind>) {
+        let Some(sink) = self.node.lease_sink.as_ref() else {
+            return;
+        };
+        let ev = crate::async_engine::LeaseEvent::new(
+            self.arming.header.task_id,
+            self.stage,
+            kind,
+            self.context,
+        );
+        if sink.send(ev) == crate::async_engine::LeaseSend::Full {
+            // The mailbox is FULL: the reaper would never learn that this
+            // transaction died. Book it in the node instead of letting the
+            // event vanish silently.
+            self.report_lease_overflow();
+        }
+    }
+
+    /// Book a full reaper mailbox in the node.
+    ///
+    /// The lease event is the reaper's ONLY channel to learn that a
+    /// transaction died; if the mailbox is full the event is gone. The
+    /// node books `BufferOverflow` (operational: no breaker trip, no
+    /// rollback) so the loss shows up in the node's telemetry instead of
+    /// vanishing quietly.
+    fn report_lease_overflow(&self) {
+        let loc = core::panic::Location::caller();
+        let mut inner = lock_ledger(&self.node);
+        let record = FaultRecord {
+            kind: FaultKind::BufferOverflow,
+            node: inner.name.clone(),
+            file: loc.file(),
+            line: loc.line(),
+            header: self.arming.header,
+            detail: None,
+            stage: self.stage,
+            stage_label: self.stage_label,
+            queue_wait_ms: self.queue_wait_ms,
+            elapsed_ms: 0,
+            retry_count: self.retry_count,
+        };
+        let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::BufferOverflow, 0);
+        drop(inner);
+        publish_fault_arc(&self.node, &mut outcome, &record);
+        SnubberNode::emit(outcome, record);
     }
 }
 

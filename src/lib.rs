@@ -312,7 +312,8 @@ pub use pool::{
 #[cfg(feature = "std")]
 pub use async_engine::{
     backpressure_of, classify, enter_paced_async, retry_after_ms, settle_async, AsyncGate,
-    AsyncLease, EnterFuture, GateError, LeaseChannel, LeaseEvent, ProfiledEnterFuture, Refusal,
+    AsyncLease, EnterFuture, GateError, LeaseChannel, LeaseEvent, LeaseReceiver, LeaseSend,
+    LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal,
 };
 
 #[cfg(feature = "std")]

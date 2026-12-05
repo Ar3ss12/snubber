@@ -4,7 +4,71 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## Unreleased
+## 0.8.5 — unreleased
+
+The guard and the reaper finally share ONE source of truth. A node bound to
+a bounded reaper mailbox now reports EVERY non-commit settle of a typed
+guard as a `LeaseEvent` -- the stage reached, the business context and the
+fault kind the node booked -- and `commit()` stays silent. The caller stops
+mirroring the stage into a second object: the stage lives in the guard, and
+the guard tells the reaper.
+
+<!-- api-breaks
+LeaseChannel::fire
+LeaseEvent.context
+-->
+
+### Breaking changes
+
+- `LeaseEvent` gained the `context` field -- the business correlation key (an
+  `order_id`) that rides the event, so the reaper knows WHAT to compensate
+  without an external map. The added field is the reported break:
+  `LeaseEvent.context`.
+- `LeaseEvent::kind` is now an `Option<FaultKind>`: `Some(ImplicitDrop)` and
+  `Some(Timeout)` name the fault the node booked, `None` means a PLANNED
+  abort (the node books no fault kind for it, only the `explicit_aborts`
+  column) -- and the event still flies, because the transaction still has to
+  be compensated.
+- `LeaseChannel::fire` takes the sender and the event and returns whether
+  the reaper will see it; the two `&mut` counter out-params are gone (the
+  counters live on the sender now). The reported break:
+  `LeaseChannel::fire`.
+- `LeaseChannel::pair` returns a `LeaseSender` and a `LeaseReceiver` (not a
+  raw `SyncSender` / `std::sync::mpsc::Receiver`): the mailbox is ours, so
+  it can carry wakers. `AsyncLease::new` takes a `LeaseSender`.
+
+### Added
+
+- `SnubberNodeBuilder::lease_sink` binds a bounded reaper mailbox to the
+  node. From then on every non-commit settle of a `TrackedGuard` fires one
+  `LeaseEvent`: `Some(ImplicitDrop)` for an early return / `?` / panic
+  unwind, `Some(Timeout)` for the watchdog, `None` for a planned abort.
+- `TrackedGuard::set_context` attaches the business correlation key AFTER the
+  admission (the id often only exists once step 1 of the flow has run), and
+  `TrackedGuard::checkpoint_ctx` sets stage, label and key in one call.
+- `LeaseSender`: the cheap cloneable handle to a bounded mailbox (one `Arc`
+  plus two counters) -- no `Arc<dyn Fn>` closure is built per request and the
+  guard grows by zero bytes. `LeaseSend` is the send verdict (`Sent` /
+  `Full` / `Disconnected`).
+- `LeaseReceiver`: the receiving half of the SAME mailbox, and it is OURS --
+  it carries `core::task::Waker`s, so a reaper can WAIT for a death without a
+  spin, without a sleep and without a foreign runtime. `try_recv()` never
+  blocks, `recv()` blocks the CALLING thread, and `recv_async()` is a plain
+  `std` future that PARKS the task: zero CPU while it waits, woken by the
+  sender, cancel-safe (a dropped wait retires its waker), and the channel
+  ENDS when the last sender is gone.
+
+### Fixed
+
+- A full reaper mailbox is no longer a SILENT loss: the node books
+  `BufferOverflow` for it, so a missing compensation shows up in the node's
+  telemetry instead of vanishing quietly.
+- `AsyncLease::drop` counts the `Full` / `Disconnected` legs instead of
+  discarding them.
+- A derived `Clone` on the sender closed the mailbox UNDER the clone: a
+  derived `Clone` never runs the constructor, so the live-sender counter
+  did not count the clone and the first `drop` closed the channel. `Clone`
+  is hand-written now, and the test pins it.
 
 ### Tests
 
@@ -27,8 +91,20 @@ current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **718 passed / 0 failed / 7 ignored** (83 unit + 593
-  integration in 80 files + 42 doc-tests). The count is the TESTS, not the
+- The suite is now **740 passed / 0 failed / 7 ignored** (83 unit + 613
+  integration in 82 files + 44 doc-tests).
+- The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
+  parks on a waker, the sender wakes it, a DROPPED wait retires its waker
+  (cancel-safe), one event goes to exactly one waiter, and the channel ends
+  when the last sender is gone. `tests/lock_hierarchy.rs` grew a source gate
+  for the lease event: every `self.emit_lease(` site must come AFTER the
+  `drop(inner)` of the settle path -- the event leaves the node the same way
+  a wake does (the gate was mutation-tested: it fires when the order flips).
+- The new `tests/lease_binding.rs` (10 tests) pins the guard->lease contract: the
+  stage and the business key ride every NON-COMMIT exit (implicit drop, planned
+  abort, watchdog timeout, panic unwind), `commit()` is SILENT, and a full
+  reaper mailbox is booked in the node as `BufferOverflow` instead of
+  vanishing. The count is the TESTS, not the
   `test result:` LINES: a captured run can repeat a suite's summary line, and
   the raw sum over-counts by 26 on this tree.
 - Four new bench rows for the paths 0.8.0 introduced and left unmeasured: the

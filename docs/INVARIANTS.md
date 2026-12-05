@@ -926,6 +926,62 @@ decision are ONE atomic step on that word, and the settle reaches the mutex
 only through the transfer flag).
 
 
+### Invariant 31: The reaper learns the death from the guard, and a lost event is never silent
+
+The guard owns the stage and the business context, and it fires the lease
+event ITSELF on every NON-COMMIT exit. There is no second object that
+mirrors the stage, so there is no second truth to drift: an early
+`return`, a `?`, a panic unwind, a planned abort and a watchdog timeout
+all reach the reaper with the stage the transaction actually reached.
+
+- `commit()` is SILENT: a successful transaction needs no compensation.
+- The event carries the FAULT the node booked (`Some(ImplicitDrop)`,
+  `Some(Timeout)`) or `None` for a planned abort, which books no fault
+  kind -- only the `explicit_aborts` column -- yet still needs
+  compensating.
+- The send happens AFTER the settle and with NO lock held: the books are
+  consistent, the slot is home, and only then does the business side hear
+  about the death.
+- A FULL mailbox is NOT a silent loss: the node books `BufferOverflow`
+  (operational: no breaker trip, no rollback), so the missing compensation
+  is visible in the node's telemetry. The sender counts the loss too.
+- The sink is a `LeaseSender` (one `Arc` plus two counters), never an
+  `Arc<dyn Fn>` closure: no allocation per request, and the guard grows
+  by 8 bytes -- the `context: u64` -- and by zero for the sink itself.
+
+Verification: `tests/lease_binding.rs` (the stage and the context ride
+every non-commit exit, `commit()` is silent, and a full mailbox is booked
+as `BufferOverflow`) and the lab `experiments/tokio-select` (the reaper
+sees the stage without the author mirroring it, sees it on the planned
+abort too, and the overflow lands in the node's books).
+
+### Invariant 32: The reaper parks on a WAKER, never on a clock
+
+A reaper that waits for a death must not burn CPU and must not guess.
+
+- `LeaseReceiver::recv_async()` parks the TASK on a `core::task::Waker`:
+  the sender wakes it, the executor re-polls it, and while it waits it
+  burns ZERO CPU -- no spin, no `sleep`, no poll interval, no
+  `spawn_blocking`, no `tokio::sync::mpsc`.
+- The waker is cloned BEFORE the mailbox lock (cloning runs foreign
+  vtable code) and the retired waker is dropped AFTER the lock (dropping
+  one runs executor code): no executor code ever runs under the mailbox
+  lock.
+- The removal is IDENTITY-MATCHED through an `Arc<AtomicBool>`: a wait
+  dropped mid-flight (the timeout branch of a `select!`) retires exactly
+  its own entry, so a later event never wakes a dead task and never
+  erases a sibling's waker.
+- The mailbox is BOUNDED: its ceiling is the queue length, and an
+  overflow is counted (`dropped_full()` / `dropped_gone()`) and booked in
+  the node as `BufferOverflow`.
+- The channel ENDS when the last sender is gone: the reaper's wait
+  resolves with `None` instead of parking forever.
+
+Verification: `tests/lease_receiver.rs` (the task parks, the sender wakes
+it, a dropped wait retires its waker, the channel ends) and the lab
+`experiments/tokio-select` (the Tokio reaper polled the mailbox THREE
+times for one death and ended on its own).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

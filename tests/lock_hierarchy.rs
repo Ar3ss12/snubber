@@ -301,3 +301,52 @@ fn only_the_handoff_and_the_eviction_arm_may_pop_a_waiter() {
         "the handoff helper must pop exactly ONE waiter (the next in line)"
     );
 }
+
+/// Open-call audit, second shape: the LEASE event leaves the node the
+/// same way a wake does -- AFTER the lock is released.
+///
+/// The settle paths send the reaper event from `emit_lease`, and a full
+/// mailbox makes `emit_lease` report `BufferOverflow` back into the node.
+/// If either ran while `Mutex<NodeInner>` was still live, the node would
+/// do FOREIGN work (a mailbox push, a policy command) under its own lock.
+/// The runtime proof is a deadlock, not an assertion, so the shape is
+/// pinned statically: every `self.emit_lease(` site must be preceded by a
+/// `drop(inner)` in the same function.
+#[test]
+fn the_lease_event_leaves_the_node_after_the_lock() {
+    let node = src("src/node.rs");
+    let lines: Vec<&str> = node.lines().collect();
+
+    let mut starts: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("pub(crate) fn ") {
+            starts.push(idx);
+        }
+    }
+    starts.push(lines.len());
+
+    let mut audited = 0usize;
+    for window in starts.windows(2) {
+        let (from, to) = (window[0], window[1]);
+        // The CALL site only: the definition is `fn emit_lease(&self, ..)`.
+        let Some(at) = (from..to).find(|&i| lines[i].contains("self.emit_lease(")) else {
+            continue;
+        };
+        audited += 1;
+        assert!(
+            (from..at).any(|i| lines[i].contains("drop(inner)")),
+            "open-call audit: the lease event leaves the node at node.rs:{} \\
+             while the node lock is still held -- the settle must release \\
+             `drop(inner)` BEFORE it sends the event (the same law the wake \\
+             audit pins for `waker.wake()`)",
+            at + 1
+        );
+    }
+    assert!(
+        audited >= 3,
+        "audit found {audited} lease-emission sites, expected at least 3 \\
+         (implicit drop, planned abort, watchdog timeout) -- the audit ran on \\
+         an empty split"
+    );
+}

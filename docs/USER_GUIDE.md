@@ -294,7 +294,8 @@ let guard = node.enter(1, 1, || laser_off())?.with_cpu_sampler_shared(Arc::new(s
 
 `with_cpu_sampler_shared` is the only sampler path that allocates (the
 `Arc` you pass is the allocation); the guard stores one fat pointer and
-`TrackedGuard<fn()>` stays 320 B. The closure is typed
+`TrackedGuard<fn()>` stays 328 B (320 B plus the 8-byte business context
+the lease event carries). The closure is typed
 `dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe`, so the
 guard keeps the auto traits it had before 0.7.0 (a bare `dyn Fn` would
 strip them). When both samplers are attached, the shared one wins.
@@ -1103,6 +1104,73 @@ When guards drop during task completion or cancellation, cleanups can be dispatc
 let (tx, rx) = LeaseChannel::pair(256);
 // Non-blocking try_send; channel overflow is recorded as FaultKind::BufferOverflow
 ```
+
+**The guard can drive the reaper itself.** Bind the mailbox to the node and
+every NON-COMMIT settle of a typed guard fires ONE `LeaseEvent`: the stage
+reached, the business key, and the fault kind the node booked. `commit()` is
+silent -- a successful transaction needs no compensation.
+
+```rust
+let (tx, rx) = LeaseChannel::pair(256);
+let node = SnubberNode::builder("orders").lease_sink(tx).build();
+
+let mut guard = node.enter_auto(|| refund())?;
+guard.checkpoint(2, "gateway_charged");
+guard.set_context(order_id);   // the business key, set AFTER the admission
+// ... step 3 fails -> guard.abort("db_error") ...
+```
+
+The reaper sees `stage = 2` and `context = order_id` -- it knows WHICH order
+to compensate, and it needs no external map from task id to business object.
+
+| Exit | `LeaseEvent.kind` | What the reaper does |
+|---|---|---|
+| `commit()` | (nothing flies) | nothing to compensate |
+| implicit drop (`return`, `?`, panic unwind) | `Some(ImplicitDrop)` | undo up to `stage` |
+| `abort(reason)` | `None` -- a planned abort books no fault kind | undo up to `stage` |
+| `check_timeout()` -> `Err` | `Some(Timeout)` | undo up to `stage` |
+
+The stage lives in the guard, so the caller never mirrors it into a second
+object. `checkpoint_ctx(stage, label, context)` sets stage, label and key in
+one call.
+
+A FULL mailbox is never a silent loss: the node books `BufferOverflow` for
+it, so a missing compensation shows up in the node's telemetry. The sender
+counts the losses too (`dropped_full()` / `dropped_gone()`).
+
+`AsyncLease` is the standalone twin: no node, the same bounded mailbox, the
+same `LeaseEvent`. Its `Drop` counts the overflow legs instead of discarding
+them.
+
+**The receiving half is OURS too.** `LeaseReceiver` is not a
+`std::sync::mpsc::Receiver`: it carries `core::task::Waker`s, so a reaper
+can WAIT for a death without a spin, without a sleep and without a foreign
+runtime:
+
+| Read | Cost | Use it |
+|---|---|---|
+| `try_recv()` | never blocks | a poll loop, a drain pass |
+| `recv()` | BLOCKS the calling THREAD | a plain thread |
+| `recv_async().await` | parks the TASK, 0% CPU | an async reaper (Tokio, any) |
+
+```rust
+// The reaper: a plain `std` future, polled by Tokio -- no `spawn_blocking`,
+// no `tokio::sync::mpsc`, no sleep, no spin.
+let reaper = tokio::spawn(async move {
+    while let Some(ev) = rx.recv_async().await {
+        gateway.refund(ev.context, ev.stage).await;   // WHAT and HOW FAR
+    }
+});
+```
+
+The future is CANCEL-SAFE: a wait dropped mid-flight (the timeout branch of
+a `select!`) retires its waker, so a later event never wakes a dead task.
+The channel ENDS when the last sender is gone -- the reaper loop finishes
+on its own.
+
+The mailbox is BOUNDED: the ceiling is the queue length, an overflow is
+counted (`dropped_full()` / `dropped_gone()`), and the node books
+`BufferOverflow` for the events that could not land.
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:
