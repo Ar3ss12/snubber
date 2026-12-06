@@ -1459,6 +1459,22 @@ by accident.
 These counters are the node's OWN columns: they are NOT in the `stats()`
 snapshot (a fixed wire frame). Read them through the accessors.
 
+**When the backlog grows.** A `pending()` that only grows is a STUCK
+reaper -- and the slots those deliveries hold stay held, so the barrier
+never opens. Two moves, both cheap:
+
+* run K reapers on K CLONED receivers: the receiver is `Clone`, and one
+  event goes to exactly one waiter (the mailbox hands it to a single
+  poller), so the reapers really do work in parallel;
+* keep ONE spare clone of the receiver. A reaper that dies does NOT drop
+  the queued deliveries -- the queue lives in the shared mailbox, and the
+  channel closes only when the LAST sender is gone (the node holds one).
+  The spare clone simply takes over the queue.
+
+(That is the opposite of the intuition: a dead reaper does not release
+the slots, it LEAVES them held. The stuck state is visible now -- that is
+what `pending()` is for.)
+
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:
 ```rust
