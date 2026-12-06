@@ -1283,9 +1283,17 @@ async teardown, hand it over:
 let (rtx, mut rrx) = ResourceChannel::pair_bound::<TcpStream>(64, &node);
 let reaper = tokio::spawn(async move {
     while let Some(mut hand) = rrx.recv_async().await {
-        let _ = hand.value_mut().shutdown().await;  // the async teardown, on a LIVE stack
-        let _ = hand.settle_teardown();               // <- "the teardown is DONE": the node can prove it
-    }   // <- the handover dies here: the node's gauge falls
+        // The teardown runs IN PLACE -- and it may FAIL.
+        let closed = hand.value_mut().shutdown().await.is_ok();
+        if closed {
+            // ONLY on Ok: the node can now PROVE the teardown ended.
+            let _ = hand.settle_teardown();
+        }
+        // On Err the handover dies WITHOUT the acknowledgement: the node
+        // books an UNFINISHED teardown -- the resource may be half
+        // closed, and the crate says so instead of assuming.
+    }
+});
 
 // inside the transaction:
 let armed = AsyncResource::new(stream, rtx.clone());
@@ -1416,11 +1424,17 @@ enum MyResource {
 let (rtx, mut rrx) = ResourceChannel::pair::<MyResource>(64);
 let reaper = tokio::spawn(async move {
     while let Some(mut hand) = rrx.recv_async().await {
-        match hand.value_mut() {
-            MyResource::Tcp(s) => { let _ = s.shutdown().await; }
-            MyResource::Outbox(o) => o.flush().await,
+        let closed = match hand.value_mut() {
+            MyResource::Tcp(s) => s.shutdown().await.is_ok(),
+            MyResource::Outbox(o) => o.flush().await.is_ok(),
+        };
+        if closed {
+            // ONLY on Ok: the node can PROVE the teardown ended.
+            let _ = hand.settle_teardown();
         }
-    }   // <- the handover dies here: the teardown is over
+        // On Err the handover dies WITHOUT the acknowledgement: the node
+        // books an unfinished teardown -- the resource may be half closed.
+    }
 });
 ```
 
@@ -1521,6 +1535,21 @@ never opens. Two moves, both cheap:
 (That is the opposite of the intuition: a dead reaper does not release
 the slots, it LEAVES them held. The stuck state is visible now -- that is
 what `pending()` is for.)
+
+**The price of `wake_all`.** The mailbox wakes ALL the waiters on every
+send. That is exactly what makes a lost wakeup impossible -- no waiter
+can be asleep while an event waits -- and the price is a thundering
+herd: with K cloned reapers every event wakes K waiters, ONE wins it
+and the others go back to sleep. For a handful of reapers that is cheap.
+Do NOT scale one mailbox to dozens of threads: the wake storm, not the
+queue, is the limit.
+
+**One machine, two payloads.** The RESOURCE channel is the SAME mailbox
+(`one generic implementation, two payload types`), so it obeys the same
+waker law: one resource goes to exactly one waiter, a cancelled wait
+neither strands the resource nor steals it from the waiter that is
+left, and the wake-all price above is the same. The resource side has
+its own cancel-safety tests (`tests/resource_reaper.rs`).
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:

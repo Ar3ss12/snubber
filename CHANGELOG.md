@@ -182,9 +182,9 @@ FaultRecord.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **790 passed / 0 failed / 7 ignored** (83 unit + 659
+- The suite is now **793 passed / 0 failed / 7 ignored** (83 unit + 662
   integration in 87 files + 48 doc-tests).
-- The new `tests/visibility.rs` (9 tests) pins the VISIBILITY law: the
+- The new `tests/visibility.rs` (15 tests) pins the VISIBILITY law: the
   sender sees the reaper backlog, an acknowledged delivery is booked as
   compensated and a dropped one as uncompensated (the crate says what it
   could not prove), a delivery lost to a full mailbox is uncompensated AND
@@ -260,10 +260,26 @@ FaultRecord.context
   it runs before the error reaches the caller, the sync body is disarmed, the
   event flies only for a cancelled scope, the slot is held until the
   compensation ends, and a failed compensation carries both errors. The new
-  `tests/resource_reaper.rs` (6 tests) pins the typed hand-off: the resource
+  `tests/resource_reaper.rs` (8 tests) pins the typed hand-off: the resource
   reaches the reaper, a committed one never does, a full mailbox counts the
   loss, the channel ends, and a cancelled scope hands the resource over
   while the lease event names the dead transaction.
+
+- The node BOARD is not blind: `NodeSet::find_all_anomalies` runs the NODE-level
+  scan (the same one the single-node gate runs), so the aggregated monitoring
+  over a batch of shards sees `Uncompensated` and `UnfinishedTeardown` too.
+  The cold scan over the wire frame stays blind to them by design -- the
+  snapshot is a fixed frame. A new test pins the parity.
+- The new `tests/lease_wakers.rs` (4 tests) pins the WAKER law under `Clone`:
+  the mailbox wakes ALL the waiters, exactly ONE takes the event, the losers
+  keep waiting, and a CANCELLED wait neither strands the event nor steals it
+  from the waiter that is left. The RESOURCE channel is the SAME mailbox (one
+  generic implementation, two payload types), so `tests/resource_reaper.rs`
+  grew the two matching tests: one resource goes to exactly one of K waiters,
+  and a cancelled wait does not strand the resource. The price of `wake_all` is
+  a thundering herd -- with K cloned reapers every event wakes K waiters and
+  ONE wins it -- so one mailbox is fine for a handful of reapers and must NOT
+  be scaled to dozens of threads.
 
 ## 0.8.0 — 2026-12-05
 

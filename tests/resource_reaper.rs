@@ -131,6 +131,63 @@ fn the_receiver_parks_and_is_woken_by_the_sender() {
 }
 
 #[test]
+fn one_resource_goes_to_exactly_one_of_k_waiters() {
+    let (tx, rx) = ResourceChannel::pair::<u32>(4);
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let mut fut = Box::pin(rx.recv_async());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "the waiter parks on a waker: zero CPU while it waits"
+        );
+        waiters.push(fut);
+    }
+
+    assert_eq!(tx.send(99), ResourceSend::Sent);
+
+    // The mailbox wakes ALL the waiters and hands the resource to
+    // exactly ONE of them -- the same machine as the lease channel.
+    let mut taken = 0;
+    for fut in &mut waiters {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(Some(hand)) = fut.as_mut().poll(&mut cx) {
+            assert_eq!(*hand.value(), 99);
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, 1, "ONE resource, ONE owner");
+}
+
+#[test]
+fn a_cancelled_wait_does_not_strand_the_resource() {
+    let (tx, rx) = ResourceChannel::pair::<u32>(4);
+    let rx2 = rx.clone();
+
+    // A waiter parks and is then CANCELLED (a select! branch lost).
+    {
+        let mut fut = Box::pin(rx.recv_async());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+    }
+
+    // The resource arrives with NO waiter registered: it must stay in the
+    // queue, not vanish with the cancelled wait.
+    assert_eq!(tx.send(7), ResourceSend::Sent);
+
+    let mut fut = Box::pin(rx2.recv_async());
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Some(hand)) => assert_eq!(*hand.value(), 7),
+        other => panic!("the resource was stranded by the cancelled wait: {other:?}"),
+    }
+}
+
+#[test]
 fn a_cancelled_scope_hands_the_resource_over_and_tells_the_reaper() {
     let died = Arc::new(AtomicBool::new(false));
     let (rtx, rrx) = ResourceChannel::pair::<DropSpy>(4);

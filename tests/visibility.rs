@@ -12,7 +12,7 @@
 
 use snubber::{
     find_anomalies_for_node, find_anomalies_for_snapshot, write_triage_node, AnomalyKind,
-    AnomalyPolicy, AsyncResource, FaultKind, LeaseChannel, ResourceChannel, ResourceSend,
+    AnomalyPolicy, AsyncResource, FaultKind, LeaseChannel, NodeSet, ResourceChannel, ResourceSend,
     SnubberNode,
 };
 
@@ -267,6 +267,25 @@ fn the_node_gate_sees_what_the_wire_frame_cannot_carry() {
     assert!(
         hits.iter().any(|h| h.kind == AnomalyKind::Uncompensated),
         "the node gate sees the broken compensation: {hits:?}"
+    );
+}
+
+#[test]
+fn the_node_board_sees_what_a_single_node_gate_sees() {
+    let (node, _tx, rx) = node_with_lease(8, 8);
+    let guard = node.enter_auto(|| {}).expect("admit");
+    let _event = guard.abort("planned");
+    let delivery = rx.try_recv().expect("the reaper took the notice");
+    drop(delivery); // nobody proved the compensation
+
+    // The AGGREGATED monitoring over a batch of shards must not be
+    // blind: the board runs the node-level scan, not the cold one.
+    let mut board = NodeSet::new();
+    board.register(&node);
+    let hits = board.find_all_anomalies(&AnomalyPolicy::default());
+    assert!(
+        hits.iter().any(|h| h.kind == AnomalyKind::Uncompensated),
+        "the board sees the broken compensation: {hits:?}"
     );
 }
 
