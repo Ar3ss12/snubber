@@ -1168,6 +1168,37 @@ pending teardown, the barrier waits for the resource side, a lost
 hand-off is booked in the node, a dead reaper is booked as a
 disconnected channel, and a plain channel stays invisible).
 
+### Invariant 39: what the node cannot SEE, the node says so
+
+The snapshot is a FIXED wire frame: the counters that live in the node's
+mirror (an unacknowledged compensation, an unfinished teardown) cannot ride
+in it. So the cold scan (`find_anomalies_for_snapshot`) reads clean on a
+node whose compensation broke -- and a gate that reads clean is a gate
+that does not gate.
+
+- The NODE-level scan (`find_anomalies_for_node`) runs the snapshot
+  verdict PLUS the node's own columns, and `assert_no_anomalies!` uses
+  it. The CI gate now sees a broken compensation.
+- Two new verdicts: `Uncompensated` (a delivery whose compensation
+  nobody proved) and `UnfinishedTeardown` (a teardown nobody proved
+  finished). Both ignore `min_sample`: ONE broken compensation is a
+  verdict, not a statistic.
+- The triage card for a LIVE node (`write_triage_node`) adds a `live`
+  line with the four columns, and its verdict is `CRIT` when the
+  protection broke -- the fixed-frame card (`write_triage`) keeps its
+  old shape for the shipped artifact.
+- The RESOURCE side has the SAME acknowledgement as the lease side:
+  `ResourceHandover::settle_teardown()` says "the teardown ran to the
+  end". Without it the node books `unfinished_teardowns()`: a reaper
+  that died inside the teardown and a reaper that forgot to acknowledge
+  look the same to the crate, and the resource may be HALF closed.
+- The crate does not assume the best: a number it cannot prove is booked
+  as NOT PROVEN and said so.
+
+Verification: `tests/visibility.rs` (the wire frame cannot see it, the
+node gate can, the triage card says CRIT, an acknowledged teardown is
+booked as finished and an unacknowledged one as unfinished).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

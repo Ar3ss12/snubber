@@ -84,6 +84,13 @@ pub enum ResourceSend {
 #[must_use = "the token reports the end of the teardown -- keep it alive until the teardown is done"]
 pub struct TeardownToken {
     ledger: Option<Arc<NodeLedger>>,
+    /// The reaper ACKNOWLEDGED the teardown: it ran to the end.
+    ///
+    /// Without this flag the crate cannot prove the teardown finished,
+    /// and it books the resource as an UNFINISHED teardown -- the same
+    /// law as the lease side, where an unacknowledged delivery is
+    /// booked as uncompensated.
+    finished: bool,
 }
 
 impl TeardownToken {
@@ -109,8 +116,17 @@ impl Drop for TeardownToken {
         // The teardown is over (or was never needed): the node's gauge
         // falls. Saturating inside the ledger: the increment always
         // precedes this subtraction.
-        if let Some(ledger) = self.ledger.take() {
+        let Some(ledger) = self.ledger.take() else {
+            return;
+        };
+        if self.finished {
+            // The reaper PROVED the teardown ran to the end.
             ledger.teardown_finished();
+        } else {
+            // Nobody proved it: the reaper may have died mid-teardown,
+            // or it forgot to acknowledge. The crate does not assume
+            // the best -- the resource may be HALF closed.
+            ledger.teardown_unfinished();
         }
     }
 }
@@ -147,6 +163,27 @@ impl<T> ResourceHandover<T> {
     /// The resource, mutably -- the in-place teardown.
     pub fn value_mut(&mut self) -> &mut T {
         &mut self.value
+    }
+
+    /// The teardown is DONE: the node books it as finished.
+    ///
+    /// The reaper calls this AFTER the async teardown returned. Without
+    /// it the node books the teardown as NOT PROVEN -- the same law as
+    /// the lease side, where an unacknowledged delivery is booked as
+    /// uncompensated: a reaper that panicked mid-teardown and a reaper
+    /// that forgot to acknowledge look the same to the crate, and the
+    /// resource may be HALF closed.
+    ///
+    /// The handover is consumed: the gauge falls as the token dies, and
+    /// the resource comes back to the caller.
+    #[must_use = "the teardown must be proven -- acknowledge it after the teardown"]
+    pub fn settle_teardown(self) -> T {
+        let ResourceHandover { value, mut token } = self;
+        token.finished = true;
+        // The token dies HERE: the gauge falls, and the node books the
+        // teardown as finished.
+        drop(token);
+        value
     }
 
     /// Take the resource and the token apart.
@@ -227,7 +264,10 @@ impl<T> ResourceSender<T> {
         }
         let payload = ResourceHandover {
             value: resource,
-            token: TeardownToken { ledger },
+            token: TeardownToken {
+                ledger,
+                finished: false,
+            },
         };
         let (verdict, returned) = self.inner.send(payload);
         // The undelivered resource is dropped HERE, outside the mailbox
@@ -428,6 +468,23 @@ impl ResourceChannel {
 /// `AsyncResource` is node-independent: it knows nothing about
 /// transactions, slots or breakers. It is the RESOURCE half of a flow
 /// whose TRANSACTION half is a `TrackedGuard`.
+///
+/// # The ORDER: the hand-off happens when the frame dies
+///
+/// The hand-off happens at `Drop` -- that is, when the OWNING frame
+/// dies. Inside an async scope that means: when the work COMPLETES.
+/// On the honest-`Err` path of `scoped_async` the order is therefore:
+///
+/// 1. the work returns `Err`, its frame dies, and the resource is handed
+///    to the background reaper;
+/// 2. the in-place compensation runs.
+///
+/// So the compensation and the background reaper must NEVER own the same
+/// resource. If the compensation has to close it, take it back on the
+/// error path (`into_inner()`) and close it there -- then it never
+/// reaches the reaper. The crate cannot defer the hand-off for you: the
+/// frame's cleanup is the user's own code, and the crate does not reach
+/// into it.
 #[must_use = "an AsyncResource hands its resource to the reaper on drop -- commit() to keep it"]
 pub struct AsyncResource<T> {
     /// The resource, until it is committed or handed over.

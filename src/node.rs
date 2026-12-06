@@ -2715,6 +2715,13 @@ struct ResourceMirror {
     /// Hand-offs that could not be delivered (the mailbox was full, or
     /// the reaper is gone): the resource died on the spot, counted.
     lost: AtomicU64,
+    /// Teardowns that were NOT proven finished: the reaper died mid
+    /// teardown, or it never acknowledged the teardown.
+    ///
+    /// The crate cannot tell those two apart -- and it does not assume
+    /// the best: a resource whose teardown was cut short may be HALF
+    /// closed, exactly like a half-compensated transaction.
+    unfinished: AtomicU64,
 }
 
 impl ResourceMirror {
@@ -2722,6 +2729,7 @@ impl ResourceMirror {
         Self {
             pending_teardowns: AtomicU64::new(0),
             lost: AtomicU64::new(0),
+            unfinished: AtomicU64::new(0),
         }
     }
 }
@@ -2784,6 +2792,9 @@ impl NodeLedger {
     }
 
     /// The teardown ended (or was never needed): the gauge falls.
+    ///
+    /// The teardown was PROVEN (the reaper acknowledged it), so nothing
+    /// is booked as unfinished.
     pub(crate) fn teardown_finished(&self) {
         // Saturating: the gauge never goes below zero (the increment
         // always precedes the subtraction). The compare-exchange is the
@@ -2804,6 +2815,18 @@ impl NodeLedger {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// The teardown was NOT proven finished: the gauge falls and the
+    /// node books an unfinished teardown.
+    ///
+    /// The reaper died mid-teardown (a panic, a cancellation) or it never
+    /// acknowledged the teardown: the crate cannot tell the two apart,
+    /// and it does not assume the best -- the resource may be HALF
+    /// closed.
+    pub(crate) fn teardown_unfinished(&self) {
+        self.teardown_finished();
+        self.resource.unfinished.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A resource hand-off was LOST: the mailbox was full, or the reaper
@@ -3607,6 +3630,20 @@ impl SnubberNode {
     #[must_use]
     pub fn resource_handovers_lost(&self) -> u64 {
         self.inner.resource.lost.load(Ordering::Relaxed)
+    }
+
+    /// Resource teardowns that were NOT proven finished.
+    ///
+    /// The reaper died mid-teardown (a panic, a cancellation), or it
+    /// never acknowledged the teardown. The crate cannot tell the two
+    /// apart, and it does not assume the best: the resource may be HALF
+    /// closed, exactly like a half-compensated transaction.
+    ///
+    /// A hand-off the mailbox could not take counts here too: the
+    /// resource died on the spot and its teardown will never run.
+    #[must_use]
+    pub fn unfinished_teardowns(&self) -> u64 {
+        self.inner.resource.unfinished.load(Ordering::Relaxed)
     }
 
     /// The SHUTDOWN BARRIER, in its strict form.
@@ -4573,6 +4610,13 @@ impl SnubberNode {
     /// compensation leaves the reaper to compensate too (the crate's
     /// rollback contract demands idempotency -- a refund that runs twice
     /// is a double spend).
+    ///
+    /// A RESOURCE armed inside the work is handed over when the work's
+    /// frame dies -- that is, BEFORE this compensation runs. The
+    /// compensation must therefore never own that resource too: take it
+    /// back on the error path (`AsyncResource::into_inner()`) if it has
+    /// to close it. Two owners for one resource is the one thing the
+    /// crate refuses.
     ///
     /// The deadline is cooperative, so it cannot be checked while the
     /// compensation is awaited: bound the compensation itself (your own

@@ -6,9 +6,10 @@
 //! stands: two owners for one failure would mean two refunds for one dead
 //! transaction.
 
-use snubber::{FaultKind, LeaseChannel, SnubberError, SnubberNode};
+use snubber::{AsyncResource, FaultKind, LeaseChannel, ResourceChannel, SnubberError, SnubberNode};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 /// Minimal executor: poll until the future is ready.
@@ -57,6 +58,76 @@ fn noop_waker() -> Waker {
     fn drop(_: *const ()) {}
     static VT: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
     unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) }
+}
+
+#[test]
+fn the_resource_is_handed_over_before_the_inline_compensation() {
+    let (rtx, rrx) = ResourceChannel::pair::<u32>(8);
+    let rrx = Arc::new(rrx);
+    let node = SnubberNode::builder("scoped_async/order").build();
+    let handed_over = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&handed_over);
+    let seen = Arc::clone(&rrx);
+    let compensate = move || {
+        let flag = Arc::clone(&flag);
+        let seen = Arc::clone(&seen);
+        async move {
+            // The compensation runs IN PLACE: the resource must still be
+            // owned by the work's frame. The background reaper and the
+            // in-place compensation must never own the same resource at
+            // the same time -- two owners for one failure is the one
+            // thing the crate refuses.
+            if !seen.is_empty() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    };
+
+    let work = async {
+        let _armed = AsyncResource::new(7u32, rtx);
+        Err::<u32, &'static str>("boom")
+    };
+
+    let res: Result<u32, SnubberError<&'static str>> =
+        block_on(node.scoped_async(compensate, work));
+    assert!(res.is_err(), "the honest Err is propagated");
+    assert!(
+        handed_over.load(Ordering::SeqCst),
+        "DOCUMENTED ORDER: the work's frame dies when the work completes, so the \
+         hand-off happens BEFORE the inline compensation runs"
+    );
+    assert_eq!(
+        rrx.len(),
+        1,
+        "the resource is in the background channel: the compensation must NOT \
+         own it too -- take it back on the error path if it must"
+    );
+}
+
+#[test]
+fn a_resource_taken_back_on_the_error_path_never_reaches_the_reaper() {
+    let (rtx, rrx) = ResourceChannel::pair::<u32>(8);
+    let node = SnubberNode::builder("scoped_async/taken_back").build();
+    let compensate = || async { Ok::<(), &'static str>(()) };
+
+    let work = async {
+        // The compensation owns the resource: take it back BEFORE the
+        // error travels. It never reaches the background reaper, so two
+        // owners can never touch it.
+        let armed = AsyncResource::new(7u32, rtx);
+        let _taken = armed.into_inner();
+        Err::<u32, &'static str>("boom")
+    };
+
+    let res: Result<u32, SnubberError<&'static str>> =
+        block_on(node.scoped_async(compensate, work));
+    assert!(res.is_err(), "the honest Err is propagated");
+    assert_eq!(
+        rrx.len(),
+        0,
+        "the resource never reached the background channel"
+    );
 }
 
 #[test]

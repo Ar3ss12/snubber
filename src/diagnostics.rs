@@ -638,6 +638,20 @@ pub enum AnomalyKind {
     /// `queue_depth / queue_capacity > bottleneck_pct`: async waiters
     /// pile up faster than admission frees slots. `count` = depth.
     QueueSaturation,
+    /// A lease delivery whose compensation was never PROVEN: the reaper
+    /// took the delivery and gave up, or the mailbox was full. The
+    /// transaction may still be live in the world. `count` = deliveries.
+    ///
+    /// Node-level only: the snapshot is a fixed wire frame and cannot
+    /// carry this column.
+    Uncompensated,
+    /// A resource teardown whose end was never PROVEN: the reaper died
+    /// mid-teardown, or the hand-off was lost. The resource may be HALF
+    /// closed. `count` = teardowns.
+    ///
+    /// Node-level only: the snapshot is a fixed wire frame and cannot
+    /// carry this column.
+    UnfinishedTeardown,
 }
 
 impl AnomalyKind {
@@ -653,6 +667,8 @@ impl AnomalyKind {
             Self::PulseStall => "pulse_stall",
             Self::MemoryGrowth => "memory_growth",
             Self::QueueSaturation => "queue_saturation",
+            Self::Uncompensated => "uncompensated_delivery",
+            Self::UnfinishedTeardown => "unfinished_teardown",
         }
     }
 }
@@ -848,6 +864,61 @@ pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
             });
         }
     }
+}
+
+/// Cold anomaly scan over ONE LIVE node: the snapshot verdict PLUS
+/// the node's own columns the snapshot cannot carry.
+///
+/// The snapshot is a FIXED wire frame: the counters that live in the
+/// node's mirror (an unacknowledged compensation, an unfinished teardown)
+/// are invisible to the snapshot-based scan -- and a node whose
+/// compensation broke would read `OK` there. This is the NODE-level gate:
+/// `assert_no_anomalies!` uses it, and so does the node board.
+///
+/// The two mirror verdicts ignore `min_sample` (like a catastrophic
+/// fault): ONE unproven compensation is a verdict -- the crate does not
+/// wait for a sample before saying the protection did not hold.
+#[cfg(feature = "std")]
+pub fn scan_anomalies_for_node<F: FnMut(Anomaly)>(
+    label: &NodeLabel,
+    node: &SnubberNode,
+    policy: &AnomalyPolicy,
+    mut sink: F,
+) {
+    scan_anomalies_for_snapshot(label, &node.snapshot_v1(), policy, &mut sink);
+    // A compensation the reaper never PROVED: the transaction may still
+    // be live in the world.
+    let uncompensated = node.uncompensated_deliveries();
+    if uncompensated > 0 {
+        sink(Anomaly {
+            kind: AnomalyKind::Uncompensated,
+            node: *label,
+            pct: 100,
+            count: uncompensated,
+        });
+    }
+    // A teardown the reaper never PROVED: the resource may be HALF
+    // closed, exactly like a half-compensated transaction.
+    let unfinished = node.unfinished_teardowns();
+    if unfinished > 0 {
+        sink(Anomaly {
+            kind: AnomalyKind::UnfinishedTeardown,
+            node: *label,
+            pct: 100,
+            count: unfinished,
+        });
+    }
+}
+
+/// Cold anomaly scan over ONE LIVE node, collected into a `Vec`.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn find_anomalies_for_node(node: &SnubberNode, policy: &AnomalyPolicy) -> Vec<Anomaly> {
+    let mut out = Vec::new();
+    scan_anomalies_for_node(&node.name().label(), node, policy, |anomaly| {
+        out.push(anomaly)
+    });
+    out
 }
 
 /// Cold anomaly scan collected into a `Vec` (`alloc` convenience).
@@ -1156,6 +1227,51 @@ fn pressure_name(code: u8) -> &'static str {
 /// stack buffer or a log sink on a cold path. Percentages use `u128`
 /// and a `total == 0` guard.
 pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1) -> fmt::Result {
+    write_triage_core(w, node, snap, None)
+}
+
+/// The node's LIVE columns: the counters the fixed wire frame cannot
+/// carry.
+///
+/// They live in the node's own mirror (an unproven compensation, an
+/// unfinished teardown, the pending teardowns, the lost hand-offs): the
+/// snapshot is a FIXED frame, so a shipped artifact cannot show them --
+/// only a node that is still alive can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveColumns {
+    /// Deliveries whose compensation was never proven.
+    pub uncompensated_deliveries: u64,
+    /// Teardowns whose end was never proven.
+    pub unfinished_teardowns: u64,
+    /// Resources handed over whose teardown is still pending.
+    pub pending_teardowns: u64,
+    /// Resource hand-offs that could not be delivered.
+    pub resource_handovers_lost: u64,
+}
+
+/// Triage card for ONE LIVE node: the snapshot PLUS the live columns.
+///
+/// The verdict accounts for the live columns: an unproven compensation or
+/// an unfinished teardown is `CRIT` (the protection did not hold), not a
+/// `WARN`.
+#[cfg(feature = "std")]
+pub fn write_triage_node(w: &mut impl fmt::Write, node: &SnubberNode) -> fmt::Result {
+    let live = LiveColumns {
+        uncompensated_deliveries: node.uncompensated_deliveries(),
+        unfinished_teardowns: node.unfinished_teardowns(),
+        pending_teardowns: node.pending_teardowns(),
+        resource_handovers_lost: node.resource_handovers_lost(),
+    };
+    write_triage_core(w, &node.name().label(), &node.snapshot_v1(), Some(&live))
+}
+
+/// The card renderer: the snapshot verdict plus the optional live block.
+fn write_triage_core(
+    w: &mut impl fmt::Write,
+    node: &NodeLabel,
+    snap: &SnapshotV1,
+    live: Option<&LiveColumns>,
+) -> fmt::Result {
     let total = snap.admission_total();
     let commit_pct = if total == 0 {
         0
@@ -1167,7 +1283,10 @@ pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1
         .saturating_add(snap.shed_rate())
         .saturating_add(snap.shed_stale())
         .saturating_add(snap.shed_preempted());
-    let verdict = if snap.catastrophic_faults() > 0 {
+    // The live columns decide the verdict too: a broken compensation or
+    // an unfinished teardown is CRIT -- the protection did not hold.
+    let broken = live.is_some_and(|l| l.uncompensated_deliveries > 0 || l.unfinished_teardowns > 0);
+    let verdict = if snap.catastrophic_faults() > 0 || broken {
         "CRIT"
     } else if shed > 0
         || snap.pulse_stalls > 0
@@ -1225,6 +1344,16 @@ pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1
         snap.queue_capacity,
         percent_of(snap.queue_depth, snap.queue_capacity)
     )?;
+    if let Some(live) = live {
+        writeln!(
+            w,
+            "  live     uncompensated={} unfinished_teardowns={} pending_teardowns={} handovers_lost={}",
+            live.uncompensated_deliveries,
+            live.unfinished_teardowns,
+            live.pending_teardowns,
+            live.resource_handovers_lost
+        )?;
+    }
     match snap.tape.newest() {
         Some(last) => writeln!(
             w,
@@ -1353,7 +1482,10 @@ impl<'a> NodeSet<'a> {
     pub fn find_all_anomalies(&self, policy: &AnomalyPolicy) -> Vec<Anomaly> {
         let mut out = Vec::new();
         for (label, node) in &self.nodes {
-            out.extend(find_anomalies(label, &node.stats(), policy));
+            // The NODE-level scan: the snapshot verdict PLUS the node's
+            // own columns (an unproven compensation, an unfinished
+            // teardown) -- the fixed wire frame cannot carry them.
+            scan_anomalies_for_node(label, node, policy, |anomaly| out.push(anomaly));
         }
         out
     }
@@ -1432,12 +1564,14 @@ macro_rules! assert_no_anomalies {
         $crate::assert_no_anomalies!($node, &$crate::AnomalyPolicy::default())
     };
     ($node:expr, $policy:expr) => {{
-        let __stats = $node.stats();
-        let __name = $node.name();
-        // `Anomaly` is `Copy` and `core`-only: the label rides INLINE, so
-        // even a runtime-named node is visible in the verdict.
-        let __label = __name.label();
-        let __hits = $crate::find_anomalies(&__label, &__stats, $policy);
+        let __node = $node;
+        let __stats = __node.stats();
+        let __name = __node.name();
+        // The NODE-level scan: the snapshot verdict PLUS the node's own
+        // columns (an unproven compensation, an unfinished teardown). The
+        // fixed wire frame cannot carry them, and a node whose
+        // compensation broke must NOT read OK here.
+        let __hits = $crate::find_anomalies_for_node(__node, $policy);
         assert!(
             __hits.is_empty(),
             "protection anomalies on node {:?}: {:?} (stats: {:?})",

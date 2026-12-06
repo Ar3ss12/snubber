@@ -10,7 +10,11 @@
 //!   sender's counter, and a resource whose teardown was still running
 //!   was invisible to the shutdown barrier.
 
-use snubber::{AsyncResource, FaultKind, LeaseChannel, ResourceChannel, ResourceSend, SnubberNode};
+use snubber::{
+    find_anomalies_for_node, find_anomalies_for_snapshot, write_triage_node, AnomalyKind,
+    AnomalyPolicy, AsyncResource, FaultKind, LeaseChannel, ResourceChannel, ResourceSend,
+    SnubberNode,
+};
 
 /// A node with a bounded reaper mailbox.
 ///
@@ -193,6 +197,130 @@ fn a_dead_reaper_is_booked_as_a_disconnected_channel() {
         0,
         "the resource died on the spot: no teardown was owed"
     );
+}
+
+#[test]
+fn an_unacknowledged_teardown_is_booked_as_unfinished() {
+    let node = SnubberNode::builder("visibility/unfinished")
+        .max_in_flight(4)
+        .build();
+    let (rtx, rrx) = ResourceChannel::pair_bound::<u32>(4, &node);
+    {
+        let _armed = AsyncResource::new(1u32, rtx);
+    }
+    let hand = rrx.try_recv().expect("the reaper took the resource");
+    assert_eq!(node.pending_teardowns(), 1, "the teardown is owed");
+    // No acknowledgement: the crate cannot PROVE the teardown ran (the
+    // reaper may have died inside it).
+    drop(hand);
+    assert_eq!(node.pending_teardowns(), 0, "the resource is gone");
+    assert_eq!(
+        node.unfinished_teardowns(),
+        1,
+        "the crate says what it could not prove"
+    );
+}
+
+#[test]
+fn an_acknowledged_teardown_is_booked_as_finished() {
+    let node = SnubberNode::builder("visibility/finished")
+        .max_in_flight(4)
+        .build();
+    let (rtx, rrx) = ResourceChannel::pair_bound::<u32>(4, &node);
+    {
+        let _armed = AsyncResource::new(1u32, rtx);
+    }
+    let hand = rrx.try_recv().expect("the reaper took the resource");
+    let value = hand.settle_teardown();
+    assert_eq!(value, 1, "the resource comes back to the caller");
+    assert_eq!(node.pending_teardowns(), 0, "the gauge falls");
+    assert_eq!(
+        node.unfinished_teardowns(),
+        0,
+        "the teardown was PROVEN: nothing is booked"
+    );
+}
+
+#[test]
+fn the_node_gate_sees_what_the_wire_frame_cannot_carry() {
+    let (node, _tx, rx) = node_with_lease(8, 8);
+    let guard = node.enter_auto(|| {}).expect("admit");
+    // A PLANNED abort books no fault kind (the node counts only the
+    // explicit_aborts column), so the wire frame has nothing to say --
+    // this is the blind spot.
+    let _event = guard.abort("planned");
+    let delivery = rx.try_recv().expect("the reaper took the notice");
+    drop(delivery); // the reaper gave up: nobody proved the compensation
+    assert_eq!(node.uncompensated_deliveries(), 1);
+
+    // The snapshot is a FIXED wire frame: it cannot carry the column, so
+    // the cold scan reads clean.
+    let snap = node.snapshot_v1();
+    let cold = find_anomalies_for_snapshot(&node.name().label(), &snap, &AnomalyPolicy::default());
+    assert!(
+        cold.is_empty(),
+        "the wire frame cannot see it -- that is the blindness: {cold:?}"
+    );
+
+    // The NODE-level gate can.
+    let hits = find_anomalies_for_node(&node, &AnomalyPolicy::default());
+    assert!(
+        hits.iter().any(|h| h.kind == AnomalyKind::Uncompensated),
+        "the node gate sees the broken compensation: {hits:?}"
+    );
+}
+
+#[test]
+fn the_triage_card_says_crit_when_the_protection_broke() {
+    let (node, _tx, rx) = node_with_lease(8, 8);
+    let guard = node.enter_auto(|| {}).expect("admit");
+    // A planned abort: no catastrophic fault, so the ONLY thing that can
+    // turn this card CRIT is the live column.
+    let _event = guard.abort("planned");
+    let delivery = rx.try_recv().expect("the reaper took the notice");
+    drop(delivery);
+
+    let mut card = String::new();
+    write_triage_node(&mut card, &node).expect("fmt::Write");
+    assert!(
+        card.contains("verdict=CRIT"),
+        "the card must not read OK: {card}"
+    );
+    assert!(
+        card.contains("uncompensated=1"),
+        "the card names the broken compensation: {card}"
+    );
+}
+
+#[test]
+fn the_bulkhead_bounds_transactions_not_background_teardowns() {
+    let node = SnubberNode::builder("visibility/ceilings")
+        .max_in_flight(1)
+        .build();
+    let (rtx, _rrx) = ResourceChannel::pair_bound::<u32>(4, &node);
+    {
+        let _armed = AsyncResource::new(1u32, rtx);
+    }
+    // The resource is in the channel: its teardown is owed and the node
+    // knows it.
+    assert_eq!(node.pending_teardowns(), 1);
+    assert_eq!(node.in_flight(), 0, "no live transaction");
+
+    // TWO ceilings, and they are not the same one: the bulkhead bounds
+    // TRANSACTIONS (a slot is held until the compensation is done), and
+    // a resource whose teardown runs in the BACKGROUND reaper is a
+    // DIFFERENT clock -- the slot came home with the compensation, and
+    // the teardown may still be running. The barrier for that is
+    // is_quiescent(), not the bulkhead.
+    let guard = node
+        .enter_auto(|| {})
+        .expect("the bulkhead admits: it bounds transactions");
+    assert_eq!(node.in_flight(), 1);
+    assert!(
+        !node.is_quiescent(),
+        "but the shutdown barrier is still shut: a teardown is owed"
+    );
+    drop(guard);
 }
 
 #[test]

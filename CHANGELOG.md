@@ -126,6 +126,12 @@ FaultRecord.context
 
 ### Fixed
 
+- The CI gate could not see a BROKEN compensation. The new counters live
+  in the node's mirror, and the snapshot is a fixed wire frame: so
+  `SnapshotV1`, the cold anomaly scan and the triage card read OK on a
+  node whose reaper gave up. `assert_no_anomalies!` now runs the
+  NODE-level scan, which sees the node's own columns, and the triage
+  card of a live node says CRIT.
 - An INTERRUPTED in-place compensation is no longer silent. The scope can
   die UNDER the compensation (a `select!` kill above it, a timeout, a
   panic inside it): the interrupted attempt is not resumed, whatever it
@@ -176,8 +182,8 @@ FaultRecord.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **779 passed / 0 failed / 7 ignored** (83 unit + 648
-  integration in 86 files + 48 doc-tests).
+- The suite is now **790 passed / 0 failed / 7 ignored** (83 unit + 659
+  integration in 87 files + 48 doc-tests).
 - The new `tests/visibility.rs` (9 tests) pins the VISIBILITY law: the
   sender sees the reaper backlog, an acknowledged delivery is booked as
   compensated and a dropped one as uncompensated (the crate says what it
@@ -735,7 +741,25 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   channel.
 - `ResourceHandover<T>` and `TeardownToken`: the typed hand-off with the
   proof of the teardown's end. The token lives inside the handover, so
-  the end of the teardown cannot be reported early by accident. A failed frame now RESYNCHRONIZES: the scanner looks for the
+  the end of the teardown cannot be reported early by accident.
+- `ResourceHandover::settle_teardown()`: the RESOURCE side gets the same
+  acknowledgement as the lease side. The reaper says "the teardown ran to
+  the end"; without it the node books `unfinished_teardowns()` -- a
+  reaper that died inside the teardown and a reaper that forgot to
+  acknowledge look the same to the crate, and the resource may be HALF
+  closed.
+- `SnubberNode::unfinished_teardowns()`: teardowns nobody proved
+  finished.
+- `find_anomalies_for_node()` / `scan_anomalies_for_node()`: the
+  NODE-level anomaly scan -- the snapshot verdict PLUS the node's own
+  columns (an unproven compensation, an unfinished teardown). The
+  snapshot is a fixed wire frame and cannot carry them.
+- `write_triage_node()` and `LiveColumns`: the triage card of a LIVE
+  node, with the live columns in a `live` line. Its verdict is CRIT when
+  the protection broke -- the fixed-frame card keeps its old shape.
+- `AnomalyKind::Uncompensated` and `AnomalyKind::UnfinishedTeardown`:
+  the two new verdicts. Both ignore `min_sample` -- ONE broken
+  compensation is a verdict, not a statistic. A failed frame now RESYNCHRONIZES: the scanner looks for the
   next magic INSIDE the bytes it consumed, one byte after the false one,
   and recovers the frame behind it (a partial body is kept and completed
   from the stream). The shift register survives the failure, so a magic

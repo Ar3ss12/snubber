@@ -248,8 +248,9 @@ pub use node::{
 
 #[cfg(feature = "std")]
 pub use diagnostics::{
-    diagnostic_line, find_anomalies, print_health, Anomaly, AnomalyKind, AnomalyPolicy, NodeSet,
-    SnapshotDiff, SnapshotError, SnapshotV1, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
+    diagnostic_line, find_anomalies, find_anomalies_for_node, print_health,
+    scan_anomalies_for_node, write_triage_node, Anomaly, AnomalyKind, AnomalyPolicy, LiveColumns,
+    NodeSet, SnapshotDiff, SnapshotError, SnapshotV1, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
     SNAPSHOT_LABEL_OFFSET, SNAPSHOT_LEN, SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET,
     SNAPSHOT_VERSION,
 };

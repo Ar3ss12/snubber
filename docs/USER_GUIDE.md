@@ -1284,8 +1284,8 @@ let (rtx, mut rrx) = ResourceChannel::pair_bound::<TcpStream>(64, &node);
 let reaper = tokio::spawn(async move {
     while let Some(mut hand) = rrx.recv_async().await {
         let _ = hand.value_mut().shutdown().await;  // the async teardown, on a LIVE stack
-    }   // <- the handover dies here: the teardown is over, the node's gauge falls
-});
+        let _ = hand.settle_teardown();               // <- "the teardown is DONE": the node can prove it
+    }   // <- the handover dies here: the node's gauge falls
 
 // inside the transaction:
 let armed = AsyncResource::new(stream, rtx.clone());
@@ -1306,6 +1306,24 @@ did: the reaper holds the handover across its `.await`, and the gauge
 falls when the handover dies. A resource is still OPEN until its teardown
 ended, and a node that cannot see that lies in its shutdown barrier (see
 7e).
+
+**The acknowledgement.** `hand.settle_teardown()` is how the reaper says
+"the teardown ran to the end". Without it the node books the teardown as
+`unfinished_teardowns()` -- the SAME law as the lease side: a reaper that
+died inside `stream.shutdown().await` and a reaper that forgot to
+acknowledge look the same to the crate, and the resource may be HALF
+closed. The crate does not assume the best.
+
+**The ORDER inside `scoped_async`.** The hand-off happens at `Drop` --
+that is, when the OWNING frame dies -- so inside an async scope it
+happens when the work COMPLETES. On the honest-`Err` path the order is
+therefore: the work returns `Err`, its frame dies, the resource goes to
+the background reaper, and ONLY THEN the in-place compensation runs. The
+compensation and the background reaper must never own the same resource:
+if the compensation has to close it, take it back on the error path
+(`armed.into_inner()`) and close it there -- then it never reaches the
+reaper. The crate cannot defer the hand-off for you: the frame's cleanup
+is your own code.
 
 A channel built with `ResourceChannel::pair_bound(cap, &node)` is VISIBLE
 to that node: a hand-off the mailbox could not take is booked in the
@@ -1449,6 +1467,7 @@ was still closing sockets. A node-bound channel fixes both:
 | | |
 |---|---|
 | `pending_teardowns()` | resources handed over whose teardown has NOT ended |
+| `unfinished_teardowns()` | teardowns nobody PROVED finished (a dead reaper, or a lost hand-off) |
 | `resource_handovers_lost()` | hand-offs the mailbox could not take |
 | `is_quiescent()` | the STRICT barrier: no live transaction AND no pending teardown |
 
@@ -1457,7 +1476,35 @@ The teardown's END is not a promise: it rides the handover
 by accident.
 
 These counters are the node's OWN columns: they are NOT in the `stats()`
-snapshot (a fixed wire frame). Read them through the accessors.
+snapshot (a fixed wire frame). Read them through the accessors -- and
+read them through the GATE, because a gate that cannot see them is a gate
+that reads `OK` while the compensation is broken.
+
+**What the node cannot see, the node says so.** The snapshot is a fixed
+wire frame, so the cold scan (`find_anomalies_for_snapshot`) CANNOT carry
+these columns: a node whose compensation broke reads clean there. The
+NODE-level scan is the one that sees them:
+
+| | |
+|---|---|
+| `find_anomalies_for_node(&node, &policy)` | the snapshot verdict PLUS the node's own columns |
+| `assert_no_anomalies!(&node)` | the CI gate -- now the node-level scan |
+| `write_triage_node(&mut out, &node)` | the triage card PLUS a `live` line, and `CRIT` when the protection broke |
+
+Two new verdicts: `Uncompensated` (a delivery whose compensation nobody
+proved) and `UnfinishedTeardown` (a teardown nobody proved finished).
+Both ignore `min_sample` -- ONE broken compensation is a verdict, not a
+statistic.
+
+**TWO ceilings, and they are not the same one.** The bulkhead bounds
+TRANSACTIONS: a slot is held until the compensation is done. A resource
+whose teardown runs in the BACKGROUND reaper is a different clock -- the
+slot came home with the compensation, and the teardown may still be
+running, so the bulkhead does not cover it. The barrier that does is
+`is_quiescent()` (no live transaction AND no pending teardown). If the
+resource must be covered by the bulkhead too, close it INSIDE the
+compensation (take it back on the error path) -- then the slot is still
+held while it closes.
 
 **When the backlog grows.** A `pending()` that only grows is a STUCK
 reaper -- and the slots those deliveries hold stay held, so the barrier

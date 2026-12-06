@@ -516,6 +516,10 @@ jobs:
           # abandoned) and the teardown token's Drop (the gauge falls). Both
           # are ownership moves across a cancelled stack, so Miri audits them.
           cargo miri test --locked --test visibility
+          # The waker queue under a CLONED receiver: K parallel reapers
+          # and one spare clone. The mailbox hands ONE event to ONE
+          # waiter, and a cancelled wait must not strand it.
+          cargo miri test --locked --test lease_wakers
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap
