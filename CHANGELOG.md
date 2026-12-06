@@ -4,7 +4,7 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## 0.9.0 — unreleased
+## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line
 ships as 0.9.0: inside 0.x the MINOR bump is the breaking-capable unit,
