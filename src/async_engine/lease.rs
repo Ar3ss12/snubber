@@ -121,7 +121,8 @@ impl LeaseEvent {
 /// while let Some(delivery) = rx.recv_async().await {
 ///     let ev = delivery.event;                      // Copy: the notice
 ///     refund_gateway(ev.context, ev.stage).await;   // the delivery is alive here
-/// }   // <- the slot comes home HERE, after the compensation
+///     delivery.settle_compensated();                // <- "compensated": the slot comes home HERE
+/// }
 /// # }
 /// ```
 #[derive(Debug)]
@@ -141,6 +142,31 @@ impl LeaseDelivery {
             event,
             permit: None,
         }
+    }
+
+    /// Take the delivery as COMPENSATED.
+    ///
+    /// The reaper calls this AFTER the compensation ran: the slot comes
+    /// home and the node books the delivery as COMPENSATED.
+    ///
+    /// A delivery dropped WITHOUT this call is booked as UNCOMPENSATED:
+    /// the crate cannot prove that the compensation ran, so it says so
+    /// instead of assuming. On the wire the two outcomes look the same (a
+    /// dropped permit releases the slot either way) -- the
+    /// acknowledgement is what makes them distinguishable.
+    ///
+    /// A delivery lost to a FULL mailbox counts as uncompensated too: the
+    /// transaction died and nobody will ever compensate it.
+    #[must_use]
+    pub fn settle_compensated(mut self) -> LeaseEvent {
+        if let Some(permit) = self.permit.as_mut() {
+            permit.mark_compensated();
+        }
+        let event = self.event;
+        // The permit drops HERE: the slot comes home, and the node books
+        // the outcome as COMPENSATED.
+        drop(self);
+        event
     }
 }
 
@@ -230,6 +256,17 @@ impl LeaseSender {
     pub fn capacity(&self) -> usize {
         self.inner.capacity()
     }
+
+    /// Death notices still QUEUED in the mailbox.
+    ///
+    /// The sender-side view of the backlog: the node can see how many
+    /// transactions are waiting for the reaper. A backlog that only grows
+    /// is a STUCK reaper -- and the slots those deliveries hold stay held
+    /// too, so the shutdown barrier never opens.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.inner.len()
+    }
 }
 /// The receiving half of the bounded mailbox.
 ///
@@ -275,6 +312,9 @@ impl LeaseReceiver {
     ///     while let Some(delivery) = rx.recv_async().await {
     ///         let ev = delivery.event;
     ///         let _ = (ev.stage, ev.context);
+    ///         // The compensation is done: SAY SO, so the node does not
+    ///         // book this transaction as uncompensated.
+    ///         delivery.settle_compensated();
     ///     }
     /// }
     /// ```

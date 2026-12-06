@@ -314,7 +314,8 @@ pub use async_engine::{
     backpressure_of, classify, enter_paced_async, retry_after_ms, settle_async, AsyncGate,
     AsyncLease, AsyncResource, EnterFuture, GateError, LeaseChannel, LeaseDelivery, LeaseEvent,
     LeaseReceiver, LeaseSend, LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal,
-    ResourceChannel, ResourceReceiver, ResourceRecvFuture, ResourceSend, ResourceSender,
+    ResourceChannel, ResourceHandover, ResourceReceiver, ResourceRecvFuture, ResourceSend,
+    ResourceSender, TeardownToken,
 };
 
 #[cfg(feature = "std")]

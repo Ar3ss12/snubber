@@ -19,7 +19,7 @@ pub use lease::{
 };
 pub use pace::enter_paced_async;
 pub use resource::{
-    AsyncResource, ResourceChannel, ResourceReceiver, ResourceRecvFuture, ResourceSend,
-    ResourceSender,
+    AsyncResource, ResourceChannel, ResourceHandover, ResourceReceiver, ResourceRecvFuture,
+    ResourceSend, ResourceSender, TeardownToken,
 };
 pub use settle::settle_async;

@@ -512,6 +512,10 @@ jobs:
           # the release, and the release takes the node lock. Miri audits
           # that ownership move.
           cargo miri test --locked --test lease_slot_law
+          # The visibility law: the permit's outcome flag (acknowledged vs
+          # abandoned) and the teardown token's Drop (the gauge falls). Both
+          # are ownership moves across a cancelled stack, so Miri audits them.
+          cargo miri test --locked --test visibility
 
   # 3c. MIRI LEAK LANE: every lane above passes -Zmiri-ignore-leaks, so a
   # forgotten Drop is invisible there. This lane runs WITHOUT it: any heap

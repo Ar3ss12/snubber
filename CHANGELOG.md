@@ -66,6 +66,15 @@ FaultRecord.context
   field is the reported break: `LeaseEvent.compensation_interrupted`.
   `LeaseEvent::new` keeps its four arguments; the new builder
   `with_interrupted_compensation` sets the flag.
+- The RESOURCE receiver hands out a `ResourceHandover<T>`, not a bare
+  `T`: the handover carries the resource AND the `TeardownToken` that
+  reports the end of its async teardown. `ResourceReceiver::try_recv()`,
+  `ResourceReceiver::recv()`, `ResourceReceiver::recv_async()` and
+  `ResourceRecvFuture::Output` changed their type accordingly -- the
+  reaper tears the resource down IN PLACE (`hand.value_mut()`) and lets
+  the handover die when the teardown is over. The reason is the barrier:
+  a resource that was handed over is still OPEN until its teardown
+  returned, and a node that cannot see that lies when it says clean.
 
 ### Added
 
@@ -167,8 +176,16 @@ FaultRecord.context
   deadline-bounded poll nor a `MIRI-SLEEP:`-marked budget. The sweep it
   replaced found 13 sites, 4 of them real hazards (an unbounded poll, two
   count-bounded waits, a lease wait bounded by a retry count).
-- The suite is now **769 passed / 0 failed / 7 ignored** (83 unit + 639
-  integration in 85 files + 47 doc-tests).
+- The suite is now **779 passed / 0 failed / 7 ignored** (83 unit + 648
+  integration in 86 files + 48 doc-tests).
+- The new `tests/visibility.rs` (9 tests) pins the VISIBILITY law: the
+  sender sees the reaper backlog, an acknowledged delivery is booked as
+  compensated and a dropped one as uncompensated (the crate says what it
+  could not prove), a delivery lost to a full mailbox is uncompensated AND
+  booked as `BufferOverflow`, the node-bound resource channel counts the
+  pending teardown, the shutdown barrier waits for the resource side, a
+  lost hand-off is booked in the node, a dead reaper is booked as a
+  disconnected channel, and a plain channel stays invisible (the opt-in).
 - The new `tests/lease_receiver.rs` (9 tests) pins the RECEIVER: the task
   parks on a waker, the sender wakes it, a DROPPED wait retires its waker
   (cancel-safe), one event goes to exactly one waiter, and the channel ends
@@ -697,7 +714,28 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   number of bytes after a magic, so a genuine frame whose own magic sat
   inside those bytes was consumed and thrown away: one line of garbage
   cost the supervisor a real transaction — a denial of service on the
-  channel. A failed frame now RESYNCHRONIZES: the scanner looks for the
+  channel.
+- `LeaseSender::pending()`: the death notices still QUEUED in the reaper
+  mailbox, seen from the SENDER side. A backlog that only grows is a
+  stuck reaper -- and the slots those deliveries hold stay held, so the
+  shutdown barrier never opens.
+- `LeaseDelivery::settle_compensated()`: the reaper ACKNOWLEDGES the
+  compensation after it ran. The slot comes home either way, so the
+  acknowledgement is what makes a compensated delivery and an abandoned
+  one different: the node books them in two columns,
+  `compensated_deliveries()` and `uncompensated_deliveries()`.
+- `ResourceChannel::pair_bound(cap, &node)`: a resource channel VISIBLE
+  to a node. A hand-off the mailbox could not take is booked in the
+  node's faults (`BufferOverflow` or `ChannelDisconnected`) instead of
+  living only in the sender's counter, and the teardowns the node still
+  owes are counted in its own column (`pending_teardowns()`).
+- `SnubberNode::is_quiescent()`: the STRICT shutdown barrier -- no live
+  transaction AND no pending teardown. `in_flight() == 0` alone says
+  nothing about the resources, whose async teardown lives in another
+  channel.
+- `ResourceHandover<T>` and `TeardownToken`: the typed hand-off with the
+  proof of the teardown's end. The token lives inside the handover, so
+  the end of the teardown cannot be reported early by accident. A failed frame now RESYNCHRONIZES: the scanner looks for the
   next magic INSIDE the bytes it consumed, one byte after the false one,
   and recovers the frame behind it (a partial body is kept and completed
   from the stream). The shift register survives the failure, so a magic

@@ -1112,6 +1112,62 @@ the reaper it may be half-applied and the node counts it, a FINISHED
 compensation is not an interruption, a plain death is not an
 interruption).
 
+### Invariant 37: a compensation the reaper did not PROVE is never silent
+
+A lease delivery carries the slot of a dead transaction, and the slot
+comes home when the delivery dies. That made two very different worlds
+look identical: the reaper that compensated, and the reaper that gave up
+(or the mailbox that was too full to take the delivery). The crate could
+not tell them apart, so it assumed the best.
+
+- The reaper ACKNOWLEDGES: `LeaseDelivery::settle_compensated()` is
+  called AFTER the compensation ran. The permit carries the flag, and its
+  `Drop` books the outcome.
+- The node keeps TWO columns: `compensated_deliveries()` (the reaper
+  acknowledged) and `uncompensated_deliveries()` (nobody proved the
+  compensation ran). A delivery lost to a FULL mailbox lands in the
+  second one: that transaction will never be compensated.
+- The backlog is visible from the SENDER side too:
+  `LeaseSender::pending()` is the number of death notices still queued.
+  A number that only grows is a STUCK reaper -- and the slots those
+  deliveries hold stay held, so the shutdown barrier never opens.
+- The counters are the node's OWN columns: they are NOT in the
+  `stats()` snapshot (a fixed wire frame).
+
+Verification: `tests/visibility.rs` (the sender sees the backlog, an
+acknowledged delivery is booked as compensated, a dropped delivery is
+booked as uncompensated, a delivery lost to a full mailbox is
+uncompensated and booked as `BufferOverflow`).
+
+### Invariant 38: a resource is not closed until its teardown ENDED
+
+The guard owns the TRANSACTION, not the RESOURCE. A resource that needs
+an async teardown is handed over to the reaper -- and it stays OPEN until
+that teardown returns. A node that cannot see this lies in its shutdown
+barrier: `in_flight() == 0` while the neighbouring channel is still
+closing sockets.
+
+- The hand-off carries the PROOF: the reaper receives a
+  `ResourceHandover` (the resource AND a `TeardownToken`), and the
+  token reports the END of the teardown when it dies. The token lives
+  INSIDE the handover, so it cannot die before the teardown did.
+- A NODE-BOUND channel (`ResourceChannel::pair_bound`) keeps the gauge:
+  `pending_teardowns()` counts the resources the node still owes a
+  teardown, and `is_quiescent()` is the STRICT barrier (no live
+  transaction AND no pending teardown).
+- A hand-off the mailbox could not take is booked in the NODE:
+  `BufferOverflow` (the mailbox was full) or `ChannelDisconnected` (the
+  reaper is gone). Before this, the loss existed only in the sender's
+  counter -- invisible to the snapshot and to the telemetry.
+- A PLAIN channel (`ResourceChannel::pair`) stays invisible to every
+  node: the binding is the opt-in, and the loss is still counted by the
+  sender (`dropped_full()` / `dropped_gone()`).
+
+Verification: `tests/visibility.rs` (the bound channel counts the
+pending teardown, the barrier waits for the resource side, a lost
+hand-off is booked in the node, a dead reaper is booked as a
+disconnected channel, and a plain channel stays invisible).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

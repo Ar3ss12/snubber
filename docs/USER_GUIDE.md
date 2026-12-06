@@ -1280,11 +1280,11 @@ rollback). Your resources are YOUR objects.** When the resource needs an
 async teardown, hand it over:
 
 ```rust
-let (rtx, mut rrx) = ResourceChannel::pair::<TcpStream>(64);
+let (rtx, mut rrx) = ResourceChannel::pair_bound::<TcpStream>(64, &node);
 let reaper = tokio::spawn(async move {
-    while let Some(stream) = rrx.recv_async().await {
-        let _ = stream.shutdown().await;   // the async teardown, on a LIVE stack
-    }
+    while let Some(mut hand) = rrx.recv_async().await {
+        let _ = hand.value_mut().shutdown().await;  // the async teardown, on a LIVE stack
+    }   // <- the handover dies here: the teardown is over, the node's gauge falls
 });
 
 // inside the transaction:
@@ -1298,6 +1298,22 @@ bounded typed mailbox on `Drop`: the hand-off never blocks, a full mailbox
 COUNTS the loss (`dropped_full()`), and a resource that could not be
 handed over dies here -- counted, not silent. The reaper waits on a
 `core::task::Waker` and burns ZERO CPU while it waits.
+
+The reaper does NOT get the bare resource: it gets a `ResourceHandover` --
+the resource AND the `TeardownToken` that reports the END of the teardown.
+The token lives INSIDE the handover, so it cannot die before the teardown
+did: the reaper holds the handover across its `.await`, and the gauge
+falls when the handover dies. A resource is still OPEN until its teardown
+ended, and a node that cannot see that lies in its shutdown barrier (see
+7e).
+
+A channel built with `ResourceChannel::pair_bound(cap, &node)` is VISIBLE
+to that node: a hand-off the mailbox could not take is booked in the
+node's faults (`BufferOverflow` or `ChannelDisconnected`) instead of
+living only in the sender's counter, and the teardowns the node still
+owes are counted in its own column (`pending_teardowns()`). A plain
+`ResourceChannel::pair(cap)` stays invisible to every node -- that is the
+opt-in.
 
 Two channels, two kinds of truth: the LEASE events say WHICH transaction
 died (stage + business key), the RESOURCE mailbox carries the object to
@@ -1318,7 +1334,8 @@ let reaper = tokio::spawn(async move {
     while let Some(delivery) = rx.recv_async().await {
         let ev = delivery.event;                      // Copy: the notice
         gateway.refund(ev.context, ev.stage).await;   // the delivery is ALIVE here
-    }   // <- the slot comes home HERE, after the compensation
+        delivery.settle_compensated();                // <- "compensated": the slot comes home HERE
+    }
 });
 ```
 
@@ -1340,7 +1357,14 @@ Two consequences worth knowing:
 * **`in_flight() == 0` is a SHUTDOWN BARRIER.** It means "no live
   transaction AND no pending compensation". An executor may stop the world
   only now -- not when the guards died, which is when the old shape
-  released the slots and let the reaper's tail die with the process.
+  released the slots and let the reaper's tail die with the process. With
+  a node-bound resource channel, use `is_quiescent()`: it also waits for
+  the teardowns (see 7e).
+* **`settle_compensated()` is the acknowledgement.** A delivery that is
+  dropped WITHOUT it is booked as `uncompensated_deliveries()`: the crate
+  cannot prove the compensation ran, so it says so instead of assuming.
+  The slot comes home either way -- the acknowledgement is what makes the
+  two outcomes distinguishable.
 * **The reaper must not re-enter its own node.** The compensation would
   wait for a slot the reaper itself holds: the sync arm is refused
   (`BulkheadFull`), the async arm would park forever. Compensate against
@@ -1373,12 +1397,12 @@ enum MyResource {
 
 let (rtx, mut rrx) = ResourceChannel::pair::<MyResource>(64);
 let reaper = tokio::spawn(async move {
-    while let Some(res) = rrx.recv_async().await {
-        match res {
+    while let Some(mut hand) = rrx.recv_async().await {
+        match hand.value_mut() {
             MyResource::Tcp(s) => { let _ = s.shutdown().await; }
             MyResource::Outbox(o) => o.flush().await,
         }
-    }
+    }   // <- the handover dies here: the teardown is over
 });
 ```
 
@@ -1395,6 +1419,45 @@ A `!Send` resource is fine as long as the channel stays on ITS thread:
 the payload makes the channel `!Send`, so it lives on the LocalSet that
 owns it. Only a CROSS-thread reaper needs `Send` -- that is a property
 of threads, not of the crate.
+
+### 7e. What the node can SEE (the visibility law)
+
+Two holes, both found by measurement, both closed:
+
+**The lease side.** A delivery the reaper dropped WITHOUT compensating
+looked EXACTLY like a compensated one: the permit died either way, the
+slot came home either way. So the crate could not tell a reaper that did
+its job from a reaper that gave up. Now the reaper SAYS SO
+(`delivery.settle_compensated()`), and the node keeps two columns:
+
+| | |
+|---|---|
+| `compensated_deliveries()` | the reaper acknowledged the compensation |
+| `uncompensated_deliveries()` | nobody proved the compensation ran |
+
+A delivery lost to a FULL mailbox lands in the second column: the
+transaction died and nobody will ever compensate it. The backlog is
+visible too: `LeaseSender::pending()` is the number of death notices
+still queued -- a number that only grows is a STUCK reaper (and the slots
+those deliveries hold stay held, so the barrier never opens).
+
+**The resource side.** The hand-off loss used to live only in the
+sender's counter, and a resource whose teardown was still running was
+invisible to the node: `in_flight() == 0` while the neighbouring channel
+was still closing sockets. A node-bound channel fixes both:
+
+| | |
+|---|---|
+| `pending_teardowns()` | resources handed over whose teardown has NOT ended |
+| `resource_handovers_lost()` | hand-offs the mailbox could not take |
+| `is_quiescent()` | the STRICT barrier: no live transaction AND no pending teardown |
+
+The teardown's END is not a promise: it rides the handover
+(`ResourceHandover` + `TeardownToken`), so it cannot be reported early
+by accident.
+
+These counters are the node's OWN columns: they are NOT in the `stats()`
+snapshot (a fixed wire frame). Read them through the accessors.
 
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:

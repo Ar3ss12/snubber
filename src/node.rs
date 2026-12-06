@@ -1150,6 +1150,8 @@ impl SnubberNodeBuilder {
             envelope: self.envelope,
             inner: Arc::new(NodeLedger {
                 rollback: RollbackMirror::new(rollback_body_slots(self.max_in_flight)),
+                lease: LeaseMirror::new(),
+                resource: ResourceMirror::new(),
                 // F39: the SAME book the books hold -- one allocation, two
                 // handles. The ledger's handle exists so a guard can reach
                 // the book WITHOUT the mutex (a lock-free settle).
@@ -2664,6 +2666,66 @@ struct RollbackMirror {
     interrupted: AtomicU64,
 }
 
+/// Lock-free mirror of the LEASE side: what the reaper did with the
+/// deliveries it took.
+///
+/// Two columns, ONE truth: the crate cannot prove that a compensation ran
+/// unless the reaper SAYS SO (LeaseDelivery::settle_compensated), so the
+/// delivery's outcome is booked here instead of being assumed.
+#[derive(Debug)]
+struct LeaseMirror {
+    /// Deliveries the reaper ACKNOWLEDGED: the compensation ran.
+    compensated: AtomicU64,
+    /// Deliveries dropped WITHOUT an acknowledgement: the crate cannot
+    /// prove the compensation ran (the reaper gave up, or the mailbox was
+    /// full and that transaction will never be compensated).
+    uncompensated: AtomicU64,
+}
+
+impl LeaseMirror {
+    fn new() -> Self {
+        Self {
+            compensated: AtomicU64::new(0),
+            uncompensated: AtomicU64::new(0),
+        }
+    }
+
+    /// Book one delivery's outcome (lock-free, exact).
+    fn book(&self, compensated: bool) {
+        if compensated {
+            self.compensated.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.uncompensated.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lock-free mirror of the RESOURCE side: the teardowns the node still
+/// owes.
+///
+/// The resource half of a flow lives in its own channel, and a resource
+/// that was handed over is NOT closed until its async teardown ended. The
+/// node could not see that -- so the hand-off carries the gauge, and the
+/// node's books tell the truth about it.
+#[derive(Debug)]
+struct ResourceMirror {
+    /// Resources handed over to a node-bound channel whose teardown has
+    /// NOT finished yet.
+    pending_teardowns: AtomicU64,
+    /// Hand-offs that could not be delivered (the mailbox was full, or
+    /// the reaper is gone): the resource died on the spot, counted.
+    lost: AtomicU64,
+}
+
+impl ResourceMirror {
+    fn new() -> Self {
+        Self {
+            pending_teardowns: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+        }
+    }
+}
+
 impl RollbackMirror {
     fn new(capacity: usize) -> Self {
         Self {
@@ -2682,9 +2744,15 @@ impl RollbackMirror {
 /// Guard handles carry this instead of a bare `Mutex<NodeInner>` so the
 /// phase view is reachable without cloning another `Arc` per admission —
 /// the zero-cost-by-default law on the `scoped`-abort path.
-struct NodeLedger {
+pub(crate) struct NodeLedger {
     books: Mutex<NodeInner>,
     rollback: RollbackMirror,
+    /// Lock-free mirror of the LEASE side: what the reaper did with the
+    /// deliveries it took (acknowledged / not acknowledged).
+    lease: LeaseMirror,
+    /// Lock-free mirror of the RESOURCE side: the teardowns the node
+    /// still owes, and the hand-offs it lost.
+    resource: ResourceMirror,
     /// THE lock-free book, behind the SAME `Arc` the books hold.
     ///
     /// F39: the guard reaches the book through this handle, so a settle
@@ -2700,6 +2768,80 @@ struct NodeLedger {
     /// already carries this `Arc`, so it reaches the sink without a lock
     /// and without growing the guard by a pointer.
     lease_sink: Option<crate::async_engine::LeaseSender>,
+}
+
+impl NodeLedger {
+    /// A resource was handed over to a node-bound channel: a teardown is
+    /// now OWED, and the shutdown barrier must wait for it.
+    ///
+    /// The increment happens BEFORE the hand-off, so the token that
+    /// reports the teardown's end can only die after its increment: the
+    /// gauge never goes negative.
+    pub(crate) fn teardown_started(&self) {
+        self.resource
+            .pending_teardowns
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The teardown ended (or was never needed): the gauge falls.
+    pub(crate) fn teardown_finished(&self) {
+        // Saturating: the gauge never goes below zero (the increment
+        // always precedes the subtraction). The compare-exchange is the
+        // saturating decrement written out -- a plain fetch_sub could
+        // wrap, and the law says every counter moves without wrapping.
+        let mut current = self.resource.pending_teardowns.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                return;
+            }
+            match self.resource.pending_teardowns.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// A resource hand-off was LOST: the mailbox was full, or the reaper
+    /// is gone. The resource died on the spot -- and the node says so.
+    ///
+    /// The loss lands in the node's own column AND in the node's fault
+    /// books: a BufferOverflow (the mailbox was full) or a
+    /// ChannelDisconnected (the reaper is gone). Before this, the loss
+    /// existed only in the sender's counter: invisible to the snapshot
+    /// and to the node's telemetry.
+    pub(crate) fn report_resource_loss(node: &Arc<NodeLedger>, disconnected: bool) {
+        let kind = if disconnected {
+            FaultKind::ChannelDisconnected
+        } else {
+            FaultKind::BufferOverflow
+        };
+        node.resource.lost.fetch_add(1, Ordering::Relaxed);
+        let loc = core::panic::Location::caller();
+        let mut inner = lock_ledger(node);
+        let record = FaultRecord {
+            context: 0,
+            kind,
+            node: inner.name.clone(),
+            file: loc.file(),
+            line: loc.line(),
+            header: TransactionHeader::new(0, 0),
+            detail: None,
+            stage: 0,
+            stage_label: None,
+            queue_wait_ms: 0,
+            elapsed_ms: 0,
+            retry_count: 0,
+        };
+        let mut outcome = SnubberNode::record_locked(&mut inner, kind, 0);
+        drop(inner);
+        publish_fault_arc(node, &mut outcome, &record);
+        SnubberNode::emit(outcome, record);
+    }
 }
 
 // Ledger whose rollback body is running on THIS thread (`0` = none).
@@ -3417,6 +3559,69 @@ impl SnubberNode {
         self.inner.rollback.interrupted.load(Ordering::Relaxed)
     }
 
+    /// Lease deliveries the reaper ACKNOWLEDGED.
+    ///
+    /// A delivery is acknowledged with
+    /// `LeaseDelivery::settle_compensated` AFTER the compensation ran.
+    /// The counter is the node's own column (lock-free, exact); it is NOT
+    /// part of the `stats()` snapshot: that one is a fixed wire frame,
+    /// and a counter does not belong in a frame.
+    #[must_use]
+    pub fn compensated_deliveries(&self) -> u64 {
+        self.inner.lease.compensated.load(Ordering::Relaxed)
+    }
+
+    /// Lease deliveries dropped WITHOUT an acknowledgement.
+    ///
+    /// The crate cannot prove the compensation ran: the reaper took the
+    /// delivery and gave up on it, or the mailbox was full and that
+    /// transaction will never be compensated. A non-zero value here is a
+    /// transaction that is still live in the world -- the crate says so
+    /// instead of assuming the best.
+    #[must_use]
+    pub fn uncompensated_deliveries(&self) -> u64 {
+        self.inner.lease.uncompensated.load(Ordering::Relaxed)
+    }
+
+    /// Resources handed over to a node-bound resource channel whose
+    /// teardown has NOT finished yet.
+    ///
+    /// A handed-over resource is not closed until its async teardown
+    /// ended, so this gauge is what the shutdown barrier needs on the
+    /// resource side. It is the node's own column (lock-free, exact) --
+    /// not part of the `stats()` snapshot.
+    #[must_use]
+    pub fn pending_teardowns(&self) -> u64 {
+        self.inner
+            .resource
+            .pending_teardowns
+            .load(Ordering::Relaxed)
+    }
+
+    /// Resource hand-offs that could not be delivered.
+    ///
+    /// The mailbox was full, or the reaper was gone: the resource died on
+    /// the spot. Each loss is ALSO booked as a node fault (a
+    /// `BufferOverflow` or a `ChannelDisconnected`), so it shows up in
+    /// the snapshot and in the telemetry.
+    #[must_use]
+    pub fn resource_handovers_lost(&self) -> u64 {
+        self.inner.resource.lost.load(Ordering::Relaxed)
+    }
+
+    /// The SHUTDOWN BARRIER, in its strict form.
+    ///
+    /// `true` when no transaction is live, no compensation is pending and
+    /// no teardown is pending: the executor may be shut down.
+    ///
+    /// `in_flight() == 0` alone is WEAKER: it says nothing about the
+    /// resources, whose async teardown lives in a separate channel. With a
+    /// node-bound resource channel, use this one.
+    #[must_use]
+    pub fn is_quiescent(&self) -> bool {
+        self.in_flight() == 0 && self.pending_teardowns() == 0
+    }
+
     /// Every LIVE rollback body, OLDEST first.
     ///
     /// The per-body view: [`SnubberNode::rollback_phase`] names the
@@ -3949,6 +4154,14 @@ impl SnubberNode {
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.admission.in_flight()
+    }
+
+    /// The shared ledger (crate-internal).
+    ///
+    /// The node-bound resource channel's teardown token decrements the
+    /// pending-teardown gauge through it: one ledger, one gauge.
+    pub(crate) fn ledger(&self) -> &Arc<NodeLedger> {
+        &self.inner
     }
 
     /// Configured preemption victim set (Phase 1 diagnostics).
@@ -7515,6 +7728,16 @@ pub enum TimeoutCheck {
 pub struct SlotPermit {
     node: Arc<NodeLedger>,
     lane: usize,
+    /// The reaper ACKNOWLEDGED the compensation.
+    ///
+    /// The permit is dropped in two very different worlds: the reaper
+    /// compensated and SAID SO (LeaseDelivery::settle_compensated), or the
+    /// delivery was dropped without an acknowledgement (the reaper gave
+    /// up, or the mailbox was full and nobody will compensate that
+    /// transaction). The slot comes home either way -- but the node's
+    /// books must NOT look the same, so the flag rides the permit and is
+    /// booked when the permit dies.
+    compensated: bool,
 }
 
 impl SlotPermit {
@@ -7522,6 +7745,14 @@ impl SlotPermit {
     #[must_use]
     pub fn lane(&self) -> usize {
         self.lane
+    }
+
+    /// Mark the compensation as DONE: the delivery is settled.
+    ///
+    /// Crate-internal: LeaseDelivery::settle_compensated calls it right
+    /// before the permit drops.
+    pub(crate) fn mark_compensated(&mut self) {
+        self.compensated = true;
     }
 }
 
@@ -7539,6 +7770,10 @@ impl Drop for SlotPermit {
     fn drop(&mut self) {
         let node = Arc::clone(&self.node);
         let lane = self.lane;
+        // The delivery's OUTCOME is booked BEFORE the slot moves: a
+        // reaper that compensated and a reaper that gave up must NOT look
+        // the same in the node's books.
+        node.lease.book(self.compensated);
         // F44: the release and the question "is somebody waiting?" are ONE
         // atomic step -- a queued waiter inherits the slot, so a fresh
         // arrival cannot barge in front of it.
@@ -8235,6 +8470,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let permit = Some(SlotPermit {
             node: Arc::clone(&self.node),
             lane,
+            compensated: false,
         });
         self.emit_lease(
             Some(FaultKind::Timeout),
@@ -8315,6 +8551,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let permit = Some(SlotPermit {
             node: Arc::clone(&self.node),
             lane,
+            compensated: false,
         });
         self.emit_lease(None, permit, self.compensation_in_flight);
         event
@@ -8547,6 +8784,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         let permit = Some(SlotPermit {
             node: Arc::clone(&self.node),
             lane,
+            compensated: false,
         });
         self.emit_lease(
             Some(FaultKind::ImplicitDrop),

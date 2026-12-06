@@ -50,7 +50,7 @@ fn a_dropped_resource_reaches_the_reaper() {
     }
 
     let got = rx.try_recv().expect("the reaper got the resource");
-    assert_eq!(got.id, 7);
+    assert_eq!(got.value().id, 7);
     assert!(
         !died.load(Ordering::SeqCst),
         "the resource did NOT die on the dead stack"
@@ -125,7 +125,7 @@ fn the_receiver_parks_and_is_woken_by_the_sender() {
     );
     assert_eq!(tx.send(99), ResourceSend::Sent);
     match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(Some(value)) => assert_eq!(value, 99),
+        Poll::Ready(Some(value)) => assert_eq!(*value.value(), 99),
         other => panic!("expected the resource, got {other:?}"),
     }
 }
@@ -164,7 +164,7 @@ fn a_cancelled_scope_hands_the_resource_over_and_tells_the_reaper() {
         "the business key rides the death notice"
     );
     let got = rrx.try_recv().expect("the reaper owns the resource");
-    assert_eq!(got.id, 3);
+    assert_eq!(got.value().id, 3);
     assert!(
         !died.load(Ordering::SeqCst),
         "the resource is alive: the reaper can close it asynchronously"

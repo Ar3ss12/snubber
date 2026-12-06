@@ -235,6 +235,15 @@ impl<T> MailboxSender<T> {
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity()
     }
+
+    /// Values waiting in the mailbox right now.
+    ///
+    /// The SENDER side of the backlog: the node (and whoever watches the
+    /// reaper) can see how many death notices are still QUEUED -- the
+    /// number that tells a stuck reaper from a quiet one.
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
 }
 
 impl<T> Clone for MailboxSender<T> {
