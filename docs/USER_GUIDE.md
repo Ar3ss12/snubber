@@ -1185,9 +1185,15 @@ let reaper = tokio::spawn(async move {
     while let Some(delivery) = rx.recv_async().await {
         let ev = delivery.event;                      // WHAT and HOW FAR
         gateway.refund(ev.context, ev.stage).await;   // the slot is held HERE
-    }   // <- the slot comes home after the compensation
+        let _ = delivery.settle_compensated();        // "compensated": the slot comes home HERE
+    }
 });
 ```
+
+A delivery dropped WITHOUT the acknowledgement is booked as UNCOMPENSATED:
+the crate cannot prove that the compensation ran, so it says so instead of
+assuming. The slot still comes home (the permit drops either way) -- but the
+node's own columns and the node-level gate see a transaction nobody proved.
 
 The future is CANCEL-SAFE: a wait dropped mid-flight (the timeout branch of
 a `select!`) retires its waker, so a later event never wakes a dead task.
@@ -1360,7 +1366,7 @@ let reaper = tokio::spawn(async move {
     while let Some(delivery) = rx.recv_async().await {
         let ev = delivery.event;                      // Copy: the notice
         gateway.refund(ev.context, ev.stage).await;   // the delivery is ALIVE here
-        delivery.settle_compensated();                // <- "compensated": the slot comes home HERE
+        let _ = delivery.settle_compensated();        // <- "compensated": the slot comes home HERE
     }
 });
 ```

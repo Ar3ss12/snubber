@@ -166,6 +166,15 @@ FaultRecord.context
   did not count the clone and the first `drop` closed the channel. `Clone`
   is hand-written now, and the test pins it.
 
+- The reaper recipe in the User Guide dropped the delivery WITHOUT the
+  acknowledgement. The slot still came home (the permit drops either way),
+  but the node booked the delivery as UNCOMPENSATED -- so a correctly
+  compensated transaction would have tripped the node-level gate with an
+  `Uncompensated` anomaly. The recipe now acknowledges the compensation,
+  and the guide says why a missing acknowledgement is a VERDICT, not a
+  detail. The printed line also discarded a `#[must_use]` value: it now
+  binds it, so the recipe compiles clean in the user's crate.
+
 ### Tests
 
 - The Miri lane got a law and a tripwire: a sleep is a WALL-CLOCK BUDGET,
