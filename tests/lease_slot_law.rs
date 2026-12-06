@@ -1,6 +1,6 @@
 //! The slot outlives the death: the bulkhead bounds the LIVE EFFECT.
 //!
-//! Before 0.8.5 the guard released its slot at the settle, so a cancelled
+//! Before 0.9.0 the guard released its slot at the settle, so a cancelled
 //! task let the next arrival into the perimeter while the reaper had not
 //! even picked the death notice up -- the compensation was already
 //! running behind an open door. The slot now travels INTO the lease

@@ -72,7 +72,7 @@ fn sampler_shared_zero_delta_is_sleep_blocked() {
     assert_eq!(node.stats().timeouts_fired, 1);
 }
 
-/// The ceiling is a BUDGET, not a shrine: 0.8.5 spends 16 of the
+/// The ceiling is a BUDGET, not a shrine: 0.9.0 spends 16 of the
 /// 320 B on the business correlation key (`context: u64`) -- 8 in the
 /// guard itself (the lease event carries it) and 8 in the fault record
 /// (so a fault NAMES the transaction it is about, and the reaper knows

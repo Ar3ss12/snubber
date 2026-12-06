@@ -1669,8 +1669,8 @@ fn test_no_run_fences_match_header() {
         }
     }
 
-    // 10 = the six pre-0.8.5 fences + `SnubberNode::scoped_async`
-    // (the in-place async compensation, added in 0.8.5) + the lease
+    // 10 = the six pre-0.9 fences + `SnubberNode::scoped_async`
+    // (the in-place async compensation, added in 0.9) + the lease
     // delivery (the reaper holds the slot across the compensation) +
     // `TrackedGuard::compensate` (the manual in-place compensation) +
     // the resource handover (the reaper holds the teardown token).

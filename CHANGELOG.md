@@ -4,7 +4,12 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## 0.8.5 — unreleased
+## 0.9.0 — unreleased
+
+The 0.8.5 line was never tagged and never published, so the whole line
+ships as 0.9.0: inside 0.x the MINOR bump is the breaking-capable unit,
+and the declared breaks below ride it. The number names the LINE, not a
+new feature -- the content is the 0.8.5 line as it stood.
 
 The guard and the reaper finally share ONE source of truth. A node bound to
 a bounded reaper mailbox now reports EVERY non-commit settle of a typed
