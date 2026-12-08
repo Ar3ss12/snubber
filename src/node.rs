@@ -7674,7 +7674,7 @@ impl ProfileState {
 /// cannot be preempted — `check_timeout` fires at the points the worker
 /// CAN reach (loop iterations, progress emits). The node never spawns a
 /// killer thread behind your back.
-#[must_use = "a TrackedGuard that is never committed rolls back on drop"]
+#[must_use = "a TrackedGuard that is never committed rolls back on drop -- bind it to a NAME (let _guard = ...), NEVER `let _ = ...`: the underscore drops it IMMEDIATELY, so the rollback runs right there and the slot is gone before the work starts"]
 pub struct TrackedGuard<F: FnOnce()> {
     node: Arc<NodeLedger>,
     guard: Option<super::SnubberGuard<F>>,

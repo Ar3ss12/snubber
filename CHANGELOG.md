@@ -76,12 +76,14 @@ carelessness a caller makes ONCE, and the reaction that follows it:
   the hardware (no slot burned), a dead backend fails FAST (never sleeps),
   every refusal maps to exactly one reaction, and the books conserve
   (`admission_total == total_started + shed_total`).
-- `tests/misuse_guard_lifecycle.rs` (7) — the guard settles EXACTLY ONCE: a
+- `tests/misuse_guard_lifecycle.rs` (8) — the guard settles EXACTLY ONCE: a
   FORGOTTEN guard still holds its slot (a visible stuck state, never a silent
   free slot), a commit runs no rollback, an implicit drop runs it once, a
   timeout settles it once (and is not counted as a drop), the flight recorder
-  keeps the newest events and survives a zero size, and every started
-  transaction is accounted for exactly once.
+  keeps the newest events and survives a zero size, the UNDERSCORE
+  (`let _ =`) drops the guard at the end of the statement -- the rollback
+  runs before the work starts -- and every started transaction is accounted
+  for exactly once.
 - `tests/misuse_scope_traps.rs` (6) — WHO DOES THE WORK TAKES THE SLOT: the
   `scoped` + `thread::spawn` trap is MEASURED (the bulkhead says one free slot
   while the worker still runs), and the three honest shapes are pinned (the
@@ -99,6 +101,23 @@ carelessness a caller makes ONCE, and the reaction that follows it:
 
 ### Added
 
+- `tests/misuse_node_handle.rs` (3) — a node HANDLE is not a node:
+  `SnubberNode::clone()` shares the bulkhead, the breaker and the books; a
+  second perimeter comes from a second `build()`. The handle also keeps the
+  node alive after the original is dropped.
+- `tests/misuse_dead_child.rs` (2) — a dead child is a normal event: the
+  68 B digest write into a closed pipe is an ERROR, and the supervisor
+  absorbs it on purpose. `expect()` there would panic the parent over a
+  child that died on purpose -- and lose the rescue.
+- `tests/doc_sync.rs::test_the_crate_never_reads_the_wall_clock` — every
+  deadline, lease and pulse is measured on a MONOTONIC clock. A single
+  `SystemTime::now()` in a hot path would be invisible in every runtime
+  test, so the ban is pinned at the source level.
+- `tests/doc_sync.rs::test_the_guard_must_use_names_the_let_underscore_footgun`
+  — the guard's `#[must_use]` message must NAME the `let _ =` shape: the
+  underscore drops the guard at the end of the statement, the rollback runs
+  right there, and the lint that sees it (`let_underscore_drop`) is
+  allow-by-default.
 - `LeaseSend` and `ResourceSend` are now `#[must_use]`: a dropped "Full" is a
   lost compensation / a lost teardown, and the compiler is the only guard
   that never sleeps. The attribute found a REAL dropped verdict in the
@@ -132,8 +151,8 @@ carelessness a caller makes ONCE, and the reaction that follows it:
 
 ### Test count
 
-The suite is now **823 passed / 0 failed / 7 ignored** (83 unit + 692
-integration in 92 files + 48 doc-tests).
+The suite is now **831 passed / 0 failed / 7 ignored** (83 unit + 700
+integration in 94 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line

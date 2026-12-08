@@ -3577,3 +3577,74 @@ fn test_the_verdict_types_stay_must_use() {
         );
     }
 }
+
+/// The crate must never read the WALL clock.
+///
+/// Every deadline, lease and pulse in this crate is measured on a
+/// MONOTONIC clock (`Instant`). A wall clock (`SystemTime`) can jump
+/// backwards -- NTP, a manual change, a VM resume -- and a deadline that
+/// jumps backwards never fires, while one that jumps forwards fires
+/// early. The guide says "monotonic, never `SystemTime`"; this pins it
+/// at the SOURCE level, because a single `SystemTime::now()` in a hot
+/// path would be invisible in every runtime test.
+#[test]
+fn test_the_crate_never_reads_the_wall_clock() {
+    let mut offenders: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir("src").expect("the src directory exists") {
+        let path = entry.expect("a readable directory entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("a readable source file");
+        for needle in ["SystemTime::", "UNIX_EPOCH"] {
+            if src.contains(needle) {
+                offenders.push(format!(
+                    "{}: {needle}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                ));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "TRIPWIRE FIRED: the crate reads the WALL clock ({}) -- a clock jump would \
+         corrupt every deadline, lease and pulse. Use Instant.",
+        offenders.join(", ")
+    );
+}
+
+/// The guard's `#[must_use]` message must NAME the `let _ =` footgun.
+///
+/// The compiler cannot save the caller here: `let _ = node.enter_auto(..)`
+/// binds NOTHING, so the guard is dropped at the end of the statement and
+/// the rollback runs right there. The lint that sees it
+/// (`let_underscore_drop`) is ALLOW-BY-DEFAULT, so the message is the
+/// only thing standing between a careless reader and a transaction that
+/// dies before the work starts.
+#[test]
+fn test_the_guard_must_use_names_the_let_underscore_footgun() {
+    for (path, decl) in [
+        ("src/node.rs", "pub struct TrackedGuard"),
+        ("src/erased.rs", "pub struct ErasedGuard"),
+    ] {
+        let src = read_doc(path);
+        let idx = src.find(decl).unwrap_or_else(|| {
+            panic!("TRIPWIRE FIRED: {path} no longer declares {decl} -- re-pin the guard list")
+        });
+        let head = &src[..idx];
+        let message = head
+            .lines()
+            .rev()
+            .take(12)
+            .find(|line| line.trim_start().starts_with("#[must_use"))
+            .unwrap_or_else(|| {
+                panic!("TRIPWIRE FIRED: {decl} lost its #[must_use] -- a dropped guard is a silent bug")
+            });
+        assert!(
+            message.contains("let _"),
+            "TRIPWIRE FIRED: the #[must_use] message of {decl} does not name the \
+             `let _ =` footgun -- that is the shape the compiler cannot catch: \
+             {message}"
+        );
+    }
+}

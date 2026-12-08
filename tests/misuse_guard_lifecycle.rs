@@ -85,6 +85,55 @@ fn a_forgotten_guard_holds_its_slot_and_the_node_says_so() {
 }
 
 #[test]
+fn the_underscore_drops_the_guard_immediately() {
+    // The footgun the compiler cannot fully prevent: `let _ = ...` binds
+    // NOTHING, so the guard is dropped AT THE END OF THE STATEMENT -- the
+    // rollback runs right there, the slot is gone, and the transaction the
+    // caller believes it armed is already dead.
+    //
+    // The compiler's `unused_must_use` lint sees the Result, not the
+    // guard; the `let_underscore_drop` lint (allow-by-default) sees the
+    // guard. That is why the guard carries its own `#[must_use]` message
+    // naming this shape, and why this test pins the CONSEQUENCE: a
+    // careless reader must be able to SEE what the underscore costs.
+    let node = SnubberNode::builder("guard/underscore")
+        .max_in_flight(1)
+        .build();
+    let hits = Arc::new(AtomicU64::new(0));
+
+    let _ = node.enter_auto(counting_body(&hits)).expect("admitted");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the underscore dropped the guard at the end of the statement: the rollback \
+         already ran, before any work could happen"
+    );
+    assert_eq!(
+        node.in_flight(),
+        0,
+        "the slot is gone: the transaction is NOT live"
+    );
+    assert_eq!(
+        node.stats().implicit_drops,
+        1,
+        "the node books it as an implicit drop: the death is visible"
+    );
+
+    // The CORRECT shape: a named binding keeps the transaction alive.
+    let hits2 = Arc::new(AtomicU64::new(0));
+    let guard = node.enter_auto(counting_body(&hits2)).expect("admitted");
+    assert_eq!(node.in_flight(), 1, "a named guard holds its slot");
+    assert_eq!(
+        hits2.load(Ordering::SeqCst),
+        0,
+        "the rollback has not run: the transaction is alive"
+    );
+    guard.commit();
+    assert_eq!(hits2.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn a_committed_transaction_never_runs_the_rollback_body() {
     let node = SnubberNode::builder("guard/commit").build();
     let hits = Arc::new(AtomicU64::new(0));

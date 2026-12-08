@@ -90,6 +90,8 @@ How it works: the guard owns your rollback closure. `commit()` disarms it (succe
 
 **Runnable:** `tests/misuse_guard_lifecycle.rs` — the guard settles EXACTLY ONCE: a FORGOTTEN guard keeps its slot (a visible stuck state, never a silent free slot), a commit runs no rollback, an implicit drop runs it once, a timeout settles once (and is not counted as a drop), and every started transaction is accounted for exactly once.
 
+**Never write `let _ = node.enter_auto(..)`.** The underscore binds NOTHING: the guard is dropped at the end of the STATEMENT, the rollback runs right there, and the slot is gone before the work starts — the transaction dies before it is born. Bind it to a NAME (`let _guard = ..`). The compiler cannot fully save you here: the lint that sees the dropped guard (`let_underscore_drop`) is allow-by-default, which is why the guard's own `#[must_use]` message names this exact shape.
+
 ### Rules for the rollback closure:
 1. **Safe to run twice:** Releasing a button twice is fine; sending money twice is not — put terminal forward actions in `commit()`.
 2. **Fast and non-blocking:** Atomic stores, event flags, non-blocking sends.
@@ -415,6 +417,8 @@ match node.enter_auto(|| release_locks()) {
 ```
 
 **Runnable:** `tests/misuse_admission_map.rs` — the refusal MAP: a rate limit is not a bulkhead full (own column, no mirroring), a replayed packet is IGNORED (not retried), an oversized payload never reaches the hardware, a dead backend fails FAST (never sleeps), and every refusal maps to exactly one reaction.
+
+**A node HANDLE is not a node.** `SnubberNode::clone()` is one `Arc` bump: all handles share ONE bulkhead, ONE breaker and ONE set of books. `let worker = node.clone();` does NOT give the worker its own perimeter — it gives it a second NAME for the same one. The second perimeter comes from a second `build()`. **Runnable:** `tests/misuse_node_handle.rs`.
 
 ### Presets
 - `SnubberNode::desktop(name)` — single-flight (`max_in_flight: 1`) with breaker, optimized for GUI apps.
@@ -1676,6 +1680,8 @@ handle.resume(); // Proceed == resume (there is no Directive::Resume)
 ## Layer 4: Process Supervisor & Crash Recovery (Surviving `kill -9`)
 
 The supervisor owns the child process; the drain classifies its wire frames.
+
+**A dead child is a normal event, not a crash.** The supervisor writes the 68 B handoff digest into the child's pipe; the child may already be gone, and then the write fails with a broken pipe. The crate absorbs that error ON PURPOSE (the replacement that never read its digest is a replacement that DIED — the supervisor reports a death, not a crash). Do not "fix" it with `expect()`: a parent that panics over a child that died on purpose loses the very rescue it was there for. **Runnable:** `tests/misuse_dead_child.rs`.
 
 ### Threat model (read this before you trust the wire)
 
