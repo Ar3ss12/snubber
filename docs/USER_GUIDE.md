@@ -88,6 +88,8 @@ guard.commit();     // success: disarm the rollback
 
 How it works: the guard owns your rollback closure. `commit()` disarms it (success path). If the scope exits any other way, `Drop` runs the closure. This relies on stack unwinding — the normal Rust panic and `?` path — so it costs single-digit nanoseconds when nothing fails (including the drop of every owned field; measured figures: [BENCHMARKS.md](../BENCHMARKS.md)).
 
+**Runnable:** `tests/misuse_guard_lifecycle.rs` — the guard settles EXACTLY ONCE: a FORGOTTEN guard keeps its slot (a visible stuck state, never a silent free slot), a commit runs no rollback, an implicit drop runs it once, a timeout settles once (and is not counted as a drop), and every started transaction is accounted for exactly once.
+
 ### Rules for the rollback closure:
 1. **Safe to run twice:** Releasing a button twice is fine; sending money twice is not — put terminal forward actions in `commit()`.
 2. **Fast and non-blocking:** Atomic stores, event flags, non-blocking sends.
@@ -95,6 +97,8 @@ How it works: the guard owns your rollback closure. `commit()` disarms it (succe
 4. **Memory ordering:** The node's mutex protects node books only. Every guard runs a `SeqCst` fence before the rollback body (free on x86/x64) — but a fence pairs with NOTHING. If your rollback publishes to shared state that another thread reads, pair it yourself: store with `Release`, load with `Acquire` (or guard the state with your own lock). `Relaxed`×2 reads stale data.
 5. **Bind resource to guard:** Wrap the handle in `Protected::new(res, guard)` — `commit()` disarms the guard and returns the resource; any other exit executes rollback and drops the resource. Post-crash access becomes a compile error, not a forgotten `if`.
 6. **Seal the scope:** Prefer `node.scoped_sealed(rb, work)` where thread-leakage is the threat — the `!Send` `ScopeToken` makes `spawn` with context a compile error (E0277).
+
+**Runnable:** `tests/misuse_rollback_contract.rs` — the first MUST, made executable: `check_idempotent` applies the body TWICE, an idempotent body leaves the same state, a non-idempotent one applies twice — the shape of the double spend.
 7. **Never suppress guard drop:** Never use `std::mem::forget` on guards. A guard owns node references and telemetry allocations. Disarming is done strictly through `commit()`. `commit()` marks the transaction settled while allowing the guard's inner fields to cleanly release their allocations upon leaving scope.
 
 ### Watching a rollback from outside
@@ -410,10 +414,14 @@ match node.enter_auto(|| release_locks()) {
 }
 ```
 
+**Runnable:** `tests/misuse_admission_map.rs` — the refusal MAP: a rate limit is not a bulkhead full (own column, no mirroring), a replayed packet is IGNORED (not retried), an oversized payload never reaches the hardware, a dead backend fails FAST (never sleeps), and every refusal maps to exactly one reaction.
+
 ### Presets
 - `SnubberNode::desktop(name)` — single-flight (`max_in_flight: 1`) with breaker, optimized for GUI apps.
 - `SnubberNode::embedded(name)` — tight and quiet, zero noise, for embedded/firmware.
 - `SnubberNode::server(name)` — wide bulkhead plus windowed-batch breaker for backend daemons.
+
+**The breaker has THREE trip triggers, and `0` means OFF only when EVERY one of them is off.** The STREAK (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch PERCENTAGE (`failure_rate(window, percent)`, off at `window == 0`) and the fault POLICY (`Panic -> TripBreaker`). The policy trip honors the OFF switch only when the streak AND the window are BOTH off — so `trip_after_failures(0)` alone with an armed window still isolates the node on the FIRST panic report. That is the "1 of 40000" trap: a node that asked for no isolation isolates itself, and every later request gets `BreakerOpen`. **Runnable:** `tests/misuse_breaker_off.rs` — both sides of the trap, measured.
 
 ### Selective Pass-Through (Canary Law, Tests-Only)
 
@@ -448,6 +456,8 @@ worker_node.scoped_checked(&params, validate, || {}, |_| {
     // 3. Only after exiting this closure is the slot released (in_flight = 0).
 })?;
 ```
+
+**Measured:** `tests/misuse_scope_traps.rs` — the trap is measured (the bulkhead says one free slot while the worker still runs), and the three honest shapes are pinned: the PROBE releases its slot at admission, the HOLDING entry books it until the settle, `spawn_guarded` holds it for the whole worker.
 
 Millisecond physics of the race condition:
 

@@ -179,6 +179,7 @@ impl From<LeaseEvent> for LeaseDelivery {
 }
 
 /// The outcome of one lease send.
+#[must_use = "LeaseSend names whether the reaper will see the event -- a dropped 'Full' is a LOST compensation, count it, never drop it"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaseSend {
     /// The reaper will see the event.

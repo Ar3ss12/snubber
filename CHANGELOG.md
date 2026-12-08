@@ -65,6 +65,49 @@ minor checks failed`) as a gate failure. Both are fixed in the twins.
   dependency): the crate ships no executor, so an example that awaits a crate
   future brings its own.
 
+### Tests (the misuse family)
+
+Five new suites that assert the WRONG USE, not only the right one — the
+carelessness a caller makes ONCE, and the reaction that follows it:
+
+- `tests/misuse_admission_map.rs` (7) — the refusal MAP: a rate limit is not
+  a bulkhead full (own column, no mirroring), a replayed packet is IGNORED
+  (not retried, `retry_after_ms == 0`), an oversized payload never reaches
+  the hardware (no slot burned), a dead backend fails FAST (never sleeps),
+  every refusal maps to exactly one reaction, and the books conserve
+  (`admission_total == total_started + shed_total`).
+- `tests/misuse_guard_lifecycle.rs` (7) — the guard settles EXACTLY ONCE: a
+  FORGOTTEN guard still holds its slot (a visible stuck state, never a silent
+  free slot), a commit runs no rollback, an implicit drop runs it once, a
+  timeout settles it once (and is not counted as a drop), the flight recorder
+  keeps the newest events and survives a zero size, and every started
+  transaction is accounted for exactly once.
+- `tests/misuse_scope_traps.rs` (6) — WHO DOES THE WORK TAKES THE SLOT: the
+  `scoped` + `thread::spawn` trap is MEASURED (the bulkhead says one free slot
+  while the worker still runs), and the three honest shapes are pinned (the
+  probe releases its slot at admission, the holding entry books it until the
+  settle, `spawn_guarded` holds it for the whole worker).
+- `tests/misuse_breaker_off.rs` (4) — the breaker OFF trap: `0` means OFF
+  only when EVERY trigger is off. A fully disabled breaker never trips (the
+  policy trip honors the switch) and still books its faults; a disabled
+  STREAK with an armed WINDOW still isolates the node on the first panic —
+  the "1 of 40000" trap, pinned.
+- `tests/misuse_rollback_contract.rs` (3) — the rollback contract's first MUST
+  (`check_idempotent` was shipped but never used): an idempotent body leaves
+  the same state twice, a non-idempotent one applies twice — the shape of
+  the double spend.
+
+### Added
+
+- `LeaseSend` and `ResourceSend` are now `#[must_use]`: a dropped "Full" is a
+  lost compensation / a lost teardown, and the compiler is the only guard
+  that never sleeps. The attribute found a REAL dropped verdict in the
+  existing `tests/lease_receiver.rs` on the day it landed.
+- `tests/doc_sync.rs::test_the_verdict_types_stay_must_use` — the verdict
+  types (`EnterError`, `SnubberError`, `Refusal`, `TimeoutCheck`, `LeaseSend`,
+  `ResourceSend`, `ErasedGuard`) must keep their `#[must_use]`: remove one and
+  the whole class of silent mistakes comes back.
+
 ### Fixed
 
 - `scripts/check_test_count.sh` floor 450 -> 700 (it still tracked a suite
@@ -89,8 +132,8 @@ minor checks failed`) as a gate failure. Both are fixed in the twins.
 
 ### Test count
 
-The suite is now **795 passed / 0 failed / 7 ignored** (83 unit + 664
-integration in 87 files + 48 doc-tests).
+The suite is now **823 passed / 0 failed / 7 ignored** (83 unit + 692
+integration in 92 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line

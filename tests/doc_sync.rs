@@ -3541,3 +3541,39 @@ fn test_the_readme_example_table_matches_the_examples_on_disk() {
         "TRIPWIRE FIRED: the README links {checked} examples but {listed} are on disk -- the table and the tree disagree"
     );
 }
+
+/// The verdict types must stay `#[must_use]`: a dropped verdict is a
+/// SILENT bug, and the compiler is the only guard that never sleeps.
+///
+/// A careless caller writes `let _ = node.enter_auto(..)?;` and never
+/// learns why the request was refused. The `#[must_use]` on the verdict
+/// (and on the `Result` that carries it) is what turns that silence into
+/// a build warning. Drop one attribute and the whole class of mistakes
+/// comes back -- so the attribute is pinned here.
+#[test]
+fn test_the_verdict_types_stay_must_use() {
+    let cases: &[(&str, &str)] = &[
+        ("src/node.rs", "pub enum EnterError"),
+        ("src/node.rs", "pub enum SnubberError<E>"),
+        ("src/node.rs", "pub enum TimeoutCheck"),
+        ("src/async_engine/gate.rs", "pub enum Refusal"),
+        ("src/async_engine/lease.rs", "pub enum LeaseSend"),
+        ("src/async_engine/resource.rs", "pub enum ResourceSend"),
+        ("src/erased.rs", "pub struct ErasedGuard"),
+    ];
+    for (path, decl) in cases {
+        let src = read_doc(path);
+        let idx = src.find(decl).unwrap_or_else(|| {
+            panic!("TRIPWIRE FIRED: {path} no longer declares {decl} -- re-pin the verdict list")
+        });
+        let marked = src[..idx]
+            .lines()
+            .rev()
+            .take(12)
+            .any(|line| line.trim_start().starts_with("#[must_use"));
+        assert!(
+            marked,
+            "TRIPWIRE FIRED: {decl} lost its #[must_use] -- a dropped verdict is a silent bug"
+        );
+    }
+}

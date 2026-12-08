@@ -60,6 +60,7 @@ use core::task::{Context, Poll};
 use std::sync::Arc;
 
 /// The outcome of one resource hand-off.
+#[must_use = "ResourceSend names whether the reaper will close the resource -- a dropped 'Full' is a LOST teardown, count it, never drop it"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceSend {
     /// The reaper owns the resource now.

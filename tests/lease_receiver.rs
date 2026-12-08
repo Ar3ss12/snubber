@@ -69,7 +69,11 @@ fn recv_blocks_until_an_event_arrives() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
     let sender = std::thread::spawn(move || {
         ready_rx.recv().expect("the reader is ready");
-        tx.send(event(9, 3));
+        assert_eq!(
+            tx.send(event(9, 3)),
+            LeaseSend::Sent,
+            "the event must LAND: a dropped verdict is a lost compensation"
+        );
     });
     ready_tx.send(()).expect("handshake");
     let delivery = rx.recv().expect("the event arrives");
