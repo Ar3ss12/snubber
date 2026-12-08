@@ -133,6 +133,9 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 | 19 | [Worker pool](examples/19_worker_pool.rs) | N lineages per pool, `--mixed` and `--lease-ms` storms |
 | 20 | [Rollback budget](examples/20_rollback_budget.rs) | A wedged rollback body named from outside the lock |
 | 21 | [Private protocol channel](examples/21_private_protocol_channel.rs) | stdout carries frames, stderr carries logs |
+| 22 | [Lease reaper](examples/22_lease_reaper.rs) | One owner per failure; the slot outlives the death |
+| 23 | [Async resource](examples/23_async_resource.rs) | The guard owns the transaction, the resource is yours |
+| 24 | [Diagnostics triage](examples/24_diagnostics_triage.rs) | The node-level gate sees what the fixed frame cannot |
 
 ---
 

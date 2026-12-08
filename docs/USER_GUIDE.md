@@ -1167,6 +1167,12 @@ sender counts the losses too (`dropped_full()` / `dropped_gone()`).
 same `LeaseEvent`. Its `Drop` counts the overflow legs instead of discarding
 them.
 
+**Runnable:** `examples/22_lease_reaper.rs` runs the whole law on one
+node: the happy path is silent, the honest `Err` compensates IN PLACE
+(`scoped_async`), a dead stack flies ONE event to a reaper, the slot stays
+held until the reaper acknowledges, and a delivery dropped without the
+acknowledgement is booked as UNCOMPENSATED.
+
 **The receiving half is OURS too.** `LeaseReceiver` is not a
 `std::sync::mpsc::Receiver`: it carries `core::task::Waker`s, so a reaper
 can WAIT for a death without a spin, without a sleep and without a foreign
@@ -1327,6 +1333,11 @@ ended, and a node that cannot see that lies in its shutdown barrier (see
 died inside `stream.shutdown().await` and a reaper that forgot to
 acknowledge look the same to the crate, and the resource may be HALF
 closed. The crate does not assume the best.
+
+**Runnable:** `examples/23_async_resource.rs` -- a node-bound resource
+channel: the hand-off at the dead stack, the teardown IN PLACE, the
+acknowledgement, and the two columns the node keeps (`pending_teardowns()`,
+`unfinished_teardowns()`) plus the strict barrier `is_quiescent()`.
 
 **The ORDER inside `scoped_async`.** The hand-off happens at `Drop` --
 that is, when the OWNING frame dies -- so inside an async scope it
@@ -1510,6 +1521,10 @@ NODE-level scan is the one that sees them:
 | `find_anomalies_for_node(&node, &policy)` | the snapshot verdict PLUS the node's own columns |
 | `assert_no_anomalies!(&node)` | the CI gate -- now the node-level scan |
 | `write_triage_node(&mut out, &node)` | the triage card PLUS a `live` line, and `CRIT` when the protection broke |
+
+**Runnable:** `examples/24_diagnostics_triage.rs` -- a planned abort whose
+delivery nobody acknowledged: the faults line reads all zeros, the live line
+reads `uncompensated=1`, and the card still says `verdict=CRIT`.
 
 Two new verdicts: `Uncompensated` (a delivery whose compensation nobody
 proved) and `UnfinishedTeardown` (a teardown nobody proved finished).
@@ -2690,6 +2705,10 @@ write_triage(&mut card, &snubber::NodeLabel::new("worker"), &snap)?;
 //   queue    depth=0 cap=64 (0%)
 //   tape     events=6 last=4/77@12
 ```
+
+**Runnable:** `examples/24_diagnostics_triage.rs` -- the card, the node-level
+scan, the multi-node set, the ordered teardown (`RankedSet`) and the flight
+recorder (`FlightTape`).
 
 `verdict=CRIT` on any catastrophic fault, `WARN` on shedding, a missed
 pulse, a non-closed breaker, memory pressure, or a full waiter queue,

@@ -2991,9 +2991,7 @@ fn test_the_release_path_has_two_flavors_that_agree() {
         // carries the escape `\n` before the closing quote; the fingerprint
         // itself ends at the escape. A backslash cannot occur inside the
         // fingerprint (letters, `=`, `,` and spaces only).
-        let end = rest
-            .find(['"', '\'', '\\', '\n'])
-            .unwrap_or(rest.len());
+        let end = rest.find(['"', '\'', '\\', '\n']).unwrap_or(rest.len());
         rest[..end].trim().to_string()
     };
     let sh_fp = fingerprint("scripts/release.sh");
@@ -3474,5 +3472,72 @@ fn test_the_user_guide_examples_match_the_api() {
     assert!(
         guide.contains("register_as("),
         "TRIPWIRE FIRED: docs/USER_GUIDE.md lost the register_as example."
+    );
+}
+
+/// The README example table must match the examples ON DISK.
+///
+/// A new example nobody lists is invisible; a table row that points at a
+/// file that moved is a broken link. The README is the showcase of the
+/// tree, so the tree and the showcase must agree -- in BOTH directions.
+#[test]
+fn test_the_readme_example_table_matches_the_examples_on_disk() {
+    let readme = read_doc("README.md");
+    let dir = std::path::Path::new("examples");
+
+    // 1. Every example on disk is listed in the table.
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .expect("the examples directory exists")
+        .filter_map(|entry| {
+            let path = entry.expect("a readable directory entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                return None;
+            }
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(std::string::ToString::to_string)
+        })
+        .collect();
+    files.sort();
+    // The KILL HARNESS is a TOOL, not a showcase: the CI stress lanes and
+    // the supervisor tests drive it by name, and it kills OS processes.
+    let harness = "process_termination_loop.rs";
+    let mut listed = 0usize;
+    for file in &files {
+        if file == harness {
+            continue;
+        }
+        assert!(
+            readme.contains(&format!("examples/{file}")),
+            "TRIPWIRE FIRED: examples/{file} is not in the README table -- a new example nobody can find"
+        );
+        listed += 1;
+    }
+    assert!(
+        listed >= 24,
+        "TRIPWIRE FIRED: the README table lists {listed} examples -- the showcase shrank"
+    );
+
+    // 2. Every link the README carries points at a file that exists.
+    let mut checked = 0usize;
+    let mut cursor = 0usize;
+    while let Some(offset) = readme[cursor..].find("examples/") {
+        let start = cursor + offset + "examples/".len();
+        let rest = &readme[start..];
+        let end = rest.find([')', ' ', '\r', '\n']).unwrap_or(rest.len());
+        let link = &rest[..end];
+        cursor = start + end;
+        if !link.ends_with(".rs") {
+            continue;
+        }
+        assert!(
+            dir.join(link).exists(),
+            "TRIPWIRE FIRED: the README links examples/{link}, which is not on disk"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= listed,
+        "TRIPWIRE FIRED: the README links {checked} examples but {listed} are on disk -- the table and the tree disagree"
     );
 }

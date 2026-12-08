@@ -47,6 +47,24 @@ minor checks failed`) as a gate failure. Both are fixed in the twins.
   the twin pairs exist, the two fingerprints are identical, the two
   suite-count floors are identical, and CI runs the parity lane.
 
+### Examples
+
+- `examples/22_lease_reaper.rs` — the lease law on ONE node: one owner per
+  failure (the honest `Err` compensates in place, a dead stack flies ONE
+  event), the slot held until the reaper acknowledges, and the UNCOMPENSATED
+  verdict for a delivery nobody proved.
+- `examples/23_async_resource.rs` — the resource half: the hand-off at the
+  dead stack, the async teardown in place, the acknowledgement, and the
+  node-bound columns (`pending_teardowns()` / `unfinished_teardowns()` /
+  `is_quiescent()`).
+- `examples/24_diagnostics_triage.rs` — the node-level gate: a planned abort
+  whose delivery nobody acknowledged reads `verdict=CRIT` with an ALL-ZERO
+  faults line, plus the multi-node set, the ordered teardown and the flight
+  recorder.
+- `examples/_shared/executor.rs` — a tiny std-only `block_on` (no Tokio, no
+  dependency): the crate ships no executor, so an example that awaits a crate
+  future brings its own.
+
 ### Fixed
 
 - `scripts/check_test_count.sh` floor 450 -> 700 (it still tracked a suite
@@ -62,9 +80,16 @@ minor checks failed`) as a gate failure. Both are fixed in the twins.
   5 steps) and ignored `TEST_JOBS`, so the small-RAM box could not cap the
   cargo parallelism on Windows.
 
+### Documentation
+
+- `docs/USER_GUIDE.md` — the lease law (§7, §7b, §7e) and the triage card
+  (Layer 5) now name their runnable examples, so every contract in the
+  guide has a program that proves it.
+- `README.md` — the example table carries the three new rows.
+
 ### Test count
 
-The suite is now **794 passed / 0 failed / 7 ignored** (83 unit + 663
+The suite is now **795 passed / 0 failed / 7 ignored** (83 unit + 664
 integration in 87 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
