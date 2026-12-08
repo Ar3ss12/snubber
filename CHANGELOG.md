@@ -4,6 +4,68 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
+## Unreleased
+
+The release path now exists in TWO flavors, and the two are held together by
+one machine-checkable fingerprint.
+
+`scripts/release.sh` and `scripts/release.ps1` run the same battery (fmt,
+clippy, `cargo doc -D warnings`, the full suite + the count gate, the
+architectural compile gates + the gate verdict, the three ignored release
+lanes, the release identity gate, `cargo publish --dry-run`) and publish the
+SAME line:
+
+    PARITY: steps=fmt,clippy,doc,suite,count,gates,lanes,identity,dryrun lanes=3
+
+CI compares the two fingerprints, and `tests/doc_sync.rs` compares the two
+SOURCES — so a step added to one flavor only turns the lane red BEFORE the
+release, not after it. The release-path scripts that had no PowerShell twin
+now have one: `check_release_tag.ps1`, `check_test_count.ps1`,
+`release_gate_verdict.ps1`, `bench_gate.ps1` and `release.ps1`.
+
+The Windows host that cut 0.9.0 has no WSL, so the release battery ran there
+in a hand-ported PowerShell copy. That copy earned its keep immediately: it
+found two defects the POSIX flavor never had — a UTF-16 log from a
+PowerShell redirect (the gate verdict read it as an empty file) and a
+case-insensitive `FAIL` scan that read the semver summary (`2 major and 0
+minor checks failed`) as a gate failure. Both are fixed in the twins.
+
+### Added
+
+- `scripts/release.ps1` — the Windows release battery, with the same
+  fingerprint as the POSIX flavor.
+- `scripts/check_release_tag.ps1`, `scripts/check_test_count.ps1`,
+  `release_gate_verdict.ps1`, `scripts/bench_gate.ps1` — the PowerShell
+  twins of the four release-path gates.
+- `scripts/README.md` — what each script gates, which twin it has, and the
+  one fingerprint the two flavors must agree on.
+- CI: a `Release Path Gate (PowerShell 5.1 flavor)` step (the identity gate,
+  the count gate and the gate verdict, on Windows) and a
+  `Release Path Flavor Parity (.sh vs .ps1)` step (the two fingerprints
+  compared).
+- `tests/doc_sync.rs::test_the_release_path_has_two_flavors_that_agree` —
+  the twin pairs exist, the two fingerprints are identical, the two
+  suite-count floors are identical, and CI runs the parity lane.
+
+### Fixed
+
+- `scripts/check_test_count.sh` floor 450 -> 700 (it still tracked a suite
+  from the 0.6.12 audit); the PowerShell twin carried 700 already, so the
+  two flavors disagreed about what counts as a broken parse.
+- `scripts/check_release_tag.sh` exit code for `no tag reachable in CI` 1 ->
+  2, matching the PowerShell twin (2 = gate misconfiguration, not drift).
+- The CI release-path step passed a hard-coded `0` as the compile-gate exit
+  code to the verdict script, so a reduced-coverage run (a SKIP) read as a
+  pass — exactly what the verdict script exists to catch. It now reads the
+  REAL exit code of the PowerShell gate run.
+- `scripts/release.ps1` step counter said 4 for the fast mode (the mode runs
+  5 steps) and ignored `TEST_JOBS`, so the small-RAM box could not cap the
+  cargo parallelism on Windows.
+
+### Test count
+
+The suite is now **794 passed / 0 failed / 7 ignored** (83 unit + 663
+integration in 87 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line

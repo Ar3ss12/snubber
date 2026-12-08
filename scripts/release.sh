@@ -6,24 +6,30 @@
 # Steps (full run):
 #   1. cargo fmt --check
 #   2. clippy on all targets/features with -D warnings
-#   3. full suite INCLUDING doctests + README badge drift gate (one run)
-#   4. architectural compile gates (Gate 6 SKIP is local-only; CI has teeth)
-#   5. release ignored lanes: pool storms + breaker churn, termination storm,
+#   3. cargo doc with -D warnings (the docs are a published surface)
+#   4. full suite INCLUDING doctests + README badge drift gate (one run)
+#   5. architectural compile gates (Gate 6 SKIP is local-only; CI has teeth)
+#   6. release ignored lanes: pool storms + breaker churn, termination storm,
 #      rollback wedge canary
-#   6. release identity gate (Cargo.toml vs latest tag vs CHANGELOG.md)
-#   7. cargo publish --dry-run
+#   7. release identity gate (Cargo.toml vs latest tag vs CHANGELOG.md)
+#   8. cargo publish --dry-run
 #
 # Usage:
 #   bash scripts/release.sh               # full sequence
-#   bash scripts/release.sh --fast        # steps 1-4 only (pre-commit check)
-#   bash scripts/release.sh --skip-publish # steps 1-6 (post-publish re-verify:
+#   bash scripts/release.sh --fast        # steps 1-5 only (pre-commit check)
+#   bash scripts/release.sh --skip-publish # steps 1-7 (post-publish re-verify:
 #                                          # a dry run fails once the version
 #                                          # is already on crates.io)
+#   bash scripts/release.sh --parity      # fingerprint only (cheap CI check)
 #   TEST_JOBS=2 bash scripts/release.sh
 #   STRESS_TARGET_KILLS=25 bash scripts/release.sh
 #
-# Run the full sequence on a CLEAN tree: step 7 refuses a dirty package.
+# Run the full sequence on a CLEAN tree: step 8 refuses a dirty package.
 # Exit codes: 0 green, 1 a named step failed.
+#
+# The FINGERPRINT line below is the parity contract: the .sh and the .ps1
+# flavor (scripts/release.ps1) must publish the SAME line, or the two rule
+# sets have drifted.
 
 set -euo pipefail
 
@@ -35,11 +41,9 @@ MODE="full"
 case "${1:-}" in
     --fast) MODE="fast" ;;
     --skip-publish) MODE="nopublish" ;;
+    --parity) MODE="parity" ;;
     "") ;;
-    *)
-        echo "usage: bash scripts/release.sh [--fast|--skip-publish]" >&2
-        exit 2
-        ;;
+    *) echo "usage: bash scripts/release.sh [--fast|--skip-publish|--parity]" >&2; exit 2 ;;
 esac
 
 # Plain string (not an array): keeps `set -u` safe on bash 3.2, where an
@@ -53,9 +57,9 @@ LOG_DIR="${REPO_ROOT}/target/release-gate"
 mkdir -p "${LOG_DIR}"
 
 case "${MODE}" in
-    fast) TOTAL=4 ;;
-    nopublish) TOTAL=6 ;;
-    *) TOTAL=7 ;;
+    fast) TOTAL=5 ;;
+    nopublish) TOTAL=7 ;;
+    *) TOTAL=8 ;;
 esac
 STEP=0
 
@@ -69,13 +73,19 @@ die() {
     exit 1
 }
 
+# The parity fingerprint: the two flavors must print it identically.
+printf 'PARITY: steps=fmt,clippy,doc,suite,count,gates,lanes,identity,dryrun lanes=3\n'
+if [ "${MODE}" = "parity" ]; then
+    exit 0
+fi
+
 # Gate-log verdict lives in its own script so it can be exercised against
 # crafted logs: a real `FAIL:` stops the release even when the tolerated
 # local semver SKIP is present, and an unexpected SKIP fails too.
 
-# A green `0 passed` on an ignored lane means the lane never ran (a
-# renamed test, a cfg'd-out module, a target-filter typo) — a silent
-# hole in the release gate. Require executed tests (passed + failed) > 0.
+# A green `0 passed` on an ignored lane means the lane never ran (a renamed
+# test, a cfg'd-out module, a target-filter typo) -- a silent hole in the
+# release gate. Require executed tests (passed + failed) > 0.
 require_executed_tests() {
     local log="$1" lane="$2" executed
     executed=$(awk -F'[ ;]' '/^test result:/{p+=$4; f+=$6} END{print p+f}' "${log}")
@@ -86,8 +96,7 @@ require_executed_tests() {
 }
 
 run_ignored_lane() {
-    local log="$1"
-    shift
+    local log="$1" lane="$2"; shift 2
     STRESS_TARGET_KILLS="${STRESS_TARGET_KILLS:-50}" \
         cargo test ${JOBS} --release --locked "$@" \
         >"${log}" 2>&1 ||
@@ -95,7 +104,7 @@ run_ignored_lane() {
             tail -n 40 "${log}"
             die "release ignored lane failed (log: ${log})"
         }
-    require_executed_tests "${log}" "$*"
+    require_executed_tests "${log}" "${lane}"
 }
 
 step "cargo fmt --check"
@@ -103,6 +112,9 @@ cargo fmt --check || die "formatting drift (run: cargo fmt)"
 
 step "clippy (-D warnings, all targets/features)"
 cargo clippy ${JOBS} --locked --all-targets --all-features -- -D warnings || die "clippy"
+
+step "cargo doc (-D warnings)"
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features || die "cargo doc"
 
 step "full suite + doctests + badge"
 CARGO_TERM_COLOR=never cargo test ${JOBS} --locked --all-features --color never \
@@ -127,21 +139,21 @@ if [ "${MODE}" = "fast" ]; then
 fi
 
 step "release ignored lanes"
-run_ignored_lane "${LOG_DIR}/lane_storms.log" \
+run_ignored_lane "${LOG_DIR}/lane_storms.log" "pool+lease+mixed+breaker" \
     --test supervisor_pool_stress \
     --test supervisor_pool_stress_lease \
     --test supervisor_pool_stress_mixed \
     --test stress_breaker_churn \
     -- --ignored
 
-run_ignored_lane "${LOG_DIR}/lane_termination.log" \
+run_ignored_lane "${LOG_DIR}/lane_termination.log" "termination storm" \
     --test supervisor_termination \
     -- --ignored
 
 # The rollback canary wedges a child on purpose: the lane must require the
 # child to name its own RollbackStall before the parent kills it, and
 # `require_executed_tests` refuses a lane that ran nothing.
-run_ignored_lane "${LOG_DIR}/lane_rollback.log" \
+run_ignored_lane "${LOG_DIR}/lane_rollback.log" "rollback canary" \
     --test rollback_guardrails \
     -- --ignored
 

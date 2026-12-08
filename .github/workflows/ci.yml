@@ -243,11 +243,16 @@ jobs:
             cat target/gates-sh.log
             exit 1
           }
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_compile_gates.ps1 > target/gates-ps.log 2>&1 || {
+          set +e
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_compile_gates.ps1 > target/gates-ps.log 2>&1
+          PS_GATES_EXIT=$?
+          set -e
+          echo "$PS_GATES_EXIT" > target/gates-ps.exit
+          if [ "$PS_GATES_EXIT" != "0" ]; then
             echo "::error title=gate parity::.ps1 flavor failed"
             cat target/gates-ps.log
             exit 1
-          }
+          fi
           SH_LINE="$(grep -E '^PARITY:' target/gates-sh.log | tail -n 1)"
           PS_LINE="$(grep -E '^PARITY:' target/gates-ps.log | tail -n 1)"
           echo "sh: ${SH_LINE:-<missing>}"
@@ -261,6 +266,46 @@ jobs:
             exit 1
           fi
 
+      - name: Release Path Gate (PowerShell 5.1 flavor)
+        # The release path (identity, suite count, gate verdict) exists in
+        # two flavors. The .sh flavor never runs on Windows; without this
+        # step the PS-specific rot would be invisible -- the same argument
+        # as the invariant gates above.
+        #
+        # The gate verdict reads the REAL exit code of the PowerShell gate
+        # run: a hard-coded 0 would turn a reduced-coverage run (a SKIP) into
+        # a pass, which is exactly what the verdict script exists to catch.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_release_tag.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_test_count.ps1 target/test-suite.log
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release_gate_verdict.ps1 target/gates-ps.log "$(cat target/gates-ps.exit)"
+
+      - name: Release Path Flavor Parity (.sh vs .ps1)
+        # The release battery exists in two flavors, and each only ever saw
+        # its own rule set: the .sh flavor runs on Linux, the .ps1 flavor
+        # on Windows. Both publish the same fingerprint (steps + lanes), so
+        # a step added to one flavor only turns the lane red.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/release.sh --parity > target/release-sh.log 2>&1
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Mode parity > target/release-ps.log 2>&1
+          SH_LINE="$(grep -E '^PARITY:' target/release-sh.log | tail -n 1)"
+          PS_LINE="$(grep -E '^PARITY:' target/release-ps.log | tail -n 1)"
+          echo "sh: ${SH_LINE:-<missing>}"
+          echo "ps: ${PS_LINE:-<missing>}"
+          if [ -z "${SH_LINE}" ] || [ -z "${PS_LINE}" ]; then
+            echo "::error title=release path parity::missing PARITY fingerprint"
+            exit 1
+          fi
+          if [ "${SH_LINE}" != "${PS_LINE}" ]; then
+            echo "::error title=release path parity::flavors disagree"
+            exit 1
+          fi
       - name: Verify Release Build Performance
         run: cargo build --release --locked
 

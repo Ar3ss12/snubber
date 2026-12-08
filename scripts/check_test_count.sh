@@ -85,10 +85,12 @@ if [ "$runs" -eq 0 ]; then
 fi
 
 # A positive floor turns parse regressions and empty runs into failures. The
-# floor tracks the current suite (467 passed after the 0.6.12 audit fixes)
+# floor tracks the current suite (793 passed on the 0.9.0 tree)
 # instead of the old 300: a `cfg` slip that silently drops a third of the
-# tests must fail, not clear a bar set when the suite was smaller.
-FLOOR=450
+# tests must fail, not clear a bar set when the suite was smaller. The
+# PowerShell twin carries the SAME floor: two floors are two truths, and the
+# weaker one wins.
+FLOOR=700
 # `cargo test` counts ignored native lanes and ignored doctests. Seven are
 # observed (six release/storm lanes plus one ignored doctest); a rising count
 # means a test quietly stopped running on the default path.

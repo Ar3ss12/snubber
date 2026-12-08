@@ -2931,6 +2931,112 @@ fn test_powershell_scripts_are_pure_ascii() {
     );
 }
 
+/// The release path has TWO flavors: a POSIX `.sh` and a Windows PowerShell
+/// `.ps1`. Each flavor was previously seen only on its own OS -- the `.sh`
+/// flavor on Linux, the `.ps1` flavor on Windows -- so a step added to one
+/// and forgotten in the other stayed invisible until a release on the other
+/// platform. The 0.9.0 release itself ran the `.sh` battery in a hand-ported
+/// PowerShell copy, and that copy found two real bugs the POSIX flavor had
+/// none of (a UTF-16 log from a PowerShell redirect, a case-insensitive
+/// `FAIL` scan that read the semver summary as a gate failure).
+///
+/// The tripwire closes the class:
+///
+/// 1. Every release-path script has BOTH flavors on disk -- a missing twin
+///    is a hole in one platform's release gate.
+/// 2. The two release drivers publish the SAME fingerprint (the step list
+///    and the lane count). CI compares the printed lines; this test compares
+///    the sources, so the drift is caught before the release, not after it.
+/// 3. The suite-count gate carries the SAME floor in both flavors. Two
+///    floors are two truths, and the weaker one wins silently.
+/// 4. The CI workflow actually runs the parity lane. A fingerprint nobody
+///    compares is a comment.
+#[test]
+fn test_the_release_path_has_two_flavors_that_agree() {
+    // 1. The twin pairs. Each entry is (POSIX, PowerShell).
+    let pairs = [
+        ("scripts/release.sh", "scripts/release.ps1"),
+        (
+            "scripts/check_release_tag.sh",
+            "scripts/check_release_tag.ps1",
+        ),
+        (
+            "scripts/check_test_count.sh",
+            "scripts/check_test_count.ps1",
+        ),
+        (
+            "scripts/release_gate_verdict.sh",
+            "scripts/release_gate_verdict.ps1",
+        ),
+        ("scripts/bench_gate.sh", "scripts/bench_gate.ps1"),
+    ];
+    for (sh, ps) in pairs {
+        for path in [sh, ps] {
+            assert!(
+                std::path::Path::new(path).exists(),
+                "TRIPWIRE FIRED: {path} is gone -- the release path needs BOTH a POSIX \
+                 and a PowerShell flavor, or one platform ships an ungated release."
+            );
+        }
+    }
+
+    // 2. The fingerprint both drivers publish.
+    let fingerprint = |path: &str| -> String {
+        let src = read_doc(path);
+        let idx = src.find("PARITY: steps=").unwrap_or_else(|| {
+            panic!("{path} publishes no PARITY fingerprint -- the two flavors cannot be compared")
+        });
+        let rest = &src[idx + "PARITY: ".len()..];
+        // The POSIX flavor prints the line through `printf`, so the source
+        // carries the escape `\n` before the closing quote; the fingerprint
+        // itself ends at the escape. A backslash cannot occur inside the
+        // fingerprint (letters, `=`, `,` and spaces only).
+        let end = rest
+            .find(['"', '\'', '\\', '\n'])
+            .unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    };
+    let sh_fp = fingerprint("scripts/release.sh");
+    let ps_fp = fingerprint("scripts/release.ps1");
+    assert_eq!(
+        sh_fp, ps_fp,
+        "TRIPWIRE FIRED: the release flavors disagree -- .sh runs '{sh_fp}', .ps1 runs \
+         '{ps_fp}'. One of them gained a step the other never executes."
+    );
+    assert!(
+        sh_fp.contains("lanes=3"),
+        "TRIPWIRE FIRED: the release fingerprint no longer names the three ignored lanes \
+         ({sh_fp}) -- the lane count is the contract with the release lanes"
+    );
+
+    // 3. The suite-count floor, in both flavors.
+    let sh = read_doc("scripts/check_test_count.sh");
+    let ps = read_doc("scripts/check_test_count.ps1");
+    let sh_floor = sh
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("FLOOR="))
+        .unwrap_or_else(|| panic!("scripts/check_test_count.sh has no FLOOR line"));
+    let ps_floor = ps
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("$Floor ="))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("scripts/check_test_count.ps1 has no $Floor line"));
+    assert_eq!(
+        sh_floor, ps_floor,
+        "TRIPWIRE FIRED: the suite-count floors differ -- .sh wants {sh_floor}, .ps1 wants \
+         {ps_floor}. The weaker floor wins silently."
+    );
+
+    // 4. CI compares the two fingerprints; a fingerprint nobody compares is
+    //    a comment.
+    let ci = read_doc(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("Release Path Flavor Parity"),
+        "TRIPWIRE FIRED: .github/workflows/ci.yml runs no release-path parity lane -- the \
+         two flavors drift apart in silence again."
+    );
+}
+
 /// F21: a wait for an event another thread produces is bounded by a
 /// WALL-CLOCK deadline, never by a retry count. `yield_now` is a scheduler
 /// hint, not a wait: a count-bounded spin can retire before the other thread

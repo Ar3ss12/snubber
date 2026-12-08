@@ -15,7 +15,10 @@
 #
 # Tags are never created here: reporting the drift is the gate's job.
 #
-# Exit codes: 0 = consistent or documented-ahead (WARN), 1 = drift.
+# Exit codes: 0 = consistent or documented-ahead (WARN), 1 = drift,
+#             2 = gate misconfiguration (no usable baseline).
+#
+# The PowerShell twin carries the SAME exit codes.
 
 set -euo pipefail
 
@@ -42,7 +45,7 @@ TAG="$(git -C "${REPO_ROOT}" describe --tags --abbrev=0 2>/dev/null || true)"
 if [ -z "${TAG}" ]; then
     if in_ci; then
         echo "[RELEASE] FAIL: no git tag reachable (CI checkout must use fetch-depth: 0)"
-        exit 1
+        exit 2
     fi
     echo "[RELEASE] SKIP: no git tag in this clone (version ${VERSION} unchecked locally)"
     exit 0
