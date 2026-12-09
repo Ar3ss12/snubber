@@ -4473,3 +4473,337 @@ fn test_the_replay_detector_is_published_as_a_window_not_a_lifetime() {
         "TRIPWIRE FIRED: the guide must NAME the window the detector can see."
     );
 }
+
+/// The tokens of a prose paragraph, with the punctuation that would glue a
+/// number to its unit removed. The tables quote their figures as `~92 ns`
+/// and `**92 ns**`; the prose quotes them BARE, and the two forms have to
+/// be read by the same oracle.
+fn prose_tokens(text: &str) -> Vec<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| match c {
+            '*' | '|' | '`' | '(' | ')' | ',' | ';' | ':' => ' ',
+            other => other,
+        })
+        .collect();
+    cleaned.split_whitespace().map(str::to_string).collect()
+}
+
+/// True when the token is a latency unit.
+fn is_latency_unit(token: &str) -> bool {
+    matches!(token, "ns" | "\u{00b5}s" | "us")
+}
+
+/// The latency figures a text quotes: every number that sits directly in
+/// front of a unit, plus every number of a slash list ("304.2 / 295.3 ns").
+fn ns_figures(text: &str) -> Vec<f64> {
+    let tokens = prose_tokens(text);
+    let mut out = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let Ok(value) = token.parse::<f64>() else {
+            continue;
+        };
+        let next = tokens.get(index + 1).map(String::as_str).unwrap_or("");
+        if is_latency_unit(next) || next == "/" {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The (p99 against median) pairs a text quotes.
+fn ns_pairs(text: &str) -> Vec<(f64, f64)> {
+    let tokens = prose_tokens(text);
+    let mut out = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token != "against" || index < 2 {
+            continue;
+        }
+        let Some(left) = tokens[index - 2].parse::<f64>().ok() else {
+            continue;
+        };
+        let Some(right) = tokens.get(index + 1).and_then(|t| t.parse::<f64>().ok()) else {
+            continue;
+        };
+        out.push((left, right));
+    }
+    out
+}
+
+/// The percentages a text quotes.
+fn percent_figures(text: &str) -> Vec<f64> {
+    let tokens = prose_tokens(text);
+    let mut out = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token != "%" {
+            continue;
+        }
+        if let Some(value) = index
+            .checked_sub(1)
+            .and_then(|j| tokens[j].parse::<f64>().ok())
+        {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The prose under a table must tell the SAME story as the table.
+///
+/// Measured 2026-12-09: the spread table in BENCHMARKS.md carried the fresh
+/// run (p99 102.0 ns for the fast path, 185.0 ns for the contended row)
+/// while the paragraph right below it still quoted an OLDER run (99.7 ns
+/// against 91.7 ns, 309.0 ns against 192.9 ns). Every `~<number>` in the
+/// TABLE is pinned to the artifact by
+/// `test_the_spread_rows_quote_their_own_measurement`; the PROSE carried no
+/// `~`, so no oracle could see it. The prose gets its own oracle now: a
+/// figure it quotes must be a figure of the artifact spread table, and a
+/// (p99 against median) pair must be the p99 and the median of ONE row,
+/// with the percentage the prose claims.
+#[test]
+fn test_the_spread_prose_quotes_the_spread_table() {
+    if evidence_absent(BENCH_ARTIFACT) {
+        return;
+    }
+    let artifact_text = read_doc(BENCH_ARTIFACT);
+    let bench_doc = read_doc("BENCHMARKS.md");
+
+    const HEADER: &str = "| Operation | Median | p90 | p99 | Worst batch | Notes |";
+    let Some(start) = artifact_text.find(HEADER) else {
+        panic!("TRIPWIRE FIRED: the bench artifact carries no spread table");
+    };
+    let after_header = start + HEADER.len();
+    let tail = match artifact_text[after_header..].find('\n') {
+        Some(offset) => &artifact_text[after_header + offset + 1..],
+        None => "",
+    };
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for line in tail.lines() {
+        if line.starts_with("|---") {
+            continue;
+        }
+        if !line.starts_with("| `") {
+            break;
+        }
+        let values: Vec<f64> = artifact_measurements(line)
+            .into_iter()
+            .map(|(value, _, _)| value)
+            .collect();
+        rows.push(values);
+    }
+    assert!(
+        rows.len() >= 40,
+        "the spread table carried only {} rows -- the table shape broke and a green result here means nothing",
+        rows.len()
+    );
+
+    // The prose block that sits DIRECTLY under the spread table.
+    let Some(doc_start) = bench_doc.find("## THE SPREAD") else {
+        panic!("TRIPWIRE FIRED: BENCHMARKS.md has no THE SPREAD section");
+    };
+    let mut prose = String::new();
+    let mut seen_table = false;
+    for line in bench_doc[doc_start..].lines().skip(1) {
+        if line.starts_with('|') {
+            seen_table = true;
+            continue;
+        }
+        if !seen_table {
+            continue;
+        }
+        if line.trim().is_empty() {
+            if prose.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if line.starts_with('#') {
+            break;
+        }
+        prose.push_str(line);
+        prose.push(' ');
+    }
+    assert!(
+        !prose.is_empty(),
+        "TRIPWIRE FIRED: BENCHMARKS.md carries no prose under the spread table"
+    );
+
+    // (1) every figure the prose quotes is a figure of the spread table.
+    for figure in ns_figures(&prose) {
+        assert!(
+            rows.iter()
+                .any(|row| row.iter().any(|value| (value - figure).abs() < 1e-9)),
+            "TRIPWIRE FIRED: the prose under THE SPREAD quotes {figure} ns, a figure of NO row of the spread table in {BENCH_ARTIFACT} -- the paragraph and the table above it tell two stories about the same run"
+        );
+    }
+
+    // (2) every (p99 against median) pair is the p99 and the median of ONE
+    // row, and the percentage the prose claims is the one they give.
+    let pairs = ns_pairs(&prose);
+    assert!(
+        pairs.len() >= 2,
+        "TRIPWIRE FIRED: the prose under THE SPREAD quotes no (p99 against median) pair -- the oracle would go vacuously green"
+    );
+    let percentages = percent_figures(&prose);
+    for (p99, median) in pairs {
+        assert!(
+            rows.iter().any(|row| {
+                row.len() >= 4
+                    && (row[0] - median).abs() < 1e-9
+                    && ((row[2] - p99).abs() < 1e-9 || (row[3] - p99).abs() < 1e-9)
+            }),
+            "TRIPWIRE FIRED: the prose under THE SPREAD quotes the pair ({p99} ns against {median} ns), which is not the p99 and the median of ONE row in {BENCH_ARTIFACT}"
+        );
+        let expected = (p99 - median) / median * 100.0;
+        assert!(
+            percentages.iter().any(|p| (p - expected).abs() <= 0.05),
+            "TRIPWIRE FIRED: the prose under THE SPREAD claims no percentage for the pair ({p99} ns against {median} ns) -- that pair is {expected:.1} % above its median"
+        );
+    }
+}
+
+/// Every latency figure quoted in the CONTENDED and COMPARISON prose must be
+/// a figure of a RECORDED run.
+///
+/// The table cells are pinned to their own artifacts by the row-pairing
+/// oracles; the PROSE was not, and it drifted: the contended paragraph
+/// quoted 195.6 ns and the comparison paragraph quoted 177 ns -- figures of
+/// NO run in the evidence tree -- while the table right above them said
+/// 160.6 ns. A reader saw four numbers for one entity. The rule now: a
+/// bare figure in those two sections is a figure of SOME artifact under
+/// docs/evidence, so a figure that no run ever produced cannot be
+/// published.
+#[test]
+fn test_the_contended_prose_figures_come_from_a_recorded_run() {
+    let dir = std::path::Path::new("docs/evidence");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        eprintln!(
+            "SKIP: docs/evidence/ is not published (the evidence is local-only) -- this oracle had nothing to check on this tree"
+        );
+        return;
+    };
+    let mut recorded: Vec<f64> = Vec::new();
+    let mut files = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        files += 1;
+        recorded.extend(ns_figures(&text));
+    }
+    assert!(
+        files >= 5,
+        "the evidence tree carried only {files} markdown artifacts -- the scan is broken"
+    );
+    assert!(
+        recorded.len() >= 200,
+        "only {} figures were read from the evidence tree -- the scan is broken",
+        recorded.len()
+    );
+
+    let bench_doc = read_doc("BENCHMARKS.md");
+    let mut checked = 0usize;
+    for heading in [
+        "## Contended Multi-Threaded Latencies",
+        "## COMPARED WITH OTHER LIBRARIES",
+    ] {
+        let Some(start) = bench_doc.find(heading) else {
+            panic!("TRIPWIRE FIRED: BENCHMARKS.md has no {heading} section");
+        };
+        let section: String = bench_doc[start..]
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for line in section.lines().filter(|line| !line.starts_with('|')) {
+            for figure in ns_figures(line) {
+                assert!(
+                    recorded
+                        .iter()
+                        .any(|value| (value - figure).abs() < 1e-9),
+                    "TRIPWIRE FIRED: {heading} quotes {figure} ns and no run under docs/evidence ever measured it -- a figure of no run is a CLAIM, not a measurement. Quote the number the artifact records."
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(
+        checked >= 10,
+        "only {checked} prose figures were checked -- the section scan broke"
+    );
+}
+
+/// The published docs must not name a STALE snapshot frame version.
+///
+/// A wire-version claim is a WIRE-FORMAT claim: a reader who trusts "v5"
+/// goes looking for a frame that does not exist. The guide scanner covered
+/// the guide; the stale tail lived elsewhere -- the API row of
+/// BENCHMARKS.md still said "pulse fields since v3; frame is v5" while the
+/// frame is v8. CHANGELOG.md is exempt: it IS the history.
+#[test]
+fn test_the_published_docs_carry_no_stale_snapshot_version() {
+    for doc in [
+        "BENCHMARKS.md",
+        "README.md",
+        "docs/USER_GUIDE.md",
+        "docs/INVARIANTS.md",
+    ] {
+        let text = read_doc(doc);
+        for stale in [
+            "frame is v5",
+            "frame is v6",
+            "frame is v7",
+            "pulse fields since v3",
+            "since v3",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "TRIPWIRE FIRED: {doc} still claims {stale} -- the snapshot frame is v{} and a stale version claim sends the reader after a frame that does not exist",
+                snubber::SNAPSHOT_VERSION
+            );
+        }
+    }
+}
+
+/// A planned abort still OWES its compensation.
+///
+/// "Planned" names the FAULT KIND, not the compensation: an abort books no
+/// fault kind, but the transaction still needs undoing, so the notice flies
+/// and the reaper MUST undo up to the stage. Only `commit()` and
+/// `scoped_async` on `Err` leave the reaper with nothing to do -- there
+/// the compensation ALREADY RAN. A newcomer who read "planned abort" next
+/// to "books no fault kind" used to conclude that a clean abort needs no
+/// reaper work; the guide must say the opposite in as many words.
+#[test]
+fn test_a_planned_abort_still_owes_its_compensation() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+    let row = guide
+        .lines()
+        .find(|line| line.starts_with("| `abort(reason)`"))
+        .expect("TRIPWIRE FIRED: the LeaseEvent table must name abort(reason)");
+    assert!(
+        row.contains("undo up to `stage`"),
+        "TRIPWIRE FIRED: the abort(reason) row must tell the reaper what to do -- a planned abort still owes a compensation: {row}"
+    );
+    assert!(
+        !row.contains("nothing to compensate"),
+        "TRIPWIRE FIRED: the abort(reason) row says there is nothing to compensate -- only commit() and scoped_async on Err leave the reaper idle: {row}"
+    );
+    assert!(
+        guide.contains("the compensation is still OWED"),
+        "TRIPWIRE FIRED: the guide must say, in words, that a planned abort still owes its compensation -- planned names the FAULT KIND, not the work"
+    );
+    let scoped = guide
+        .lines()
+        .find(|line| line.starts_with("| a PLANNED abort"))
+        .expect("TRIPWIRE FIRED: the scoped_async table must name the planned abort");
+    assert!(
+        scoped.contains("STILL FLIES"),
+        "TRIPWIRE FIRED: the planned abort row of the scoped_async table must say that the notice STILL FLIES: {scoped}"
+    );
+}

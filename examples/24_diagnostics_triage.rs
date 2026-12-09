@@ -43,8 +43,10 @@ fn main() {
         let mut guard = node.enter_auto(|| {}).expect("admitted");
         guard.checkpoint(2, "card_charged");
         guard.set_context(4711);
-        // A PLANNED abort: it books no fault kind, but the transaction
-        // still needs compensating -- the reaper MUST hear about it.
+        // A PLANNED abort: it books NO fault kind (the node only counts
+        // `explicit_aborts`), but the transaction still needs compensating:
+        // the reaper MUST hear about it and undo up to the stage. "Planned"
+        // names the FAULT KIND, not the work.
         guard.abort("planned_cancel");
     }
     // The reaper took the delivery and gave up: no acknowledgement. The

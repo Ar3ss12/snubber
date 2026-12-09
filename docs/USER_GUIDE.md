@@ -1188,8 +1188,17 @@ to compensate, and it needs no external map from task id to business object.
 | `commit()` | (nothing flies) | nothing to compensate |
 | `scoped_async` on `Err` | (nothing flies) | nothing to compensate -- the compensation ran IN PLACE |
 | implicit drop (`return`, `?`, panic unwind) | `Some(ImplicitDrop)` | undo up to `stage` |
-| `abort(reason)` | `None` -- a planned abort books no fault kind | undo up to `stage` |
+| `abort(reason)` | `None` -- no FAULT KIND was booked (the abort was PLANNED, not a crash) | undo up to `stage` -- the compensation is still OWED |
 | `check_timeout()` -> `Err` | `Some(Timeout)` | undo up to `stage` |
+
+**`abort(reason)` is NOT a no-op.** "Planned" names the FAULT KIND, not the
+compensation: an `abort` books no fault kind (the node counts it in
+`explicit_aborts`, so the snapshot's faults line stays clean), but the
+transaction still needs undoing, so the notice flies and the reaper MUST
+undo up to `stage`. Only `commit()` and `scoped_async` on `Err` leave the
+reaper with nothing to do -- and there the compensation ALREADY RAN.
+`guard.abort()` and the `Err` of `scoped_async` are NOT the same thing: one
+asks the reaper to compensate, the other compensated in place.
 
 The rule behind the table: **the event flies when the compensation did NOT
 happen in place.** A dead stack (a `select!` kill, a panic unwind) has no
@@ -1284,6 +1293,7 @@ let receipt = node
 | `Err` | the compensation, IN PLACE, before the error reaches you | nothing flies |
 | the compensation ALSO fails | -- | nothing flies, and the error carries BOTH failures (`SnubberError::CompensationFailed`) |
 | cancelled / panic unwind | the reaper compensates (the stack is dead) | `Some(ImplicitDrop)` |
+| a PLANNED abort (`guard.abort(reason)`) | the reaper compensates (nobody compensated in place) | `None` -- no fault kind, but the notice STILL FLIES |
 
 The sync rollback body is DISARMED on the `Err` path
 (`TrackedGuard::settle_compensated`): the in-place compensation IS the
@@ -1294,7 +1304,8 @@ one dead transaction.
 means "the compensation already ran": it disarms the guard AND stops the
 lease event from flying. Disarm it BEFORE the compensation and a
 cancellation in between loses the compensation with nobody to redo it --
-the node books a clean planned abort and the reaper hears nothing. The
+the node books a clean planned abort (no fault kind) and the reaper hears
+nothing, so the compensation is lost. The
 crate's `scoped_async` keeps that order (the disarm happens after the
 `await`); if you compensate by hand, keep it too.
 
@@ -1583,9 +1594,10 @@ NODE-level scan is the one that sees them:
 | `assert_no_anomalies!(&node)` | the CI gate -- now the node-level scan |
 | `write_triage_node(&mut out, &node)` | the triage card PLUS a `live` line, and `CRIT` when the protection broke |
 
-**Runnable:** `examples/24_diagnostics_triage.rs` -- a planned abort whose
-delivery nobody acknowledged: the faults line reads all zeros, the live line
-reads `uncompensated=1`, and the card still says `verdict=CRIT`.
+**Runnable:** `examples/24_diagnostics_triage.rs` -- a PLANNED abort whose
+death notice nobody acknowledged: the faults line reads all zeros (no fault
+kind), the live line reads `uncompensated=1`, and the card still says
+`verdict=CRIT`.
 
 Two new verdicts: `Uncompensated` (a delivery whose compensation nobody
 proved) and `UnfinishedTeardown` (a teardown nobody proved finished).

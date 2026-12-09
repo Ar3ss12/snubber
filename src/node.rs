@@ -8647,6 +8647,13 @@ impl<F: FnOnce()> TrackedGuard<F> {
     /// rollback is swallowed under `std` — the delegated
     /// `SnubberGuard::abort` owns the catcher, same contract as `Drop`.
     /// Pass-through dummy: no-op — mark settled, return Aborted, touch nothing.
+    ///
+    /// A planned abort books NO fault kind, but it is NOT a no-op: the
+    /// transaction still needs undoing. With a reaper bound, the death
+    /// notice still flies (its `kind` is `None`) and the reaper undoes up
+    /// to the stage — "planned" names the FAULT KIND, not the work. Only
+    /// a `commit()` and a `scoped_async` that compensated IN PLACE leave
+    /// the reaper with nothing to do.
     pub fn abort(mut self, reason: &'static str) -> SnubberEvent<()> {
         if self.is_passthrough {
             self.settled = true;

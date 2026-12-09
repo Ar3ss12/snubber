@@ -124,6 +124,50 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE PUBLISHED NUMBERS TOLD TWO STORIES, and the prose was the part no
+  oracle could see.** Four divergences, all in the docs a reader opens
+  first.
+  - **THE SPREAD: the paragraph under the table quoted an OLDER run.** The
+    table carried the fresh 2026-12-09 run (median 91.3 ns, p99 102.0 ns
+    for the lock-free fast path; median 162.3 ns, p99 185.0 ns for the
+    contended `node.enter + commit`), while the paragraph right below it
+    still said 99.7 ns against 91.7 ns and 309.0 ns against 192.9 ns. The
+    paragraph now quotes the table (11.7 % and 14.0 % above its median)
+    and names the row that really blows up: the ARMED rate limiter, whose
+    p99 reads 304.9 ns against a 150.3 ns median (102.9 %).
+  - **THE CONTENDED NUMBERS: four figures for one entity.** The table said
+    0.16 µs, the prose said 160.6 ns, another sentence said 195.6 ns and
+    the comparison section said 158.7 ns -- and the comparison harness has
+    NO contended epoch row, so the 177 ns behind the 195.6 ns was a figure
+    of NO run. Now: the contended table carries the artifact own figures
+    (160.6 / 159.0 / 249.6 / 180.2 / 32.9 ns), the prose states the
+    aggregate they imply (6.23M admissions/sec, one contended admission
+    every 160.6 ns), and the comparison section names the two HARNESSES
+    instead of mixing them (160.6 ns for the crate own contended epoch row
+    against 158.7 ns for the comparison harness contended fast path --
+    1.2 % apart).
+  - **THE FRAME VERSION: the stale tail was not in the guide.** The User
+    Guide says v8 everywhere; the API row of BENCHMARKS.md still said
+    "pulse fields since v3; frame is v5", and docs/INVARIANTS.md still
+    said "since v3". The version archaeology is gone from every published
+    doc; the CHANGELOG keeps the history.
+  - **`abort(reason)` read like a no-op.** The LeaseEvent table said the
+    planned abort books no fault kind -- next to "undo up to `stage`" --
+    and the NAME told a newcomer that nothing was owed. Only a `commit()`
+    and a `scoped_async` that compensated IN PLACE leave the reaper idle; a
+    planned abort still OWES its compensation. The guide now says so in as
+    many words (the table row, a new paragraph, the `scoped_async` table,
+    the `LeaseEvent::kind` rustdoc and the rustdoc of `TrackedGuard::abort`),
+    and `examples/24_diagnostics_triage.rs` says it in its comment.
+  - **Four new oracles**, because the class was invisible: the table cells
+    were pinned to the artifact, the PROSE was not.
+    `test_the_spread_prose_quotes_the_spread_table`,
+    `test_the_contended_prose_figures_come_from_a_recorded_run`,
+    `test_the_published_docs_carry_no_stale_snapshot_version` and
+    `test_a_planned_abort_still_owes_its_compensation` in
+    `tests/doc_sync.rs`. All four were checked against the OLD text first:
+    they go RED on it and GREEN on the new one.
+
 - **THE REPLAY DETECTOR IS A WINDOW, not a lineage-lifetime guarantee --
   and the published text now says so.** `ReplayPolicy::Refuse` was
   documented as a LIFETIME guarantee for the app's task ids. The
@@ -333,7 +377,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **875 passed / 0 failed / 7 ignored** (83 unit + 750
+The suite is now **879 passed / 0 failed / 7 ignored** (83 unit + 754
 integration in 99 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09

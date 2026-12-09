@@ -52,7 +52,10 @@ pub struct LeaseEvent {
     pub task_id: u64,
     /// Pipeline stage reached (`checkpoint`), reaper undoes up to here.
     pub stage: u32,
-    /// The fault kind the node booked (`None` = planned abort).
+    /// The fault kind the node booked.
+    ///
+    /// `None` = a PLANNED abort: no fault kind was booked, but the
+    /// compensation is still OWED -- the reaper must undo up to the stage.
     pub kind: Option<FaultKind>,
     /// Business correlation key (`order_id`, ...); `0` = unset.
     pub context: u64,
