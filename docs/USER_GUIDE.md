@@ -151,7 +151,7 @@ often. The elapsed clock belongs to the node, so `rollback_budget_ms(..)`
 must be armed as well; otherwise `elapsed_ms` stays `0` and the function
 returns `None` instead of inventing age. When your observer's threshold
 must differ from the builder's (an external SLA, a test that has to see
-the body sooner), the 0.6-shaped `poll_rollback(&node, my_budget_ms)` still
+the body sooner), the `poll_rollback(&node, my_budget_ms)` helper still
 takes it explicitly — it can be stricter than the builder, but it can no
 more manufacture age than the node form.
 
@@ -198,7 +198,7 @@ alternative is this verdict. Worked example:
 
 ### Re-entrant admission from a rollback body is a policy
 
-`RollbackReentrancy::Allow` (default) keeps 0.6.x behavior byte-for-byte:
+`RollbackReentrancy::Allow` (default) lets the re-entrant admission compete normally:
 an admission attempted on the same thread that is running this node's
 rollback body competes normally (slot free → admitted, slot held →
 `BulkheadFull`) and is counted in `RollbackPhase::reentries`.
@@ -304,7 +304,7 @@ let guard = node.enter(1, 1, || laser_off())?.with_cpu_sampler_shared(Arc::new(s
 the lease event carries and the 8 bytes the fault record spends on the
 same key, so a fault names the transaction it is about). The closure is typed
 `dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe`, so the
-guard keeps the auto traits it had before 0.7.0 (a bare `dyn Fn` would
+guard keeps its auto traits (a bare `dyn Fn` would
 strip them). When both samplers are attached, the shared one wins.
 `node` is a `std` module, so `core`/`alloc` builds do not see this
 method at all.
@@ -326,7 +326,7 @@ Contract: the watcher MUST NOT kill the worker thread or drop its
 guard from outside (poisoned mutexes, leaked allocator state). On a
 missed pulse it drives iron to safe state past the thread and reports
 via `node.note_pulse_stall(lag_ms)` — the lag lands in `SnapshotV1`
-(pulse fields since v3; the frame is now v8) and fires
+(pulse fields; the frame is v8) and fires
 `AnomalyKind::PulseStall`, so the post-mortem dump answers lag with
 `[DIAG 0x… <node> pulse_stall <lag>%]`. The worker settles itself at
 its next `check_timeout`.
@@ -516,9 +516,9 @@ The function that merely creates the thread (`thread::spawn`) must not
 touch the node's slots — it is just a dispatcher. The slot is taken by
 **the worker itself from the inside**, once awake in the OS:
 
-> **The law, restated (0.8).** `enter_*` means ONE thing: you took a bulkhead
+> **The law.** `enter_*` means ONE thing: you took a bulkhead
 > slot and you HOLD it until `commit()` / `abort()` / `Drop`. The PROBE path
-> is no longer an `enter_*` at all — it is `arm_probe_auto`, and the name
+> is not an `enter_*` at all — it is `arm_probe_auto`, and the name
 > says what it did: the slot is RELEASED at admission, so that guard owns
 > the ROLLBACK only. It is not a lease on the slot for the worker's lifetime:
 > the probe is committed at admission, so the slot is free again while the
@@ -985,7 +985,7 @@ let node = SnubberNode::builder("task_pipeline")
     .build();
 ```
 
-* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle no longer *loses* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks. The expiry books a `FaultKind::Timeout` record (the `watchdog_timeouts_total` metric) and refuses the caller with `Err(EnterError::QueueTtlExpired)` — `Refusal::Ignore`, so the request is DISCARDED, not retried. A refusal is not a settled failure: it never feeds the failure streak and never trips the breaker.
+* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle does not *lose* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks. The expiry books a `FaultKind::Timeout` record (the `watchdog_timeouts_total` metric) and refuses the caller with `Err(EnterError::QueueTtlExpired)` — `Refusal::Ignore`, so the request is DISCARDED, not retried. A refusal is not a settled failure: it never feeds the failure streak and never trips the breaker.
 * **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking. `queue_capacity(0)` DISABLES the queue: nobody may park, so a caller that finds the bulkhead full is refused immediately (`QueueFull`).
 * **`queue_depth()` / `queue_capacity()`**: Live waiter-queue gauge (`waiters.len()`) and its ceiling. Synchronous nodes have no waiter queue; their pre-admission wait is reported by `TrackedGuard::queue_wait_ms()`.
 * **Sync queue horizon (telemetry-only)**: the admission horizon is its OWN knob — `admission_horizon(n)` (`0` disables it; the default follows the queue capacity, so an unchanged builder behaves exactly as before). When live admissions (`queued` — an admissions counter, not a buffer) reach the horizon, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. The two ceilings are separate numbers on purpose: `queue_capacity` governs the ASYNC waiter queue, `admission_horizon` the SYNC gauge. One number, one law.
@@ -1051,8 +1051,7 @@ match verdict {
   (`Warming { samples }`, `Stable { growth_kb }`, `Rising { growth_kb,
   rate_kb_sec }`, `Sawtooth`, `Advisory { growth_kb, projected_growth_kb,
   samples, rate_kb_sec }`). Both are computed on every call, so a `Soft`
-  level can no longer mask a rising window — the 0.7 verdict that reported
-  one half is gone. `report.is_pressured()` is the OR of the two;
+  level never masks a rising window. `report.is_pressured()` is the OR of the two;
   `report.code()` is `"hard"` / `"soft"` / `"leaking"` / `"ok"` (the trend
   text is `trend.code()`: `"warming"` / `"stable"` / `"rising"` /
   `"sawtooth"` / `"advisory"`).
@@ -1459,8 +1458,8 @@ Two consequences worth knowing:
 
 * **`in_flight() == 0` is a SHUTDOWN BARRIER.** It means "no live
   transaction AND no pending compensation". An executor may stop the world
-  only now -- not when the guards died, which is when the old shape
-  released the slots and let the reaper's tail die with the process. With
+  only now -- not when the guards died, the slots stay held until the
+  reaper finishes, so its tail cannot die with the process. With
   a node-bound resource channel, use `is_quiescent()`: it also waits for
   the teardowns (see 7e).
 * **`settle_compensated()` is the acknowledgement.** A delivery that is
@@ -1550,10 +1549,11 @@ visible too: `LeaseSender::pending()` is the number of death notices
 still queued -- a number that only grows is a STUCK reaper (and the slots
 those deliveries hold stay held, so the barrier never opens).
 
-**The resource side.** The hand-off loss used to live only in the
-sender's counter, and a resource whose teardown was still running was
-invisible to the node: `in_flight() == 0` while the neighbouring channel
-was still closing sockets. A node-bound channel fixes both:
+**The resource side.** The hand-off loss is counted in BOTH places: the
+sender's counter AND the node's own column. A resource whose teardown is still
+running is visible to the node too: `in_flight() == 0` is not enough, because
+the neighbouring channel may still be closing sockets. A node-bound channel
+closes both holes:
 
 | | |
 |---|---|
@@ -2625,7 +2625,7 @@ let (_event, profile, verdict) = guard.commit_enveloped(payload_bytes);
   gets `TimeVerdict::Inside`. The payload half is exact for any guard.
 * Floor misses tick `SnubberStats::envelope_underflows`, ceiling misses tick
   `envelope_overflows`. Neither feeds the breaker, neither changes
-  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B frame stays v8).
+  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B frame is v8).
 * An underflow is the silent-skip signal: work returned faster or smaller
   than promised, so the cache was stale or the loop never ran.
 * `pad_to_floor(wall_us)` / `pad_payload_to_floor(bytes)` raise a value to
@@ -3071,7 +3071,7 @@ impl snubber::OrphanGuard for LinuxPdeathsigGuard {
 
 ### 2. CPU Time Samplers for Hang Classification
 
-`with_cpu_sampler(sampler: fn() -> u64)` accepts a raw monotonic tick counter. The crate calculates differential math in pure `core`. When the backend must read a per-thread handle or a captured worker counter, use `with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` — same arming law, `std`-only, and the auto-trait bounds keep `TrackedGuard` `UnwindSafe`/`RefUnwindSafe` as in 0.6.x:
+`with_cpu_sampler(sampler: fn() -> u64)` accepts a raw monotonic tick counter. The crate calculates differential math in pure `core`. When the backend must read a per-thread handle or a captured worker counter, use `with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` — same arming law, `std`-only, and the auto-trait bounds keep `TrackedGuard` `UnwindSafe`/`RefUnwindSafe`:
 
 | Target Platform | Syscall / Instruction | App-Side Sampler Implementation |
 |---|---|---|
@@ -3109,7 +3109,7 @@ never disagree with the chapter map above.
 | `guard.stall_kind()` | 1.5 / std | 1 clock + 1 sample | Non-destructive hang verdict (no settle) |
 | `guard.check_timeout()` | 1.5 / std | 1 clock + 1 sample | Cooperative watchdog: `WithinBudget` / `TimedOut` / `SpinDetected` / `DeadlockSuspected` |
 | `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the OLDEST live rollback body, past the node's own `rollback_budget_ms`, with THAT body's `epoch`/`task_id`; books nothing |
-| `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | 0.6 shape, kept for callers that outrank the builder; cannot manufacture age |
+| `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | kept for callers that outrank the builder; cannot manufacture age |
 | `snubber::watchdog::poll_rollback_all_node(&node)` | 1 / std | 1 pass over the live-body registry; allocates only when a body is over the budget | Every verdict: EVERY live body past the node's own `rollback_budget_ms`, oldest first, each naming its own body; books nothing |
 | `snubber::watchdog::poll_rollback_all(&node, budget_ms)` | 1 / std | same read, caller's threshold | The list form of `poll_rollback`; empty exactly when the single verdict is `None` |
 | `node.rollback_budget_ms()` | 1 / std | 1 field read | The armed budget, so the watcher and the builder cannot disagree |
@@ -3121,10 +3121,10 @@ never disagree with the chapter map above.
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
 | `IdlePark::park` (`SpinPark`/firmware `wfi`/`wfe`) | 1.5 / core | structural: 0% CPU by design | 0%-CPU park: `Condvar` on `std`, `wfi`/`wfe` impl on firmware (`wfe` needs `SEVONPEND=1` at boot) |
 | `WdtSink::feed` / `NoWdt` | 1.5 / core | structural: no-op on std | Stroke HW WDT on firmware (same `kick()` feeds it) |
-| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (pulse fields since v3; frame is v8) + `AnomalyKind::PulseStall` |
+| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (pulse fields; frame is v8) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard); admissions refuse lock-free above soft |
 | `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware; `hard < soft` clamps up |
-| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window (the 0.7 single-verdict trap); `Advisory { projected_growth_kb }` names a steep partial window without latching; `Warming` / `Stable` / `Sawtooth` name the rest |
+| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window; `Advisory { projected_growth_kb }` names a steep partial window without latching; `Warming` / `Stable` / `Sawtooth` name the rest |
 | `HandleWatch<N>::sample(probe)` / `note(count)` | 4 / core | the ring plus two `u64`s, no clock, no allocation | Handle/fd/socket leak by derivative; the same `Advisory` slope never reads as `is_leaking()`; an unreadable probe returns `None` and records **no** sample (a `0` would be a false dip that disarms the detector) |
 | `MemoryPolicy::new(soft, hard)` + `note(used)` | 4 / std | pure integer compares | Supervisor verdict: soft drains, hard kills; `death_cause()` names `MemoryLimit` |
 | `Supervisor::run_supervised_guard_with_memory(..)` | 4 / std | 1 sampler call / 10 ms tick | Lease + RSS watchdog; soft logs `MEMORY_DRAIN`, hard `kill()` without draining |

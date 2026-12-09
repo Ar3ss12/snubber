@@ -2153,6 +2153,54 @@ fn test_guide_has_no_release_history() {
             "CHANGELOG",
             "a mention of the changelog file — the guide describes the current state and names no change records",
         ),
+        (
+            "0.6-shaped",
+            "a version-shaped adjective — the manual states the current shape, not the one it replaced",
+        ),
+        (
+            "0.6.x",
+            "a version range in prose — no reader needs to know which release kept which behaviour",
+        ),
+        (
+            "0.6 shape",
+            "a version label on an API row — the row describes what the API IS",
+        ),
+        (
+            "before 0.7.0",
+            "a before/after comparison — the guide describes the current trait bounds",
+        ),
+        (
+            "since v3",
+            "a wire-version archaeology — the frame version is stated once, as the current one",
+        ),
+        (
+            "restated (0.",
+            "a version-labelled restatement — a law is restated without a release tag",
+        ),
+        (
+            "the 0.7 verdict",
+            "a story about a removed verdict — the guide states the current verdict",
+        ),
+        (
+            "single-verdict trap",
+            "a story about a past defect — the current structure speaks for itself",
+        ),
+        (
+            "the old shape",
+            "a before/after comparison — the guide describes the current contract",
+        ),
+        (
+            "used to live only",
+            "a before/after comparison — the guide describes where the loss is counted NOW",
+        ),
+        (
+            "the frame is now v8",
+            "a wire-version archaeology — the frame version is one current number",
+        ),
+        (
+            "frame stays v8",
+            "a wire-version archaeology — the frame version is one current number",
+        ),
     ];
 
     for (token, why) in forbidden {
@@ -2162,6 +2210,32 @@ fn test_guide_has_no_release_history() {
              The guide describes the current state; move history to CHANGELOG.md"
         );
     }
+
+    // A MINOR VERSION in the prose ("the 0.7 verdict", "keeps 0.6.x", a full
+    // "0.10.0") is release history in disguise: a reader cannot act on it and
+    // it rots the day after the next release. A DURATION ("0.1 ms") and a
+    // technology name ("cgroup v2") are not history -- the scanner skips a
+    // number that is followed by a unit.
+    let mut minors: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(pos) = guide[cursor..].find("0.") {
+        let at = cursor + pos;
+        let tail = &guide[at + 2..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let after = tail[digits.len()..].trim_start();
+            if !after.starts_with("ms") {
+                minors.push(format!("0.{digits}"));
+            }
+        }
+        cursor = at + 2;
+    }
+    assert!(
+        minors.is_empty(),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md carries the minor version(s) {minors:?} in its \
+         prose -- a manual states the current contract; the release history lives in \
+         CHANGELOG.md"
+    );
 }
 
 /// GitHub-slug of a heading, matching github-slugger: lowercase, drop

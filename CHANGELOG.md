@@ -146,6 +146,19 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     is the tripwire: no published doc and no rustdoc may promise "used
     once per lineage" again.
 
+- **THE USER GUIDE CARRIED RELEASE HISTORY, and now it does not.** The
+  manual is the CURRENT contract; the version archaeology ("keeps 0.6.x
+  behavior", "the 0.7 verdict that reported one half is gone", "The law,
+  restated (0.8)", "pulse fields since v3; the frame is now v8", "the 0.6
+  shape") belonged to the CHANGELOG, where a reader can find it. Fifteen
+  places in `docs/USER_GUIDE.md` now state the CURRENT fact and nothing
+  else -- the same sentences, without the version.
+  - `tests/doc_sync.rs::test_guide_has_no_release_history` grew teeth: a
+    curated phrase list (the exact archaeology that was there) AND a
+    scanner for MINOR VERSIONS in the prose -- "0.7", "0.6.x", "0.10.0" --
+    with a DURATION ("0.1 ms") and a technology name ("cgroup v2")
+    carved out, because those are not history.
+
 - THE BENCH MEASURED NOTHING in two rows, and the document contradicted
   itself because of it. `process_token.to_bytes()` published 7.6 ns and
   `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
