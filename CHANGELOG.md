@@ -36,11 +36,14 @@ list is a CLAIM, not a proof.
   `BadVersion` -- the crate never half-parses), and the CRC32 seal -- ~97 %
   of the encode cost, ~2.0 ns per byte -- is what a bigger frame costs:
   512 B -> 544 B measured +5.2 % on encode and +7.1 % on decode. The live
-  reaper counters (`compensated_deliveries()`, `pending_teardowns()`) stay
-  NODE state on purpose: the cold scan is a picture of an instant, and the
-  scan that DOES see the live columns is `find_anomalies_for_node`
-  (Invariant 39). The contract is in the User Guide's "Format ceilings are
-  a contract".
+  The reaper's counters split by KIND: `pending_teardowns()` and `in_flight()`
+  are GAUGES (the node-level scan `find_anomalies_for_node` reads them live),
+  while `uncompensated_deliveries()` and `unfinished_teardowns()` are
+  MONOTONIC failure counters -- like `total_aborted`, which DO ride in the
+  frame -- and a broken compensation must survive the restart. They stay out
+  of v8 only because the format of v8 is frozen inside 0.10.x; they are the
+  first candidates for the next frame version (v9 / 0.11). The contract is
+  in the User Guide's "Format ceilings are a contract".
 
 - **THE FAULT STORM: the degradation ceiling of the failure path, measured.**
   The contended bench COMMITS; a storm does not. An abort, a watchdog

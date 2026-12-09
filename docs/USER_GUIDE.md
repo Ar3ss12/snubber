@@ -3095,14 +3095,18 @@ an app must plan for:
   delivery counters inserted before the node label) cost +5.2 % on encode and
   +7.1 % on decode. The frame is cheap; the FILE FORMAT is the expensive part.
 
-**The live counters do not need the frame.** The reaper's live columns
-(`compensated_deliveries()`, `uncompensated_deliveries()`,
-`pending_teardowns()`) are NODE state, and the cold scan
-(`find_anomalies_for_snapshot`) is blind to them by construction: a frame is
-a picture of an instant, not a monitor. The narrow scan that DOES see them
-is `find_anomalies_for_node`, and the card that prints them is
-`write_triage_node` -- use those when a compensation breaks. The numbers a frame
-WOULD carry are already stale by the time the file is read.
+**The reaper's counters split by KIND, and only one kind is a gauge.**
+`pending_teardowns()` and `in_flight()` are GAUGES -- they rise and fall, so
+a frame catches them only in the instant it was taken; the node-level scan
+(`find_anomalies_for_node`) and the card (`write_triage_node`) read the live
+values, and that is where they belong. `uncompensated_deliveries()` and
+`unfinished_teardowns()` are MONOTONIC FAILURE COUNTERS, exactly like
+`total_aborted` or `memory_rejections`, which DO ride in the frame: a broken
+compensation has to be visible in the DISK snapshot, because after the
+process dies the cold scan has no live node left to read. They stay out of
+the CURRENT frame version only because that format is frozen -- a version
+bump, not a principle -- and they are the FIRST candidates for the NEXT
+frame version.
 
 ## Multiplatform POSIX / Linux & Embedded Integration
 

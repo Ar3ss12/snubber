@@ -11,6 +11,12 @@
 //! These tests pin BOTH halves: the hole is REAL (so it is named, not
 //! accidental) and the node-level gate is the one that catches it.
 //!
+//! The hole is a FORMAT DECISION of v8, not a principle: an unacknowledged
+//! compensation and an unfinished teardown are MONOTONIC failure counters
+//! (the same kind as `total_aborted`, which DO ride in the frame), and they
+//! are the first candidates for the next frame version (v9 / 0.11). Until
+//! then the node-level surfaces are the ones that catch them.
+//!
 //! The recipe is a PLANNED abort: it flies the death notice to the reaper
 //! (the transaction still needs compensating) but books no fault kind, so
 //! the node has no catastrophic fault and the snapshot really does read

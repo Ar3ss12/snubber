@@ -1214,6 +1214,14 @@ that does not gate.
   look the same to the crate, and the resource may be HALF closed.
 - The crate does not assume the best: a number it cannot prove is booked
   as NOT PROVEN and said so.
+- **The hole is a FORMAT DECISION of v8, not a principle.** The frame of v8
+  is frozen inside 0.10.x, so those two MONOTONIC failure counters do not
+  ride it -- while `total_aborted` and `memory_rejections`, the same kind of
+  counter, DO. They are the FIRST candidates for the next frame version
+  (v9 / 0.11): a broken compensation must be visible in the DISK snapshot,
+  because after the process dies the cold scan has no live node left to
+  read. The GAUGES (`in_flight()`, `pending_teardowns()`) are node state and
+  stay out by nature: they rise and fall.
 
 Verification: `tests/visibility.rs` (the wire frame cannot see it, the
 node gate can, the triage card says CRIT, an acknowledged teardown is
