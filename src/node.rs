@@ -1130,8 +1130,10 @@ impl SnubberNodeBuilder {
     /// [`build`](Self::build) REFUSES a mailbox that cannot hold that
     /// many notices, and it counts the promises: two nodes on ONE channel
     /// cannot overcommit it (the second `build()` panics with the
-    /// numbers). The promise is released when the node dies, so a channel
-    /// can be reused by the next node.
+    /// numbers). The promise is released when the node's LEDGER dies -- and
+    /// the queued notices HOLD that ledger (each carries the slot), so a
+    /// channel is free again only after the reaper has taken the old
+    /// notices.
     ///
     /// A slot-less event (a standalone [`AsyncLease`](crate::AsyncLease),
     /// or a bare [`LeaseEvent`](crate::LeaseEvent) fired into the same
@@ -1172,8 +1174,9 @@ impl SnubberNodeBuilder {
     /// produce -- and it refuses a channel that is already promised to
     /// other nodes (the promises are counted).
     ///
-    /// The promise is released when the node dies, so a channel that is
-    /// free again can be promised to another node.
+    /// The promise is released when the node's LEDGER dies, and the queued
+    /// notices hold that ledger -- so a channel that is free again (the
+    /// reaper has taken the old notices) can be promised to another node.
     fn reserve_lease_capacity(&self) -> usize {
         let Some(sink) = self.lease_sink.as_ref() else {
             // No reaper bound: no notice, no promise.
@@ -2866,8 +2869,10 @@ pub(crate) struct NodeLedger {
     ///
     /// The promise is the capacity contract: the mailbox may not hold
     /// more notices than it has room for, and a notice that does not fit
-    /// is LOST FOREVER. The promise goes back when the ledger dies, so a
-    /// channel that is free again can be promised to another node.
+    /// is LOST FOREVER. The promise goes back when the ledger dies -- and
+    /// the queued notices hold the ledger, so that is AFTER the reaper has
+    /// taken them. A channel that is free again can be promised to another
+    /// node.
     lease_reservation: usize,
 }
 

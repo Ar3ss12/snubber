@@ -175,6 +175,28 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   - The snapshot version is now named exactly ONCE in the guide: one
     current number, everywhere.
 
+- **THE PROMISE OUTLIVES THE NODE'S HANDLE, and the guide now says so.**
+  The lease capacity contract promises that "a promise goes back when the
+  node dies -- so a channel can be reused by the next node". The boundary
+  case was checked and MEASURED: the node's handle is dropped while its
+  death notices still sit in the mailbox, untouched by the reaper. The
+  promise must NOT come back then -- a second node on the same channel
+  would put eight more notices into a queue that already holds eight.
+  - It does not come back, and the reason is structural: every queued
+    notice carries a `SlotPermit`, and the permit holds the whole
+    `Arc<NodeLedger>` -- not just the atomic book. The ledger stays alive,
+    so the reservation it took stays taken, and the second `build()` is
+    refused with `already promised 8`. The promise comes back only when
+    the LAST notice is gone.
+  - `tests/lease_capacity.rs::the_promise_outlives_the_node_that_took_it`
+    pins the scenario end to end: the node's handle dropped, the notices
+    queued, the second node refused, then the reaper drains and the
+    channel is free again.
+  - The wording is now exact everywhere it appeared (the guide's section 7,
+    the `lease_sink` rustdoc, the mailbox's reservation docs, Invariant 42
+    and the `NodeLedger` field): LEDGER, not node -- and the queued notices
+    HOLD it.
+
 - THE BENCH MEASURED NOTHING in two rows, and the document contradicted
   itself because of it. `process_token.to_bytes()` published 7.6 ns and
   `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
@@ -297,7 +319,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **874 passed / 0 failed / 7 ignored** (83 unit + 749
+The suite is now **875 passed / 0 failed / 7 ignored** (83 unit + 750
 integration in 99 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09

@@ -1294,7 +1294,9 @@ impossible. The mailbox cannot overflow, whatever the reaper does.
 
 The promises are COUNTED: two nodes on ONE channel cannot overcommit it
 (the second `build()` panics with `already promised`), and a promise is
-released when the node dies, so a channel can be reused.
+released when the node's LEDGER dies -- and the queued notices HOLD that
+ledger (each carries the slot), so the promise outlives the node's handle:
+a channel is free again only after the reaper has taken the old notices.
 
 The one exception is EXPLICIT: a slot-less event (a standalone
 `AsyncLease`, or a bare `LeaseEvent` fired into the same channel) holds no

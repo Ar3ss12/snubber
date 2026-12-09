@@ -1162,7 +1162,9 @@ that cannot hold that many notices, and the refusal NAMES the numbers
 
 The promises are COUNTED: two nodes on ONE channel cannot overcommit it
 (the second `build()` panics with `already promised`), and a promise goes
-back when the node dies -- so a channel can be reused by the next node.
+back when the node's LEDGER dies -- and the queued notices HOLD that ledger
+(each carries the slot), so the promise outlives the node's HANDLE: a
+channel is free again only after the reaper has taken the old notices.
 
 Why the contract holds for a node-bound sink: every queued delivery RIDES a
 `SlotPermit`, so the pending notices never outnumber the occupied slots

@@ -14,7 +14,9 @@
 //! | `OverflowPolicy::EvictOldest` | `max_in_flight + 1` |
 //!
 //! and the promises are COUNTED: two nodes on one channel cannot
-//! overcommit it, and a promise goes back when the node dies.
+//! overcommit it, and a promise goes back when the node's LEDGER dies --
+//! the queued notices hold that ledger, so the promise outlives the
+//! node's handle.
 //!
 //! The structural fact behind the law: every queued delivery RIDES a
 //! `SlotPermit`, so the pending notices never outnumber the occupied
@@ -171,8 +173,8 @@ fn a_mailbox_that_covers_the_sum_takes_both_nodes() {
     drop((first, second));
 }
 
-/// The promise goes home with the node: a channel that is free again
-/// can be promised to another node (a restart on the same channel).
+/// The promise goes home with the node's LEDGER: a channel that is free
+/// again can be promised to another node (a restart on the same channel).
 #[test]
 fn the_promise_goes_home_when_the_node_dies() {
     let (tx, _rx) = LeaseChannel::pair(8);
@@ -195,6 +197,56 @@ fn a_node_without_a_reaper_promises_nothing() {
         .max_in_flight(8)
         .build();
     assert!(node.lease_sink().is_none(), "no sink, no promise, no law");
+}
+
+/// THE PROMISE OUTLIVES THE NODE THAT TOOK IT.
+///
+/// The boundary the guide promises: "a promise goes back when the node's
+/// LEDGER dies -- so a channel can be reused by the next node". The catch
+/// is the QUEUE: the node dies, its death notices sit in the mailbox untouched,
+/// and every notice carries a `SlotPermit` -- which holds the ledger, not
+/// just the atomic book. So the ledger is still alive, the promise is
+/// still held, and a second node on the same channel is refused: it would
+/// otherwise put eight more notices into a queue that already holds eight.
+#[test]
+fn the_promise_outlives_the_node_that_took_it() {
+    const SLOTS: usize = 8;
+    let (tx, rx) = LeaseChannel::pair(SLOTS);
+    {
+        let node = SnubberNode::builder("lease/dead-node")
+            .max_in_flight(SLOTS)
+            // The breaker OFF: an implicit drop is a FAULT kind, and three
+            // of them would trip the breaker and refuse the fourth
+            // admission -- a different law, not the one under test here.
+            .trip_after_failures(0)
+            .lease_sink(tx.clone())
+            .build();
+        for i in 0..SLOTS {
+            let mut guard = node.enter_auto(|| {}).expect("admit");
+            guard.set_context(i as u64);
+        } // SLOTS deaths; SLOTS notices are queued
+    } // the node handle is gone -- the notices still hold the ledger
+
+    assert_eq!(rx.len(), SLOTS, "the notices are still queued");
+
+    let message = refused(|| {
+        let _ = SnubberNode::builder("lease/second-node")
+            .max_in_flight(SLOTS)
+            .lease_sink(tx.clone())
+            .build();
+    });
+    assert!(
+        message.contains("already promised 8"),
+        "the promise is still held by the queued notices: {message}"
+    );
+
+    // The reaper takes the notices: the last permit goes, the ledger dies
+    // with it, and only THEN does the promise come home.
+    while rx.try_recv().is_some() {}
+    let _second = SnubberNode::builder("lease/second-node")
+        .max_in_flight(SLOTS)
+        .lease_sink(tx.clone())
+        .build();
 }
 
 /// The ONE way left to overflow a node-bound mailbox: a slot-less

@@ -65,7 +65,10 @@ pub(crate) struct Mailbox<T> {
     /// notices, and a notice that does not fit is LOST FOREVER. The
     /// promises may never add up to more than the capacity -- two nodes
     /// on one channel cannot overcommit it -- and a promise goes back
-    /// when the node that took it dies.
+    /// when the node that took it dies. A queued notice HOLDS that node's
+    /// ledger (the notice carries the slot), so the promise outlives the
+    /// node's HANDLE: it comes back only after the reaper has taken the
+    /// old notices.
     reserved: AtomicUsize,
     /// Live senders: the count decides when the channel closes.
     senders: AtomicU64,
