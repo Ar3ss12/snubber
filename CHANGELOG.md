@@ -4,7 +4,7 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## Unreleased
+## 0.10.0 — unreleased
 
 The release path now exists in TWO flavors, and the two are held together by
 one machine-checkable fingerprint.
@@ -179,11 +179,13 @@ findings live in `docs/RISK_AUDIT.md`; this is what the batch changed.
   again when it is replayed -- and the drain re-arms it. The guide's
   threat table did not name it, so a reader concluded the keyed wire
   closed the forgery hole completely. The crate cannot add freshness
-  without a nonce the 44/48 B wire does not carry (and a "settled task
-  id" memory would break the legitimate task-id reuse), so the limit is
+  without a nonce the 44/48 B wire does not carry, so the limit is
   NAMED: the threat table, the `to_bytes_authenticated` rustdoc and the
   guide now say it, and the mitigation is the app's (private pipe,
-  monotonic task ids per lineage).
+  monotonic task ids per lineage). The re-arm is VISIBLE as well now --
+  `ReplayPolicy` and `RescuedToken::replayed` make the FACT visible to
+  the app (see the replay section below): the crate states it, the app
+  judges it.
 - **The queue TTL expiry is booked as a CATASTROPHIC kind.** It is
   recorded as `FaultKind::Timeout`, so it lands in the catastrophic
   contour (the card reads `CRIT`, the CI gate reads a `Catastrophic`
@@ -222,10 +224,80 @@ findings live in `docs/RISK_AUDIT.md`; this is what the batch changed.
   Layer 4 threat table names the replay limit, and the triage card example
   carries the `live` line.
 
+### Replay: the wire cannot PREVENT it, the crate can STATE it
+
+The keyed wire carries no nonce and no sequence, so a CAPTURED frame
+verifies again when it is re-sent -- and the drain re-armed it, silently.
+The crate cannot add freshness without a field the 44/48 B frame does not
+carry, so the REPLAY became a FACT the app can see and judge.
+
+- `ReplayPolicy` -- what a drain does with an arm that names an ALREADY
+  SETTLED task id: `Arm` (the default) keeps the rescue and MARKS it,
+  `Refuse` schedules NO rescue for it (opt-in: it ASSERTS that the app's
+  task ids are used once per lineage).
+- `RescuedToken` -- the rescued token plus the mark `replayed`. The token
+  itself stays 40 B (the wire contract pins it), so the mark rides in the
+  WRAPPER; its `Deref` keeps the old field access (`token.task`) working.
+- `PipeDrain::replayed_arms()` / `take_replayed_tokens()` /
+  `set_replay_policy()`, and the same three on `PoolLane`.
+- `SETTLED_RING_MAX` (64) -- the bounded ring of settled task ids ONE
+  drain remembers. Bounded on purpose: the crate proves a fact it can
+  prove, and a drain that remembered everything would grow without limit.
+
+The crate states the FACT and never the MEANING: an app that REUSES task
+ids (a fixed id in a loop) sees a legitimate re-arm flagged, so the
+STRICT reaction is opt-in. The default keeps the rescue and marks it -- a
+lost rescue is worse than a duplicate compensation, and the compensation
+is idempotent by contract.
+
+### Tests (the replay family)
+
+- `tests/misuse_replay.rs` (7) -- the fact is counted and marked; the
+  strict policy refuses WITHOUT losing the fact; a reused task id keeps
+  its rescue by default; a commit for an UNKNOWN task does not poison the
+  ring; the window is bounded; a CAPTURED authenticated frame re-arms the
+  transaction; the pool lane forwards the fact and the policy.
+
+### Breaking changes
+
+The rescue now carries what the drain KNOWS, so the rescue paths hand back
+a `RescuedToken` instead of a bare `ProcessToken`. The field access
+(`token.task`, `token.opcode`) still works through `Deref`, so the migration
+is mechanical:
+
+- `TokenRollback` is now `fn(RescuedToken)` instead of
+  `fn(u32, [u8; TOKEN_PAYLOAD_LEN])`.
+- `PipeDrain::take_armed` and `PipeDrain::take_armed_all` hand back a
+  `RescuedToken`.
+- `await_post_mortem` and `await_post_mortem_all` hand back a
+  `RescuedToken`.
+- `PoolReap::token` is a `RescuedToken`, and
+  `PoolLane::take_rescued_tokens` hands back a `Vec<RescuedToken>`.
+- The `on_dead_token` callback of `Supervisor::run_supervised_guard` (and
+  its lease/argv siblings) takes a `RescuedToken`.
+
+The release gate cannot see these breaks by itself: `cargo-semver-checks`
+has NO lint for an inherent method's return type and none for a type alias,
+so a diff that changes ONLY those passes its 202 checks. They are declared
+BY HAND in the `<!-- api-breaks -->` block above, and the prose names every
+one of them -- a break the machine cannot see is a break a human must
+publish.
+
+<!-- api-breaks
+TokenRollback
+PipeDrain::take_armed
+PipeDrain::take_armed_all
+await_post_mortem
+await_post_mortem_all
+PoolReap::token
+PoolLane::take_rescued_tokens
+Supervisor::run_supervised_guard
+-->
+
 ### Test count
 
-The suite is now **840 passed / 0 failed / 7 ignored** (83 unit + 709
-integration in 96 files + 48 doc-tests).
+The suite is now **848 passed / 0 failed / 7 ignored** (83 unit + 717
+integration in 97 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line

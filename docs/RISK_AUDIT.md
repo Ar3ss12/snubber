@@ -170,12 +170,23 @@ the keyed wire closed the forgery hole completely. It closes forgery, not
 replay.
 
 The crate cannot add freshness without a nonce the 44/48 B wire does not
-carry, and a "settled task id" memory would break the legitimate
-task-id-reuse pattern (`ProcessToken::simple(0, ..)` in a loop). So the
-limit is NAMED instead: the guide's threat table and the rustdoc of
-`to_bytes_authenticated` now say it, and the mitigation is the app's
-(private pipe, monotonic task ids per lineage). Tripwire:
+carry. So the limit is NAMED instead: the guide's threat table and the
+rustdoc of `to_bytes_authenticated` now say it, and the mitigation is the
+app's (private pipe, monotonic task ids per lineage). Tripwire:
 `test_the_threat_model_names_the_replay_limit`.
+
+FOLLOW-UP (the replay batch, B+D): the crate cannot PREVENT a replay, but
+it can STATE it. Every drain remembers the last `SETTLED_RING_MAX` (64)
+settled task ids, so an arm that names one of them is a RE-ARM of a
+settled id -- counted (`replayed_arms()`), kept for forensics
+(`take_replayed_tokens()`) and MARKED on the rescued token
+(`RescuedToken::replayed`). The app judges the fact:
+`ReplayPolicy::Arm` (the default) keeps the rescue and marks it;
+`ReplayPolicy::Refuse` schedules NO rescue for it (opt-in -- it asserts
+the app's task ids are used once per lineage). The "settled task id"
+memory does NOT break the legitimate task-id-reuse pattern
+(`ProcessToken::simple(0, ..)` in a loop): it is a FACT, not a refusal.
+Verification: `tests/misuse_replay.rs`, Invariant 40.
 
 ### 3.3 The lane namespace and the opcode allowlist -- COVERED
 
@@ -339,6 +350,11 @@ clone).
 | `tests/misuse_slow_queue.rs` | NEW: a slow queue sheds the caller and never isolates the node |
 | `tests/misuse_diagnostics_blindspot.rs` | NEW: the snapshot blind spot, and the node-level gate that closes it |
 | `tests/doc_sync.rs` | THREE new tripwires: the TTL scope, the replay limit, the contour classification |
+| `src/drain.rs` | `ReplayPolicy`, `RescuedToken` (the mark rides in the WRAPPER -- the token stays 40 B) and `SETTLED_RING_MAX` |
+| `src/supervisor.rs` | the drain keeps the bounded ring of settled task ids, counts the re-arms and marks the rescued token |
+| `src/pool/lane.rs` | the lane forwards the replay fact and carries the policy |
+| `tests/misuse_replay.rs` | NEW: the replay fact, the strict policy, the bounded window, the captured frame |
+| `docs/INVARIANTS.md` | Invariant 40: a replay is a FACT the crate states, not a verdict it guesses |
 
 The rules the batch follows: a number the crate CANNOT prove is not
 assumed -- it is booked as not-proven and said so; a limit that cannot be

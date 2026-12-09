@@ -1199,6 +1199,37 @@ Verification: `tests/visibility.rs` (the wire frame cannot see it, the
 node gate can, the triage card says CRIT, an acknowledged teardown is
 booked as finished and an unacknowledged one as unfinished).
 
+### Invariant 40: a replay is a FACT the crate states, not a verdict it guesses
+
+The keyed wire carries no nonce and no sequence, so a CAPTURED frame
+verifies again when it is re-sent. The crate cannot PREVENT that without
+a field the 44/48 B frame does not carry -- but it can make the re-arm
+VISIBLE and leave the MEANING to the app.
+
+- Every drain keeps a bounded RING of the task ids it SETTLED (the last
+  `SETTLED_RING_MAX` = 64). An arm that names one of them is a RE-ARM of
+  a settled id: it is COUNTED (`replayed_arms()`), KEPT for forensics
+  (`take_replayed_tokens()`) and MARKED on the rescued token
+  (`RescuedToken::replayed`).
+- Only a commit that REALLY settled an arm enters the ring: a commit for
+  an unknown task must not poison the detector.
+- The crate states the FACT and never the MEANING. An app that REUSES
+  task ids (a fixed id in a loop) sees a legitimate re-arm flagged, so the
+  strict reaction (`ReplayPolicy::Refuse`) is OPT-IN. The default
+  (`ReplayPolicy::Arm`) keeps the rescue and marks it -- a lost rescue is
+  worse than a duplicate compensation, and the compensation is idempotent
+  by contract.
+- The mark cannot ride inside the token: `ProcessToken` is pinned to 40 B
+  by the wire contract, so the mark lives in the WRAPPER
+  (`RescuedToken`), whose `Deref` keeps the old field access
+  (`token.task`) working.
+
+Verification: `tests/misuse_replay.rs` (the fact is counted and marked,
+the strict policy refuses WITHOUT losing the fact, a reused id keeps its
+rescue by default, an unknown commit does not poison the ring, the window
+is bounded, a captured authenticated frame re-arms the transaction, the
+pool lane forwards the fact and the policy).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

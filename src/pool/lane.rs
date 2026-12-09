@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crate::memory::MemoryVerdict;
 use crate::supervisor::{
-    DrainCounters, GenerationClock, MemoryPolicy, PipeDrain, ProcessToken, RestartDecision,
-    RestartTracker, StateDigest,
+    DrainCounters, GenerationClock, MemoryPolicy, PipeDrain, ProcessToken, ReplayPolicy,
+    RescuedToken, RestartDecision, RestartTracker, StateDigest,
 };
 
 use super::report::LaneSnapshot;
@@ -65,7 +65,13 @@ pub struct PoolReap {
     /// (another lane's namespace): the hardware is still held, but this
     /// supervisor must not release it — the bytes are in
     /// [`PoolLane::take_refused_tokens`].
-    pub token: Option<ProcessToken>,
+    ///
+    /// The token carries the MARK: `replayed` says the frame named a task
+    /// id this lane had ALREADY settled (a captured frame, re-sent — or a
+    /// legitimate re-arm in an app that reuses task ids). The app decides
+    /// what that means: skip the compensation or run it (it is idempotent
+    /// by contract).
+    pub token: Option<RescuedToken>,
     /// Last verified `StateDigest` offered by this child (handoff payload).
     pub state: Option<StateDigest>,
     /// Frame counters observed by this child's drain.
@@ -105,8 +111,9 @@ struct LaneState {
     reaps: u64,
     rescued: u64,
     /// Armed tokens that did NOT fit in [`PoolReap::token`] — the rest of
-    /// the table, oldest first.
-    rescued_tokens: Vec<ProcessToken>,
+    /// the table, oldest first. Each carries its mark (a re-arm of a
+    /// settled id) — the app decides what a replayed rescue means.
+    rescued_tokens: Vec<RescuedToken>,
     /// Armed tokens this lane REFUSED: they name another lane's resource
     /// namespace. Kept, never executed — the app can read them
     /// (`take_refused_tokens`) instead of losing them silently.
@@ -195,9 +202,64 @@ impl PoolLane {
     /// several transactions open hands back one token in the reap and the
     /// rest here — oldest first. The app rolls each of them back.
     #[must_use]
-    pub fn take_rescued_tokens(&self) -> Vec<ProcessToken> {
+    pub fn take_rescued_tokens(&self) -> Vec<RescuedToken> {
         let mut state = self.state();
         core::mem::take(&mut state.rescued_tokens)
+    }
+
+    /// How many arms this lane's drain saw that named an ALREADY SETTLED
+    /// task id.
+    ///
+    /// Non-zero means the channel tried to re-arm a settled transaction: a
+    /// captured frame, re-sent (under the unique-id discipline), or a
+    /// legitimate re-arm (an app that reuses task ids). The app decides
+    /// what it means; the crate only states the fact.
+    #[must_use]
+    pub fn replayed_tokens(&self) -> u64 {
+        let state = self.state();
+        state
+            .drain
+            .as_ref()
+            .map_or(0, |drain| drain.replayed_arms())
+    }
+
+    /// The tokens the channel tried to RE-ARM, oldest first.
+    ///
+    /// A forensic buffer: whether the arm was armed or refused, the frame
+    /// is here. Bounded by [`crate::supervisor::SETTLED_RING_MAX`].
+    #[must_use]
+    pub fn take_replayed_tokens(&self) -> Vec<ProcessToken> {
+        let state = self.state();
+        state
+            .drain
+            .as_ref()
+            .map_or_else(Vec::new, PipeDrain::take_replayed_tokens)
+    }
+
+    /// The replay policy in force on this lane's drain.
+    ///
+    /// The default is [`ReplayPolicy::Arm`]: a re-arm of a settled id is
+    /// armed anyway (marked), so NO rescue is ever lost.
+    #[must_use]
+    pub fn replay_policy(&self) -> ReplayPolicy {
+        let state = self.state();
+        state
+            .drain
+            .as_ref()
+            .map_or(ReplayPolicy::Arm, |drain| drain.replay_policy())
+    }
+
+    /// Set the replay policy for this lane's drain.
+    ///
+    /// [`ReplayPolicy::Refuse`] is the strict reaction (no rescue is
+    /// scheduled for a re-arm of a settled id) and it ASSERTS that the
+    /// app's task ids are used once per lineage. [`ReplayPolicy::Arm`]
+    /// keeps the rescue and marks it.
+    pub fn set_replay_policy(&self, policy: ReplayPolicy) {
+        let state = self.state();
+        if let Some(drain) = state.drain.as_ref() {
+            drain.set_replay_policy(policy);
+        }
     }
 
     /// Take the armed tokens this lane REFUSED (foreign namespace).
@@ -476,7 +538,7 @@ impl PoolLane {
         tokens.retain(|token| {
             let claimed = task_lane(token.task);
             if claimed != own {
-                refused.push(*token);
+                refused.push(token.token);
                 foreign += 1;
                 return false;
             }
@@ -486,7 +548,7 @@ impl PoolLane {
             // refuses to guess it.
             if let Some(list) = allowed_opcodes.as_ref() {
                 if !list.contains(&token.opcode) {
-                    refused.push(*token);
+                    refused.push(token.token);
                     unauthorized += 1;
                     return false;
                 }

@@ -136,6 +136,7 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 | 22 | [Lease reaper](examples/22_lease_reaper.rs) | One owner per failure; the slot outlives the death |
 | 23 | [Async resource](examples/23_async_resource.rs) | The guard owns the transaction, the resource is yours |
 | 24 | [Diagnostics triage](examples/24_diagnostics_triage.rs) | The node-level gate sees what the fixed frame cannot |
+| 25 | [Replay fact](examples/25_replay_fact.rs) | The wire cannot prevent a replay; the crate states it |
 
 ---
 

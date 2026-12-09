@@ -119,6 +119,94 @@ pub struct ProcessToken {
     pub payload: [u8; TOKEN_PAYLOAD_LEN],
 }
 
+/// How many settled task ids one drain remembers.
+///
+/// The ring is the REPLAY detector's memory: an arm that names a task id
+/// the drain already settled is a re-arm of a settled id. Bounded on
+/// purpose -- the last [`SETTLED_RING_MAX`] settlements are what a captured
+/// frame can replay, and a drain that remembered everything would grow
+/// without limit.
+pub const SETTLED_RING_MAX: usize = 64;
+
+const _: () = assert!(
+    SETTLED_RING_MAX > 0,
+    "the settled ring must hold at least one id"
+);
+
+/// What a drain does with an arm that names an ALREADY SETTLED task id.
+///
+/// The crate states the FACT; the app owns the MEANING. Under the
+/// unique-id discipline (one task id per transaction) a re-arm is a
+/// REPLAY -- a captured frame, re-sent. An app that REUSES task ids (a
+/// fixed id in a loop) sees a legitimate re-arm flagged instead, so the
+/// strict reaction is opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReplayPolicy {
+    /// Arm it anyway, marked as a re-arm of a settled id.
+    ///
+    /// NO rescue is ever lost -- the default, because a lost rescue is
+    /// worse than a duplicate compensation (the compensation is idempotent
+    /// by contract). The app sees the mark on the rescued token and
+    /// decides what to do with it.
+    #[default]
+    Arm,
+    /// Do NOT arm it: the transaction is already settled, so scheduling a
+    /// rescue for it would be a duplicate rollback.
+    ///
+    /// The app asserts that its task ids are used once per lineage. The
+    /// frame is still counted and kept (`replayed_arms`,
+    /// `take_replayed_tokens`) -- refused, never silent.
+    Refuse,
+}
+
+/// A rescued token plus what the drain KNOWS about it.
+///
+/// The token itself is 40 B and pinned by the wire contract, so the mark
+/// cannot ride inside it: it rides in the wrapper the rescue paths hand
+/// back. [`core::ops::Deref`] keeps the old field access working (`token.task`), so
+/// the app reads the same fields it always did -- plus `replayed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RescuedToken {
+    /// The token the child armed.
+    pub token: ProcessToken,
+    /// This arm names a task id the drain had ALREADY settled.
+    ///
+    /// Under the unique-id discipline that makes the frame a REPLAY: a
+    /// captured frame, re-sent. The crate does NOT decide that for you --
+    /// an app that reuses task ids sees a legitimate re-arm flagged here.
+    /// What the crate can prove is the FACT; what it MEANS is the app's.
+    pub replayed: bool,
+}
+
+impl RescuedToken {
+    /// A plain arm: no re-arm of a settled id.
+    #[must_use]
+    pub const fn new(token: ProcessToken) -> Self {
+        Self {
+            token,
+            replayed: false,
+        }
+    }
+
+    /// The same token, marked as a re-arm of a settled id.
+    #[must_use]
+    pub const fn replayed(token: ProcessToken) -> Self {
+        Self {
+            token,
+            replayed: true,
+        }
+    }
+}
+
+impl core::ops::Deref for RescuedToken {
+    type Target = ProcessToken;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.token
+    }
+}
+
 /// Framing sync-word prefix ("SNUB" = 0x53, 0x4E, 0x55, 0x42).
 ///
 /// Prevents unaligned byte drift if arbitrary text (println!) is sent through

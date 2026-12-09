@@ -754,8 +754,9 @@ impl RestartTracker {
 use crate::auth::AuthKey;
 use crate::drain::SnubScanner as IngestState;
 pub use crate::drain::{
-    ProcessToken, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE, TOKEN_BODY_AUTH_LEN,
-    TOKEN_BODY_LEN, TOKEN_FRAME_AUTH_LEN, TOKEN_MAGIC, TOKEN_MAGIC_AUTH, TOKEN_PAYLOAD_LEN,
+    ProcessToken, ReplayPolicy, RescuedToken, OP_COMMIT, OP_HEARTBEAT, OP_SNAPSHOT, OP_STATE,
+    SETTLED_RING_MAX, TOKEN_BODY_AUTH_LEN, TOKEN_BODY_LEN, TOKEN_FRAME_AUTH_LEN, TOKEN_MAGIC,
+    TOKEN_MAGIC_AUTH, TOKEN_PAYLOAD_LEN,
 };
 
 impl ProcessToken {
@@ -1197,11 +1198,35 @@ pub const ARMED_SLOTS_MAX: usize = 64;
 struct DrainState {
     /// Armed tokens, oldest first. A TABLE, not a slot: two concurrent
     /// transactions on one pipe must both stay rescuable.
-    armed: Vec<ProcessToken>,
+    ///
+    /// The entries are [`RescuedToken`]s: the token plus what the drain
+    /// KNOWS about it (a re-arm of a settled id). The token itself stays
+    /// 40 B -- the wire contract pins it -- so the mark rides in the
+    /// wrapper the rescue paths hand back.
+    armed: Vec<RescuedToken>,
     /// Arms refused because the table was full (see [`ARMED_SLOTS_MAX`]).
     /// Counted, never silent: a refused arm loses that transaction's
     /// rescue, and the app must be able to see it.
     arm_overflow: u64,
+    /// Task ids this drain has ALREADY settled (bounded window).
+    ///
+    /// The REPLAY detector's memory: an arm naming one of them is a
+    /// re-arm of a settled id. Bounded on purpose -- the last
+    /// [`SETTLED_RING_MAX`] settlements are what a captured frame can
+    /// replay, and a drain that remembered everything would grow without
+    /// limit.
+    settled: Vec<u64>,
+    /// Where the next settled id lands once the ring is full.
+    settled_pos: usize,
+    /// Arms that named an already settled id. Counted, never silent.
+    replayed_arms: u64,
+    /// What the drain does with such an arm (see [`ReplayPolicy`]).
+    replay_policy: ReplayPolicy,
+    /// The tokens the channel tried to re-arm (bounded window).
+    ///
+    /// A FORENSIC buffer, not a queue: the app can read what the channel
+    /// tried to re-arm (`take_replayed_tokens`).
+    replay_tokens: Vec<ProcessToken>,
     last_seen_ms: u64,
     seen: bool,
     /// Parsed-frame counters: total, arm-class, commit. Let a supervisor
@@ -1527,7 +1552,7 @@ impl PipeDrain {
     /// recovered through the guard instead of silently dropping the
     /// rescue token.
     #[must_use]
-    pub fn take_armed(&self) -> Option<ProcessToken> {
+    pub fn take_armed(&self) -> Option<RescuedToken> {
         let mut state = self
             .inner
             .state
@@ -1546,7 +1571,7 @@ impl PipeDrain {
     /// every transaction that was still open when the child died. The app
     /// rolls each of them back — the crate only carries the bytes.
     #[must_use]
-    pub fn take_armed_all(&self) -> Vec<ProcessToken> {
+    pub fn take_armed_all(&self) -> Vec<RescuedToken> {
         let mut state = self
             .inner
             .state
@@ -1575,6 +1600,61 @@ impl PipeDrain {
             Ok(state) => state.arm_overflow,
             Err(poisoned) => poisoned.into_inner().arm_overflow,
         }
+    }
+
+    /// Arms that named a task id this drain had ALREADY settled.
+    ///
+    /// Non-zero means the channel tried to re-arm a settled transaction:
+    /// a captured frame, re-sent (under the unique-id discipline), or a
+    /// legitimate re-arm (an app that reuses task ids). The count is the
+    /// app's first way to see it; the mark rides on the rescued token
+    /// ([`RescuedToken::replayed`]).
+    #[must_use]
+    pub fn replayed_arms(&self) -> u64 {
+        match self.inner.state.lock() {
+            Ok(state) => state.replayed_arms,
+            Err(poisoned) => poisoned.into_inner().replayed_arms,
+        }
+    }
+
+    /// The replay policy in force on this drain.
+    ///
+    /// The default is [`ReplayPolicy::Arm`]: a re-arm of a settled id is
+    /// armed anyway (marked), so NO rescue is ever lost.
+    #[must_use]
+    pub fn replay_policy(&self) -> ReplayPolicy {
+        match self.inner.state.lock() {
+            Ok(state) => state.replay_policy,
+            Err(poisoned) => poisoned.into_inner().replay_policy,
+        }
+    }
+
+    /// Set the replay policy: what this drain does with an arm that names
+    /// an already settled task id.
+    ///
+    /// [`ReplayPolicy::Refuse`] is the strict reaction (no rescue is
+    /// scheduled for a re-arm) and it ASSERTS that the app's task ids are
+    /// used once per lineage -- an app that reuses ids would lose a live
+    /// rescue. [`ReplayPolicy::Arm`] keeps the rescue and marks it.
+    pub fn set_replay_policy(&self, policy: ReplayPolicy) {
+        let mut state = match self.inner.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.replay_policy = policy;
+    }
+
+    /// The tokens the channel tried to RE-ARM, oldest first.
+    ///
+    /// A forensic buffer: whether the arm was armed or refused, the frame
+    /// is here. Bounded by [`SETTLED_RING_MAX`].
+    #[must_use]
+    pub fn take_replayed_tokens(&self) -> Vec<ProcessToken> {
+        let mut state = match self.inner.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        core::mem::take(&mut state.replay_tokens)
     }
 
     /// Frames DROPPED because their seal did not verify.
@@ -1733,7 +1813,7 @@ impl PipeDrain {
 /// `kill`/`TokenRollback` on the returned token. `run_loop` and any
 /// application-side supervisor share this one rule.
 #[must_use]
-pub fn await_post_mortem(drain: &PipeDrain, eof_grace_ms: u64) -> Option<ProcessToken> {
+pub fn await_post_mortem(drain: &PipeDrain, eof_grace_ms: u64) -> Option<RescuedToken> {
     let started = drain.now_ms();
     while !drain.eof() && drain.now_ms().saturating_sub(started) <= eof_grace_ms {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1747,7 +1827,7 @@ pub fn await_post_mortem(drain: &PipeDrain, eof_grace_ms: u64) -> Option<Process
 /// transaction that was still open when the child died, oldest first. The
 /// app rolls each of them back.
 #[must_use]
-pub fn await_post_mortem_all(drain: &PipeDrain, eof_grace_ms: u64) -> Vec<ProcessToken> {
+pub fn await_post_mortem_all(drain: &PipeDrain, eof_grace_ms: u64) -> Vec<RescuedToken> {
     let started = drain.now_ms();
     while !drain.eof() && drain.now_ms().saturating_sub(started) <= eof_grace_ms {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1772,9 +1852,14 @@ fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
             let named = state
                 .armed
                 .iter()
-                .position(|armed| armed.task == token.task);
+                .position(|armed| armed.token.task == token.task);
             if let Some(pos) = named {
                 state.armed.remove(pos);
+                // The id is SETTLED now: remember it, so a frame that arms
+                // it AGAIN is visible as a re-arm of a settled id. Only a
+                // commit that really settled an arm is remembered -- a
+                // commit for an unknown task must not poison the ring.
+                state.remember_settled(token.task);
             }
         }
     } else if token.opcode == OP_STATE {
@@ -1825,27 +1910,71 @@ fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
         // free slot. The table is bounded — an arm beyond the ceiling is
         // REFUSED and counted, because dropping a live transaction's
         // rescue silently is the very defect this table exists to remove.
+        // THE REPLAY FACT: this arm names a task id this drain ALREADY
+        // settled. Under the unique-id discipline that makes the frame a
+        // REPLAY (a captured frame, re-sent); an app that REUSES task ids
+        // sees a legitimate re-arm flagged instead. The crate states the
+        // FACT and lets the app decide: the policy says what happens to
+        // the arm, the mark says what the drain knows.
+        let replayed = state.was_settled(token.task);
+        if replayed {
+            state.replayed_arms = state.replayed_arms.saturating_add(1);
+            // Keep it for forensics: the app must be able to see what the
+            // channel tried to re-arm, even when the arm is refused.
+            if state.replay_tokens.len() < SETTLED_RING_MAX {
+                state.replay_tokens.push(token);
+            } else {
+                state.replay_tokens.remove(0);
+            }
+            if state.replay_policy == ReplayPolicy::Refuse {
+                // The app asserts its task ids are used once per lineage:
+                // this arm is a replay, so NO rescue is scheduled for it.
+                // Counted and kept -- refused, never silent.
+                return;
+            }
+        }
+        let entry = RescuedToken { token, replayed };
         let named = state
             .armed
             .iter()
-            .position(|armed| armed.task == token.task);
+            .position(|armed| armed.token.task == token.task);
         if let Some(pos) = named {
-            state.armed[pos] = token;
+            state.armed[pos] = entry;
         } else if state.armed.len() < ARMED_SLOTS_MAX {
-            state.armed.push(token);
+            state.armed.push(entry);
         } else {
             state.arm_overflow = state.arm_overflow.saturating_add(1);
         }
     }
 }
 
-/// Emergency opcode handler `fn(opcode, payload)` — runs in the
-/// SUPERVISOR, fast + idempotent + lock-free (same as any rollback).
+impl DrainState {
+    /// Remember a settled task id in the bounded ring.
+    fn remember_settled(&mut self, task: u64) {
+        if self.settled.len() < SETTLED_RING_MAX {
+            self.settled.push(task);
+        } else {
+            // The ring is a WINDOW: the oldest id falls out.
+            self.settled[self.settled_pos] = task;
+            self.settled_pos = (self.settled_pos + 1) % SETTLED_RING_MAX;
+        }
+    }
+
+    /// Has this task id been settled by this drain?
+    fn was_settled(&self, task: u64) -> bool {
+        self.settled.contains(&task)
+    }
+}
+
+/// Emergency rollback handler -- runs in the SUPERVISOR, fast + idempotent +
+/// lock-free (same as any rollback).
 ///
-/// The payload is 28 B: the first 24 B are the app data, the 4 B tail
-/// (`payload[24..28]`) is the frame seal (CRC32 over task + opcode + app
-/// data) on EVERY wire. The tail is never app data.
-pub type TokenRollback = fn(u32, [u8; TOKEN_PAYLOAD_LEN]);
+/// The handler gets the WHOLE rescue: the token (task + opcode + the 28 B
+/// payload -- the first 24 B are the app data, the 4 B tail is the frame
+/// seal, never app data) and the mark that says whether the frame re-armed
+/// an already settled task id. The app decides what a replayed rescue
+/// means for it; the crate never guesses.
+pub type TokenRollback = fn(RescuedToken);
 
 /// External RSS sampler: child pid -> resident KiB (the APP's platform call).
 type MemorySampler<'a> = &'a dyn Fn(u32) -> Option<u64>;
@@ -1918,7 +2047,7 @@ impl Supervisor {
     /// Delegates to [`Self::run_supervised_guard_with_lease`] with `lease_ms = 0` (indefinite wait).
     pub fn run_supervised_guard<F>(worker_flag: &'static str, on_dead_token: F) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         Self::run_supervised_guard_with_lease(worker_flag, 0, on_dead_token)
     }
@@ -1938,7 +2067,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         let argv: Vec<String> = std::env::args().collect();
         Self::run_loop(
@@ -1963,7 +2092,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         Self::run_supervised_guard_with_lease_argv(worker_flag, argv, 0, on_dead_token)
     }
@@ -1980,7 +2109,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         let argv: Vec<String> = std::env::args().collect();
         Self::run_loop(
@@ -2004,7 +2133,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         Self::run_loop(
             worker_flag,
@@ -2038,7 +2167,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
         S: Fn(u32) -> Option<u64>,
     {
         let argv: Vec<String> = std::env::args().collect();
@@ -2062,7 +2191,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
         S: Fn(u32) -> Option<u64>,
     {
         Self::run_loop(
@@ -2084,7 +2213,7 @@ impl Supervisor {
         on_dead_token: F,
     ) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         let mut memory = memory;
         let is_worker = args.iter().any(|a| a == worker_flag);
@@ -2250,7 +2379,7 @@ impl Supervisor {
     #[deprecated(since = "0.5.0", note = "use `run_supervised_guard` instead")]
     pub fn run_satellite_guard<F>(worker_flag: &'static str, on_dead_token: F) -> bool
     where
-        F: Fn(ProcessToken),
+        F: Fn(RescuedToken),
     {
         Self::run_supervised_guard(worker_flag, on_dead_token)
     }

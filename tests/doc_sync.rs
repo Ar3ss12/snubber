@@ -3716,6 +3716,32 @@ fn test_the_threat_model_names_the_replay_limit() {
     );
 }
 
+/// The replay limit must be followed by the FACT the crate states: a
+/// re-arm of a settled task id is COUNTED and MARKED, and the APP judges
+/// it. A guide that names the limit but not the reaction leaves the reader
+/// with a warning and no tool.
+#[test]
+fn test_the_threat_model_names_the_replay_fact() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+    assert!(
+        guide.contains("replayed_arms()") && guide.contains("RescuedToken::replayed"),
+        "TRIPWIRE FIRED: the guide must name the replay FACT -- the drain counts \
+         the re-arms (replayed_arms()) and marks the rescued token \
+         (RescuedToken::replayed)."
+    );
+    assert!(
+        guide.contains("ReplayPolicy::Arm") && guide.contains("ReplayPolicy::Refuse"),
+        "TRIPWIRE FIRED: the guide must name BOTH replay policies -- the default \
+         (Arm: keep the rescue, mark it) and the opt-in strict one (Refuse: no \
+         rescue for a re-arm)."
+    );
+    assert!(
+        guide.contains("the crate can STATE the fact"),
+        "TRIPWIRE FIRED: the guide must say that the crate states the FACT and the \
+         app judges it -- the crate does not call a re-arm an attack."
+    );
+}
+
 /// The two contours must classify the QUEUE TTL expiry, and must say that
 /// a REFUSAL never feeds the failure streak.
 ///
