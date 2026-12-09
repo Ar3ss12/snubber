@@ -137,8 +137,8 @@ list is a CLAIM, not a proof.
     and the record is cloned twice). The ~52 ns between the rows is that
     difference -- and it is the ZERO-PANIC law paid in the right place: the
     record is built and cloned OUTSIDE the lock.
-  - The rows are published in BENCHMARKS.md (THE SPREAD and the new THE
-    FAULT STORM section), mapped in both exporters, and gated in both
+  - The rows are published in BENCHMARKS.md (the Spread and the new Fault
+    storm sections), mapped in both exporters, and gated in both
     bench-gate flavors.
 
 - **THE LEASE CAPACITY CONTRACT: the reaper mailbox must hold every death
@@ -569,6 +569,49 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   a 30-line edit as a 3600-line rewrite -- a full-file replacement that
   hides the real change. `tests/doc_sync.rs::test_the_published_docs_carry_no_lone_carriage_return`
   reads the five published docs as BYTES and names every offending offset.
+
+### Changed
+
+- **The User Guide and the benchmarks now read for an outside engineer.**
+  The guide was written as an audit report rather than as an instruction:
+  internal shorthand in the public prose (`(debt 2)`, `(F44)`, the
+  "1 of 40000" trap), references to evidence files that are not published,
+  and shouting capitals in every other sentence. `BENCHMARKS.md` carried the
+  same war diary instead of a table. The evidence base, the run chronology
+  and the reasoning about the traps that make a measurement lie now live in
+  `PROVENANCE.md`; the guide keeps only symptom → code → contract.
+  - The guide's voice is plain now: the shouted constants and the tracker
+    shorthand are gone.
+  - `PROVENANCE.md` is new and published: how a number is produced, what
+    can make a measurement lie (a hoisted constant, an unbounded clock, a
+    cold row), when each run happened, and what is not claimed.
+  - `BENCHMARKS.md` is a table with a method and a host again. The published
+    numbers did not move; the run-to-run drift is recorded as what it is.
+  - The API & Cost Quick Reference is an index again — one line per
+    operation, its cost and its chapter — instead of a second copy of the
+    prose. The internal `PulseTick` alias is gone from it.
+  - A "Vocabulary" section names the four admission verbs (`scoped*`,
+    `arm_*`, `enter_*`, `admit_*`) and says which one to reach for, so the
+    verb zoo has a map.
+
+- **Three complete production templates, and the finished example.**
+  - `examples/27_supervisor_worker.rs` runs a parent and its worker in one
+    file: the drain parses the child's framed stdout and rescues the armed
+    transaction the dead child left behind.
+  - `templates/axum_gate/` is a minimal Axum handler on `AsyncGate`: 429
+    with a `Retry-After` when the bulkhead is full, 503 when the breaker is
+    open, 400 when the input is rejected.
+  - `templates/tokio_lease/` is a `select!` over a live transaction, a lease
+    channel and a resource channel in one program: the slot is held across
+    the await, the death notice goes to the reaper, and the resource with an
+    async teardown moves to the closer.
+  - The library stays dependency-free: the two templates that need a
+    runtime or a web framework are separate crates, like
+    `scripts/bench_compare`.
+
+- **`EnterError` is a `std::error::Error` now.** It carries a `Display` text
+  per variant, so `?` works in a `Box<dyn Error>` and a handler can print
+  the refusal it got.
 
 ### Breaking changes
 
@@ -2013,7 +2056,7 @@ in the anomaly rows, in the metric export and in the post-mortem dump.
   showcase.
 - The `probe_erased_auto` doc comment pointed at the README's `Bulkhead Scope`
   section, which is why that section had to stay. The pointer now names the
-  User Guide ("The iron law: WHO DOES THE WORK TAKES THE SLOT"), the README
+  User Guide ("The iron law: the worker takes the slot"), the README
   section is gone, and
   `tests/doc_sync.rs::test_erased_probe_bulkhead_scope_stays_documented` holds
   the law in its two real homes while failing the suite if the internals creep

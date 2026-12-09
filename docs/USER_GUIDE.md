@@ -13,13 +13,18 @@
 > the floor — a `cargo test` on 1.70 is not a supported configuration.
 >
 > This guide describes the current behavior of the crate.
+>
+> The names in the samples (`db`, `gateway`, `outbox`, `order_id`, `hardware`)
+> are your application's; the crate's API is the `snubber::` one.
+>
+> The evidence behind the published figures — how they were produced and what
+> they do not claim — lives in [PROVENANCE.md](../PROVENANCE.md).
 
 ---
 
 ## Quick Start: Zero-Boilerplate Scoped Execution
 
-If you don't want to manually handle `guard.commit()` or track tokens in your head, use the **`scoped`** functional API. It turns transactional safety into a single clean call. Its sealed sibling **`scoped_sealed`** adds a `!Send` `ScopeToken` (thread-leak fails at compile), **`transition_checked`** + `LegalMove` close the state graph (illegal transitions rejected at compile time), **`StaticNode`** validates capacities FIRST in `build()`, and **`Protected`** releases or rolls back the resource with a guard — all opt-in, see the API table:
-
+If you don't want to manually handle `guard.commit()` or track tokens in your head, use the **`scoped`** functional API. It turns transactional safety into a single clean call. Its sealed sibling **`scoped_sealed`** adds a `!Send` `ScopeToken` (thread-leak fails at compile), **`transition_checked`** + `LegalMove` close the state graph (illegal transitions rejected at compile time), **`StaticNode`** validates capacities first in `build()`, and **`Protected`** releases or rolls back the resource with a guard — all opt-in, see the API table:
 
 ```rust
 use snubber::{snub_check, SnubberNode};
@@ -36,7 +41,7 @@ let tx_id = node.scoped(
     }
 )?;
 
-// 2. Admission boundary gate + Scoped work: validates invariants BEFORE arming hardware
+// 2. Admission boundary gate + Scoped work: validates invariants before arming hardware
 let receipt = node.scoped_checked(
     &payment_request,
     |req| {
@@ -67,6 +72,266 @@ chapter that owns the fix.
 | A dead child's pipe never reaches EOF (`ReapClass::Deadlocked`) | [4.6d Worker pool](#46d-worker-pool-workerpool-n-lineages-one-pipe-per-worker) — the fourth honest bucket and `pool.expired_lanes` |
 | The snapshot reports anomalies or counters drift | [Layer 5](#layer-5-diagnostics--health-catastrophic-faults-vs-capacity-shedding--appsnub) — triage card, `assert_no_anomalies!` |
 
+### Vocabulary: which verb means what
+
+The crate grew layer by layer and the verbs carry that history. This is the
+whole map; start from the first row.
+
+| Verb | What it gives you | Use it when |
+|---|---|---|
+| `scoped` / `scoped_checked` / `scoped_async` | one call: run the work, commit on `Ok`, roll back on `Err` or a panic | you own the whole transaction and want it in one expression |
+| `arm_probe_auto` | an erased guard that owns the rollback but releases the bulkhead slot at admission | the guard is stored in a struct or crosses an `await`, and the ceiling should bound admissions rather than live work |
+| `enter_auto` / `enter_erased_auto` | the slot is yours until you settle it | the ceiling must bound live work |
+| `admit_slot` / `admit_slot_async` | a slot ticket with four exits (`commit`, `fail`, `cancel`, the bare `Drop`) | an HTTP perimeter, where the client may disappear mid-request |
+
+`enter_*` is the low-level family: it hands you the slot and the guard and
+expects you to settle both. `arm_*` is the canonical entry for application
+code. `admit_*` is the perimeter ticket. `scoped*` is the functional wrapper
+over the first two.
+
+One historical name worth knowing: `SnapshotV1` is the type of the 512-byte
+cold frame. The `V1` in the name is not the frame's version — the wire
+version is the constant `SNAPSHOT_VERSION`, and it travels in the frame's
+own header.
+
+---
+
+## Production templates
+
+Three complete shapes, each one a program that compiles and runs. The two
+under `templates/` are separate crates: the library stays zero-dependency,
+so a template that needs a runtime or a web framework carries its own
+`Cargo.toml`. The templates live in the repository; they are not part of the
+published crate, because cargo does not ship nested packages. Copy one into
+your project and point its `snubber` dependency at the published version.
+
+| Shape | What it solves | Run it |
+|---|---|---|
+| Supervised worker | The parent starts the child, drains its framed stdout and rescues what the dead worker left armed | `cargo run --example 27_supervisor_worker` (source: `examples/27_supervisor_worker.rs`) |
+| Async transaction | The slot is held across the await, the death notice goes to a reaper, the resource with an async teardown moves to the closer | `cargo run --manifest-path templates/tokio_lease/Cargo.toml` (source: the `templates/tokio_lease/` crate, `main.rs`) |
+| HTTP perimeter | The gate admits the request; every refusal becomes a status the client can act on | `cargo run --manifest-path templates/axum_gate/Cargo.toml` (source: the `templates/axum_gate/` crate, `main.rs`) |
+
+The names in the samples below (`db`, `gateway`, `outbox`, `order_id`) are
+your application's; the crate's API is the `snubber::` one.
+
+### The HTTP perimeter
+
+The gate admits the request, and every refusal becomes a status the client
+can act on: 429 with a `Retry-After` when the bulkhead is full, 503 when
+the breaker is open, 400 when the input is rejected. The slot is held for
+the whole request, and the rollback runs if the handler unwinds before the
+commit.
+
+```rust
+use axum::extract::State;
+use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use snubber::{classify, retry_after_ms, AsyncGate, EnterError, Refusal, SnubberNode};
+
+#[derive(Clone)]
+struct App {
+    gate: AsyncGate,
+}
+
+/// The request: the order id in the body.
+async fn charge(State(app): State<App>, body: String) -> Response {
+    // The input check runs before the admission: a bad request never takes
+    // a slot and never touches the downstream.
+    let order_id: u64 = match body.trim().parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "the body must be an order id").into_response();
+        }
+    };
+
+    // The admission: one slot for the whole request. `Err` carries the
+    // reason; `classify` turns it into an HTTP verdict.
+    let guard = match app.gate.admit_auto(|| rollback(order_id)) {
+        Ok(guard) => guard,
+        Err(err) => return verdict(&err),
+    };
+
+    // ... the real work would run here ...
+    guard.commit();
+    (StatusCode::OK, format!("charged {order_id}")).into_response()
+}
+
+/// The refusal mapper: every verdict is an HTTP status the client can act
+/// on.
+fn verdict(err: &EnterError) -> Response {
+    match classify(err) {
+        Refusal::Backoff => {
+            // Capacity is full: tell the client when to come back.
+            let wait = retry_after_ms(err);
+            let mut response =
+                (StatusCode::TOO_MANY_REQUESTS, "the server is at capacity").into_response();
+            if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
+                response.headers_mut().insert(RETRY_AFTER, value);
+            }
+            response
+        }
+        Refusal::FailFast => {
+            // The breaker is open: the downstream is degraded.
+            (StatusCode::SERVICE_UNAVAILABLE, "the downstream is unavailable").into_response()
+        }
+        Refusal::BadRequest => {
+            (StatusCode::BAD_REQUEST, "the request was rejected").into_response()
+        }
+        Refusal::Ignore => (StatusCode::OK, "ignored").into_response(),
+        // `Refusal` is `#[non_exhaustive]`: a new verdict gets the
+        // conservative answer, never a panic.
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "refused").into_response(),
+    }
+}
+
+/// The rollback: it runs if the request unwinds before the commit.
+fn rollback(order_id: u64) {
+    println!("[charge] rolling back order {order_id}");
+}
+
+#[tokio::main]
+async fn main() {
+    // One node owns the bulkhead, the breaker and the admission.
+    let node = SnubberNode::builder("http")
+        .max_in_flight(64)
+        .build();
+    let gate = AsyncGate::new(node).expect("the gate accepts this node");
+
+    let app = Router::new()
+        .route("/charge", post(charge))
+        .with_state(App { gate });
+
+    let listener = tokio::net::TcpListener::bind("localhost:3000")
+        .await
+        .expect("bind");
+    println!("listening on http://localhost:3000/charge");
+    axum::serve(listener, app).await.expect("serve");
+}
+```
+
+### The async transaction
+
+The slot is held for the whole transaction, across the await. The work and
+the deadline race in a `select!`; whichever wins, the slot comes home
+exactly once. A transaction that dies sends its death notice to the reaper,
+and a resource whose teardown is asynchronous moves to the closer instead
+of dying on the stack that owned it.
+
+```rust
+use snubber::{AsyncResource, LeaseChannel, ResourceChannel, SnubberNode};
+use std::error::Error;
+use std::time::Duration;
+use tokio::time::sleep;
+
+/// A resource whose teardown is async: it cannot die on the stack that owns
+/// it, so it moves to the reaper instead.
+struct Outbox {
+    lines: Vec<String>,
+}
+
+impl Outbox {
+    async fn flush(&mut self) -> std::io::Result<()> {
+        sleep(Duration::from_millis(5)).await;
+        self.lines.clear();
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    // One node owns the bulkhead, the breaker and the lease sink.
+    let (lease_tx, lease_rx) = LeaseChannel::pair(64);
+    let node = SnubberNode::builder("orders")
+        .max_in_flight(8)
+        .lease_sink(lease_tx)
+        .build();
+
+    // The reaper: one task compensates the transactions that died.
+    let reaper = tokio::spawn(async move {
+        while let Some(delivery) = lease_rx.recv_async().await {
+            let event = delivery.event;
+            println!(
+                "[reaper] order {} died at stage {}",
+                event.context, event.stage
+            );
+            // ... compensate here: refund, release, retry ...
+            // The acknowledgement is what lets the slot come home.
+            let _ = delivery.settle_compensated();
+        }
+    });
+
+    // The resource mailbox: the objects that need an async teardown.
+    let (res_tx, res_rx) = ResourceChannel::pair_bound::<Outbox>(16, &node);
+    let closer = tokio::spawn(async move {
+        while let Some(mut hand) = res_rx.recv_async().await {
+            // The teardown runs in place -- and it may fail.
+            let closed = hand.value_mut().flush().await.is_ok();
+            if closed {
+                // Only on Ok: the node can now prove the teardown ended.
+                let _ = hand.settle_teardown();
+            }
+            // On Err the node books an unfinished teardown: the resource may
+            // be half closed, and the crate says so instead of assuming.
+        }
+    });
+
+    // The request path.
+    for order_id in 1..=3u64 {
+        // The slot is held for the whole transaction.
+        let mut guard =
+            node.enter_auto(|| println!("[request] rollback: release the order"))?;
+        guard.set_context(order_id);
+
+        // The work and the deadline race. Whoever wins, the slot comes home
+        // exactly once: commit() on success, the rollback on the error path.
+        let work = async {
+            sleep(Duration::from_millis(10)).await;
+            Ok::<(), std::io::Error>(())
+        };
+        let deadline = async {
+            sleep(Duration::from_secs(1)).await;
+        };
+        let outcome = tokio::select! {
+            result = work => result,
+            _ = deadline => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the deadline won",
+            )),
+        };
+
+        match outcome {
+            Ok(()) => {
+                guard.commit();
+            }
+            Err(err) => println!("[request] order {order_id} failed: {err}"),
+        }
+
+        // A resource that needs an async teardown: it is moved to the
+        // reaper when the scope ends, and it comes back on success.
+        let armed = AsyncResource::new(
+            Outbox {
+                lines: vec!["receipt".to_string()],
+            },
+            res_tx.clone(),
+        );
+        let _outbox = armed.into_inner();
+    }
+
+    // Let the reaper see the death notices, then read the node's own books.
+    sleep(Duration::from_millis(50)).await;
+    let stats = node.stats();
+    println!(
+        "[node] {} transactions started, {} trips",
+        stats.total_started, stats.breaker_trips
+    );
+    drop((reaper, closer, res_tx));
+    Ok(())
+}
+```
+
+
 ---
 
 ## Layer 1: Core RAII Guard (Stack Rollback)
@@ -88,19 +353,19 @@ guard.commit();     // success: disarm the rollback
 
 How it works: the guard owns your rollback closure. `commit()` disarms it (success path). If the scope exits any other way, `Drop` runs the closure. This relies on stack unwinding — the normal Rust panic and `?` path — so it costs single-digit nanoseconds when nothing fails (including the drop of every owned field; measured figures: [BENCHMARKS.md](../BENCHMARKS.md)).
 
-**Runnable:** `tests/misuse_guard_lifecycle.rs` — the guard settles EXACTLY ONCE: a FORGOTTEN guard keeps its slot (a visible stuck state, never a silent free slot), a commit runs no rollback, an implicit drop runs it once, a timeout settles once (and is not counted as a drop), and every started transaction is accounted for exactly once.
+**Runnable:** `tests/misuse_guard_lifecycle.rs` — the guard settles exactly once: a forgotten guard keeps its slot (a visible stuck state, never a silent free slot), a commit runs no rollback, an implicit drop runs it once, a timeout settles once (and is not counted as a drop), and every started transaction is accounted for exactly once.
 
-**Never write `let _ = node.enter_auto(..)`.** The underscore binds NOTHING: the guard is dropped at the end of the STATEMENT, the rollback runs right there, and the slot is gone before the work starts — the transaction dies before it is born. Bind it to a NAME (`let _guard = ..`). The compiler cannot fully save you here: the lint that sees the dropped guard (`let_underscore_drop`) is allow-by-default, which is why the guard's own `#[must_use]` message names this exact shape.
+**Never write `let _ = node.enter_auto(..)`.** The underscore binds nothing: the guard is dropped at the end of the statement, the rollback runs right there, and the slot is gone before the work starts — the transaction dies before it is born. Bind it to a name (`let _guard = ..`). The compiler cannot fully save you here: the lint that sees the dropped guard (`let_underscore_drop`) is allow-by-default, which is why the guard's own `#[must_use]` message names this exact shape.
 
 ### Rules for the rollback closure:
 1. **Safe to run twice:** Releasing a button twice is fine; sending money twice is not — put terminal forward actions in `commit()`.
 2. **Fast and non-blocking:** Atomic stores, event flags, non-blocking sends.
 3. **Re-entrancy is allowed, not free:** the rollback body runs *outside* the node lock (Invariant 6, open-call), so calling back into the same node's admission from it does **not** deadlock — measured in `tests/rollback_guardrails.rs`. What actually happens: `scoped`/`scoped_checked` re-admission succeeds while a slot is free and returns `SnubberError::Admission(EnterError::BulkheadFull)` when the node is at capacity, because **your own rollback still holds its slot until it returns**; the async path returns `Poll::Pending` and wakes only when the body finishes. So a retry loop inside a rollback is a livelock of your thread, not a hang of the node. What is forbidden: re-locking a mutex that `work()` already holds (same thread → real hang, and the node books no verdict on its own — an outside `watchdog::poll_rollback_node` names the still-active body), and assuming the erased path will refuse you — `arm_probe_auto` releases admission at arm time, so nested erased scopes are granted by design.
-4. **Memory ordering:** The node's mutex protects node books only. Every guard runs a `SeqCst` fence before the rollback body (free on x86/x64) — but a fence pairs with NOTHING. If your rollback publishes to shared state that another thread reads, pair it yourself: store with `Release`, load with `Acquire` (or guard the state with your own lock). `Relaxed`×2 reads stale data.
+4. **Memory ordering:** The node's mutex protects node books only. Every guard runs a `SeqCst` fence before the rollback body (free on x86/x64) — but a fence pairs with nothing. If your rollback publishes to shared state that another thread reads, pair it yourself: store with `Release`, load with `Acquire` (or guard the state with your own lock). `Relaxed`×2 reads stale data.
 5. **Bind resource to guard:** Wrap the handle in `Protected::new(res, guard)` — `commit()` disarms the guard and returns the resource; any other exit executes rollback and drops the resource. Post-crash access becomes a compile error, not a forgotten `if`.
 6. **Seal the scope:** Prefer `node.scoped_sealed(rb, work)` where thread-leakage is the threat — the `!Send` `ScopeToken` makes `spawn` with context a compile error (E0277).
 
-**Runnable:** `tests/misuse_rollback_contract.rs` — the first MUST, made executable: `check_idempotent` applies the body TWICE, an idempotent body leaves the same state, a non-idempotent one applies twice — the shape of the double spend.
+**Runnable:** `tests/misuse_rollback_contract.rs` — the first must, made executable: `check_idempotent` applies the body twice, an idempotent body leaves the same state, a non-idempotent one applies twice — the shape of the double spend.
 7. **Never suppress guard drop:** Never use `std::mem::forget` on guards. A guard owns node references and telemetry allocations. Disarming is done strictly through `commit()`. `commit()` marks the transaction settled while allowing the guard's inner fields to cleanly release their allocations upon leaving scope.
 
 ### Watching a rollback from outside
@@ -130,8 +395,8 @@ if let Some(stall) = poll_rollback_node(&node) {
 
 Two rollback bodies can run at once (`max_in_flight > 1`), and each
 one owns its own identity and its own clock. `poll_rollback_node` names the
-OLDEST live body — the one a watcher measures — while
-`poll_rollback_all_node` names EVERY body that is really late, oldest
+oldest live body — the one a watcher measures — while
+`poll_rollback_all_node` names every body that is really late, oldest
 first, each verdict naming the body it measures:
 
 ```rust
@@ -166,7 +431,7 @@ alternative is this verdict. Worked example:
 
 * `active`, `epoch`, `task_id` and `reentries` always work: one
   registry slot per live body, no clock read, nothing to configure.
-* `epoch`, `task_id` and `elapsed_ms` belong to the SAME body — the OLDEST
+* `epoch`, `task_id` and `elapsed_ms` belong to the same body — the oldest
   live one. With `max_in_flight > 1` several bodies run at once, and the
   view never mixes them: the age you read is the age of the body it
   names. A body that settles releases its record, so the next body starts
@@ -177,12 +442,12 @@ alternative is this verdict. Worked example:
   they stay `0` — the default keeps the abort path clock-free.
 * `untracked` counts bodies that ran without a registry slot: the node
   holds `max_in_flight + 4` live bodies (at least 16), up to
-  `snubber::ROLLBACK_BODY_SLOTS_MAX` (1024). So EVERY body the bulkhead can
+  `snubber::ROLLBACK_BODY_SLOTS_MAX` (1024). So every body the bulkhead can
   hold is named, and the counter stays `0` for any node with
-  `max_in_flight <= 1020`. While it is non-zero the view can UNDER-report
+  `max_in_flight <= 1020`. While it is non-zero the view can under-report
   (a stall of an unnamed body can be missed) — it never over-reports,
   because an age always belongs to the body it names.
-* An overrun is a NAMED fault, not just a counter: a body that returns
+* An overrun is a named fault, not just a counter: a body that returns
   after its budget lands in `stats().reported[FaultKind::RollbackStall]`,
   in `last_fault`, in the flight ring, and through the default policy
   (`Warn`, metric tag `rollback_stalls_total`). A body that panics mints
@@ -222,7 +487,7 @@ attempts.
 
 ---
 
-## Layer 1.5: Hang Classification (SPIN vs SLEEP vs DEADLOCK + Pulse)
+## Layer 1.5: Hang Classification (spin vs sleep vs deadlock + Pulse)
 
 Wall-clock timeouts cannot tell a hot `loop {}` spin from a thread
 blocked in a syscall: both blow the wall lease. The hang layer adds a
@@ -230,12 +495,12 @@ second signal — thread CPU time — and a third circuit: a silence ceiling
 that names an eternal deadlock instead of an eternal `SleepBlocked`. An
 8-byte heartbeat completes the layer. All math is
 `core` + `Copy` (`src/clock.rs`, no `unsafe`, no `std`); OS backends
-(`GetThreadTimes`, `clock_gettime`, `DWT_CYCCNT`) live in YOUR app.
+(`GetThreadTimes`, `clock_gettime`, `DWT_CYCCNT`) live in your app.
 
 ### Clock: monotonic, never `SystemTime`
 
 `std` time comes from boot-relative `Instant` (`SystemClock`): NTP
-sync, DST changes, and manual edits never move deadlines. Firmware
+sync, dst changes, and manual edits never move deadlines. Firmware
 passes its own tick (`SysTick` / cycle counter) via `MonotonicMs`.
 
 ### Classifier: `classify_stall(wall, cpu, wall_budget, cpu_budget)` / `classify_stall_ceiling(.., stall_ceiling)`
@@ -244,7 +509,7 @@ passes its own tick (`SysTick` / cycle counter) via `MonotonicMs`.
 |---|---|---|---|---|
 | `<= wall_budget` | any | — | `WithinBudget` | keep working |
 | `> wall_budget`, `cpu_budget == 0` | any | below | `SleepBlocked` | wall-only mode: blown lease, short pause — tolerated |
-| `> wall_budget` | `< cpu_budget` | below | `SleepBlocked` | blocked in syscall / `Condvar` / driver / brief EDR pause — do NOT treat as spin |
+| `> wall_budget` | `< cpu_budget` | below | `SleepBlocked` | blocked in syscall / `Condvar` / driver / brief EDR pause — do not treat as spin |
 | `> wall_budget` | `>= cpu_budget` | any | `CpuSpin` | hot spin — de-energize iron past the thread, never kill the thread |
 | `> wall_budget` | `< cpu_budget` | `>= ceil` | `DeadlockStall` | wedged lock / dead pipe / over-long suspension (ceiling = default `0` disables) |
 
@@ -269,13 +534,13 @@ let guard = node.enter(1, 1, || laser_off())?.with_cpu_sampler(thread_cpu_ms);
 // Non-destructive probe (no settle):
 assert!(matches!(guard.stall_kind(), StallKind::WithinBudget));
 
-// Cooperative checkpoint — settle is IDENTICAL for all three causes,
+// Cooperative checkpoint — settle is identical for all three causes,
 // only the verdict differs:
 match guard.check_timeout() {
     Ok(g) => { /* within budget, keep working */ }
-    Err(TimeoutCheck::TimedOut) => { /* sleep/block under ceiling — rollback RAN */ }
-    Err(TimeoutCheck::SpinDetected) => { /* hot spin — rollback RAN */ }
-    Err(TimeoutCheck::DeadlockSuspected) => { /* silence past ceiling — rollback RAN */ }
+    Err(TimeoutCheck::TimedOut) => { /* sleep/block under ceiling — rollback ran */ }
+    Err(TimeoutCheck::SpinDetected) => { /* hot spin — rollback ran */ }
+    Err(TimeoutCheck::DeadlockSuspected) => { /* silence past ceiling — rollback ran */ }
 }
 ```
 
@@ -320,7 +585,7 @@ let mut watch = PulseWatch::new(2000);   // watcher side: 2 s lease
 //   false = tick frozen past lease → de-energize iron + report Timeout
 ```
 
-Contract: the watcher MUST NOT kill the worker thread or drop its
+Contract: the watcher must not kill the worker thread or drop its
 guard from outside (poisoned mutexes, leaked allocator state). On a
 missed pulse it drives iron to safe state past the thread and reports
 via `node.note_pulse_stall(lag_ms)` — the lag lands in `SnapshotV1`
@@ -341,10 +606,10 @@ pushes a packed `IsrSignal` (`opcode:8 | reason:8 | value:16` in one
 ```rust
 use snubber::{IsrBridge, IsrSignal, OP_EMERGENCY_TRIP, OP_PULSE};
 
-static BRIDGE: IsrBridge = IsrBridge::new();
-// ISR: BRIDGE.try_push(IsrSignal::new(OP_EMERGENCY_TRIP, sensor_id, reading));
+static bridge: IsrBridge = IsrBridge::new();
+// ISR: bridge.try_push(IsrSignal::new(OP_EMERGENCY_TRIP, sensor_id, reading));
 // main loop:
-while let Some(signal) = BRIDGE.try_pop() {
+while let Some(signal) = bridge.try_pop() {
     match signal.opcode() {
         OP_EMERGENCY_TRIP => { guard.abort("hardware_isr_trip"); break; }
         OP_PULSE => pulse.kick(),
@@ -361,7 +626,7 @@ trip is never overwritten. See `examples/12_isr_bridge.rs`.
 `park()` names the 0%-CPU sleep: the `std` worker already parks on a
 `Condvar` (`TaskConduit::wait_while_paused`); firmware overrides
 `IdlePark::park` with `wfi` (core stops its clock until the next
-interrupt — the `unsafe` asm lives in YOUR app, never here).
+interrupt — the `unsafe` asm lives in your app, never here).
 `SpinPark` is the default for bare `core` targets.
 
 ---
@@ -393,7 +658,7 @@ match node.enter_auto(|| release_locks()) {
     }
     Err(EnterError::StaleEpoch) => {
         // Late or reordered packet from the past — skip safely.
-        // Only a CALLER's epoch reaches this arm: a minted ticket
+        // Only a caller's epoch reaches this arm: a minted ticket
         // (`enter_auto`) is fresh by construction and never stale.
     }
     Err(EnterError::RateLimited) => {
@@ -414,16 +679,16 @@ match node.enter_auto(|| release_locks()) {
 }
 ```
 
-**Runnable:** `tests/misuse_admission_map.rs` — the refusal MAP: a rate limit is not a bulkhead full (own column, no mirroring), a replayed packet is IGNORED (not retried), an oversized payload never reaches the hardware, a dead backend fails FAST (never sleeps), and every refusal maps to exactly one reaction.
+**Runnable:** `tests/misuse_admission_map.rs` — the refusal map: a rate limit is not a bulkhead full (own column, no mirroring), a replayed packet is ignored (not retried), an oversized payload never reaches the hardware, a dead backend fails fast (never sleeps), and every refusal maps to exactly one reaction.
 
-**A node HANDLE is not a node.** `SnubberNode::clone()` is one `Arc` bump: all handles share ONE bulkhead, ONE breaker and ONE set of books. `let worker = node.clone();` does NOT give the worker its own perimeter — it gives it a second NAME for the same one. The second perimeter comes from a second `build()`. **Runnable:** `tests/misuse_node_handle.rs`.
+**A node handle is not a node.** `SnubberNode::clone()` is one `Arc` bump: all handles share one bulkhead, one breaker and one set of books. `let worker = node.clone();` does not give the worker its own perimeter — it gives it a second name for the same one. The second perimeter comes from a second `build()`. **Runnable:** `tests/misuse_node_handle.rs`.
 
 ### Presets
-- `SnubberNode::desktop(name)` — single-flight (`max_in_flight: 1`) with breaker, optimized for GUI apps.
+- `SnubberNode::desktop(name)` — single-flight (`max_in_flight: 1`) with breaker, optimized for gui apps.
 - `SnubberNode::embedded(name)` — tight and quiet, zero noise, for embedded/firmware.
 - `SnubberNode::server(name)` — wide bulkhead plus windowed-batch breaker for backend daemons.
 
-**The breaker has THREE trip triggers, and ONE switch turns all of them off.** The STREAK (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch PERCENTAGE (`failure_rate(window, percent)`, off at `window == 0`) and the fault POLICY (`Panic -> TripBreaker`) answer to DIFFERENT knobs: a `0` in one of them silences THAT trigger only. For a node that must NEVER isolate, the switch is `.breaker(BreakerPolicy::Off)` — the admission book refuses every opening transition, so the streak, the window and the policy table are physically unable to fire, in any combination of knobs. Faults are still booked and rolled back: *off* means no isolation, not no telemetry. **Runnable:** `tests/breaker_policy.rs` — the switch, and the same scenario without it.
+**The breaker has three trip triggers, and one switch turns all of them off.** The streak (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch percentage (`failure_rate(window, percent)`, off at `window == 0`) and the fault policy (`Panic -> TripBreaker`) answer to different knobs: a `0` in one of them silences that trigger only. For a node that must never isolate, the switch is `.breaker(BreakerPolicy::Off)` — the admission book refuses every opening transition, so the streak, the window and the policy table are physically unable to fire, in any combination of knobs. Faults are still booked and rolled back: *off* means no isolation, not no telemetry. **Runnable:** `tests/breaker_policy.rs` — the switch, and the same scenario without it.
 
 ### Selective Pass-Through (Canary Law, Tests-Only)
 
@@ -433,7 +698,7 @@ match node.enter_auto(|| release_locks()) {
 
 ### 2.5 Long-Lived Worker Daemon (Autonomous Slot Claiming)
 
-Consider a concurrency-limited execution perimeter where **only ONE operation
+Consider a concurrency-limited execution perimeter where **only one operation
 may execute concurrently** (`max_in_flight(1)`). Any incoming concurrent admission
 while the slot is held is rejected at the bulkhead boundary with:
 `EnterError::BulkheadFull`.
@@ -449,9 +714,9 @@ worker_node.scoped_checked(&params, validate, || {}, |_| {
     // 1. Caller thread claimed the slot: in_flight = 1. Capacity exhausted.
 
     std::thread::spawn(move || {
-        // 2. The newborn worker thread attempts admission on the SAME node:
+        // 2. The newborn worker thread attempts admission on the same node:
         let _guard = worker_node.arm_probe_auto(..)?;
-        // ❌ REJECTED: The node observes in_flight == 1 and returns BulkheadFull!
+        // ❌ rejected: The node observes in_flight == 1 and returns BulkheadFull!
         // The worker never started — it aborts immediately.
     });
 
@@ -459,7 +724,7 @@ worker_node.scoped_checked(&params, validate, || {}, |_| {
 })?;
 ```
 
-**Measured:** `tests/misuse_scope_traps.rs` — the trap is measured (the bulkhead says one free slot while the worker still runs), and the three honest shapes are pinned: the PROBE releases its slot at admission, the HOLDING entry books it until the settle, `spawn_guarded` holds it for the whole worker.
+**Measured:** `tests/misuse_scope_traps.rs` — the trap is measured (the bulkhead says one free slot while the worker still runs), and the three honest shapes are pinned: the probe releases its slot at admission, the holding entry books it until the settle, `spawn_guarded` holds it for the whole worker.
 
 Millisecond physics of the race condition:
 
@@ -480,17 +745,17 @@ Millisecond physics of the race condition:
 
 You shut the door in the face of the one you just called in.
 
-### Does `scoped` free the slot? YES — and that is exactly the problem
+### Does `scoped` free the slot? Yes — and that is exactly the problem
 
 `scoped` lifecycle:
 
 ```text
 node.scoped(|| {
-    // 1. [ENTER]: snubber takes the slot. in_flight becomes 1.
+    // 1. [enter]: snubber takes the slot. in_flight becomes 1.
 
     do_some_work(); // 2. Your code runs.
 
-    // 3. [EXIT]: the closing brace }. Destructor fires: slot back to 0.
+    // 3. [exit]: the closing brace }. Destructor fires: slot back to 0.
 });
 ```
 
@@ -509,41 +774,41 @@ not the work itself:
 * the worker wakes up after the door is open → fine, but then why was
   `scoped` there at all? You guarded the spawn call, never the worker loop.
 
-### The iron law: WHO DOES THE WORK TAKES THE SLOT
+### The iron law: the worker takes the slot
 
 The function that merely creates the thread (`thread::spawn`) must not
 touch the node's slots — it is just a dispatcher. The slot is taken by
 **the worker itself from the inside**, once awake in the OS:
 
-> **The law.** `enter_*` means ONE thing: you took a bulkhead
-> slot and you HOLD it until `commit()` / `abort()` / `Drop`. The PROBE path
+> **The law.** `enter_*` means one thing: you took a bulkhead
+> slot and you hold it until `commit()` / `abort()` / `Drop`. The probe path
 > is not an `enter_*` at all — it is `arm_probe_auto`, and the name
-> says what it did: the slot is RELEASED at admission, so that guard owns
-> the ROLLBACK only. It is not a lease on the slot for the worker's lifetime:
+> says what it did: the slot is released at admission, so that guard owns
+> the rollback only. It is not a lease on the slot for the worker's lifetime:
 > the probe is committed at admission, so the slot is free again while the
 > worker keeps running. `max_in_flight(1)` on the probe path bounds how many
-> workers are being ADMITTED at once, never how many are RUNNING — it does NOT
+> workers are being admitted at once, never how many are running — it does not
 > serialize two live erased workers; two daemons admitted one after the other
 > both keep working.
 >
-> When the ceiling MUST bound LIVE work, use the HOLDING path
+> When the ceiling must bound live work, use the holding path
 > (`enter_erased_auto`): the slot stays booked until `commit()`,
 > `abort()` or `Drop`, a second admission past the ceiling is refused
 > with `BulkheadFull`, and every settle releases exactly one slot.
-> `spawn_guarded` follows the HOLDING law — it binds thread + slot +
-> leash in one call, so `max_in_flight(N)` bounds N LIVE workers. For a
+> `spawn_guarded` follows the holding law — it binds thread + slot +
+> leash in one call, so `max_in_flight(N)` bounds N live workers. For a
 > lifetime slot without the heap box, keep the typed `TrackedGuard` alive
 > for the whole loop and commit in the epilogue.
 
 ```rust
-// Main thread just spawns, holding NO snubber slots:
+// Main thread just spawns, holding no snubber slots:
 std::thread::spawn(move || {
     // The worker woke up and takes the probe admission for its own telemetry:
     let guard = match worker_node.arm_probe_auto(|| emergency_release_all_hardware()) {
         Ok(g) => g,
         Err(_) => {
             // Bulkhead full, breaker open, rate limited, memory pressure —
-            // admission refused. This is NOT proof that another worker is
+            // admission refused. This is not proof that another worker is
             // running (see the scope correction above); serialize live
             // workers with your own guard if that is the invariant.
             return;
@@ -572,7 +837,7 @@ fn spawn_worker(node: &SnubberNode) -> Result<(), snubber::EnterError> {
     // 1. Arm at spawn. Rollback = emergency hardware release.
     let guard = node.arm_probe_auto(|| hardware::release_all())?;
     // 2. Run the loop (steps, polls, waits — whatever the daemon does).
-    // 3. Settle EXACTLY once in the epilogue:
+    // 3. Settle exactly once in the epilogue:
     //    clean stop  → guard.commit()   (disarm, no rollback)
     //    panic / `?` → Drop runs the rollback automatically
     guard.commit();
@@ -587,7 +852,7 @@ Rules:
    The stop button sets a flag / signals an event; the thread observes
    it, breaks the loop, and calls `commit()` on its own stack (where the
    `RelayGuard` still owns the hardware).
-3. **Validate BEFORE arming.** Run invariant checks first; on breach call
+3. **Validate before arming.** Run invariant checks first; on breach call
    `node.report(FaultKind::PoisonedPayload, epoch, task_id)` and start
    nothing — `total_started` stays untouched, no slot burned.
 
@@ -624,7 +889,7 @@ keep_until_settle(hold);                            // compiles
 // keep_until_settle(probe);                        // does not: the slot is gone
 ```
 
-### Where `scoped` DOES belong (short stack-local transactions)
+### Where `scoped` Does belong (short stack-local transactions)
 
 `scoped` is built **exclusively for short transactions on this very
 thread (current stack, under ~50 ms)**:
@@ -647,12 +912,12 @@ Moral, one line each:
 use snubber::{Directive, SnubberNode, TaskConduit};
 
 let node = SnubberNode::builder("worker").max_in_flight(1).build();
-// ONE call binds all three: the thread, its guard, its leash.
+// one call binds all three: the thread, its guard, its leash.
 let (join, handle) = node.spawn_guarded(
     || hardware::release_all(), // rollback if the worker dies
     0u64,                       // initial conduit state
     |conduit: TaskConduit<u64, ()>| {
-        // The worker armed `enter_erased_auto` FIRST (lane Normal) — it HOLDS
+        // The worker armed `enter_erased_auto` First (lane Normal) — it holds
         // the bulkhead slot for the whole work, so `max_in_flight` bounds live
         // workers,
         // publishes liveness, parks cooperatively on directives:
@@ -668,7 +933,7 @@ let (join, handle) = node.spawn_guarded(
         // Exit → guard.commit() automatically.
     },
 );
-// The controller steers ONLY through the leash — never touches slots:
+// The controller steers only through the leash — never touches slots:
 handle.send_directive(Directive::Cancel("stop"));
 join.join().expect("worker").expect("admitted"); // Err(Admission) = wall said no
 ```
@@ -687,7 +952,7 @@ let node = SnubberNode::builder("worker").max_in_flight(1).build();
 let bg = node.enter_with_priority(Priority::Background, 1, 1, || release_all())?;
 
 // Emergency stop knocks on the senior lane. Over pure-Background
-// occupancy the node files ONE cooperative `Preempted` request
+// occupancy the node files one cooperative `Preempted` request
 // (flag + counter, lock released!) and refuses as `BulkheadFull` —
 // the caller retries after its victims yield:
 match node.enter_with_priority(Priority::Critical, 2, 2, || release_all()) {
@@ -778,27 +1043,27 @@ let (_event, profile) = guard.commit_profiled();
 Durations are microseconds, saturating at `u32::MAX` (`PROFILE_SATURATED`).
 `enter_profiled_with_clock(wall, cpu, rollback)` injects `fn() -> u64`
 nanosecond clocks, so tests can drive a static `AtomicU64` and get exact
-numbers. `profile.write_summary(&mut out)` renders the ASCII breakdown
+numbers. `profile.write_summary(&mut out)` renders the ascii breakdown
 into any `core::fmt::Write`.
 
 ---
 
-### One node, ONE lock for the books — and a lock-free admission
+### One node, one lock for the books — and a lock-free admission
 
 The admission fast path does not take the node mutex. It claims its slot
-with ONE compare-exchange on a packed admission word — the live slot
+with one compare-exchange on a packed admission word — the live slot
 count and the breaker position share one `AtomicU64` — and the fast path
 never touches the mutex at all.
 
-**The SUCCESS settle is lock-free too.** A committed guard resets the
+**The success settle is lock-free too.** A committed guard resets the
 failure streak, books the `committed` column and releases its slot in the
-SAME atomic book: no mutex, no allocation. The streak reset comes
-FIRST on purpose — the success that freed the slot happened before any
+same atomic book: no mutex, no allocation. The streak reset comes
+first on purpose — the success that freed the slot happened before any
 failure that slips into it, so a late reset would erase that failure and
 the breaker would never trip. The node mutex is reached only when a
-parked waiter has to be handed the freed slot (the hand-off is a QUEUE
+parked waiter has to be handed the freed slot (the hand-off is a queue
 operation, and the queue is mutex-protected) or when the node has an
-armed windowed-batch breaker (a window has to CLOSE a batch).
+armed windowed-batch breaker (a window has to close a batch).
 
 **The fault settle still books under the lock.** An abort, a timeout and
 an implicit drop publish a `FaultRecord` — it owns a `String`, and an
@@ -806,12 +1071,12 @@ allocation under a lock is the poison path this crate refuses. The books,
 the fault telemetry, the waiter queue, the token bucket and the
 wire-epoch gate all live behind that one mutex.
 
-**The park handshake.** The slot is released OUTSIDE the mutex, so a
+**The park handshake.** The slot is released outside the mutex, so a
 waiter that decides to park cannot rely on the lock to serialize its
-decision against the settle. It ANNOUNCES itself first, and the settle's
-"is somebody waiting?" and its release are ONE atomic step on the packed
-admission word: the waiter count rides in the SAME word as the slot count,
-so the settle reads it INSIDE the same exchange that releases the slot.
+decision against the settle. It announces itself first, and the settle's
+"is somebody waiting?" and its release are one atomic step on the packed
+admission word: the waiter count rides in the same word as the slot count,
+so the settle reads it inside the same exchange that releases the slot.
 The two orders cannot both miss each other: the waiter either sees the
 freed slot and admits itself, or the settle sees the announcement and
 hands the slot over. A parked waiter is always woken — no task waits for a
@@ -828,29 +1093,29 @@ aside.
 
 **One book, not two.** The live count, the priority histogram, the breaker
 position, the `committed` column, the failure streak and the queue depth
-live in ONE atomic book; the mutex keeps no second copy. Two counters
+live in one atomic book; the mutex keeps no second copy. Two counters
 that must agree, and a settle that updates one of them, is how a bulkhead
 starts lying about its depth. The queue depth is not even a second atomic:
-it rides INSIDE the packed word, so the settle reads it and releases the
+it rides inside the packed word, so the settle reads it and releases the
 slot in one step.
 
 Measured by the crate's own bench (release, Criterion): the uncontended
 row and the 6-thread contended row are both in
 [BENCHMARKS.md](../BENCHMARKS.md) — the guide quotes no latency figure of
-its own. What the contended row still pays is neither the ADMISSION nor
-the SUCCESS SETTLE — both are lock-free now — but the shared ceiling and
+its own. What the contended row still pays is neither the admission nor
+the success settle — both are lock-free now — but the shared ceiling and
 the settle's occasional hand-off to a parked waiter.
 
 **The law still stands: shard the node. One node per worker, per DB
 shard, per driver.** The fast path took the admission out of the lock
 convoy; it did not make the ceiling global — the ceiling you configure is
-a ceiling PER NODE.
+a ceiling per node.
 
 ```rust
-// WRONG: one lock for the whole server.
+// wrong: one lock for the whole server.
 let node = SnubberNode::builder("http").max_in_flight(1024).build();
 
-// RIGHT: one node per shard. The ceiling is per shard, and every core
+// right: one node per shard. The ceiling is per shard, and every core
 // touches its own line.
 let shards: Vec<SnubberNode> = (0..shard_count)
     .map(|id| {
@@ -862,20 +1127,20 @@ let shards: Vec<SnubberNode> = (0..shard_count)
 ```
 
 `NodeSet` (Layer 5) is the board that keeps them all: register every
-shard and the snapshot says WHICH shard died (the node NAME rides the
+shard and the snapshot says which shard died (the node name rides the
 frame).
 
-**What is still not lock-free:** the FAULT settle and the hand-off. A
-transaction that FAILS still books its record under the node mutex, and
+**What is still not lock-free:** the fault settle and the hand-off. A
+transaction that fails still books its record under the node mutex, and
 that mutex is one per node. The ceiling you configure is therefore a
-ceiling PER NODE: make the node small enough to be a shard.
+ceiling per node: make the node small enough to be a shard.
 
 
 ### The slot ticket: one request, one slot, four exits
 
-A guard is the RIGHT primitive for a transaction you own: it carries a
+A guard is the right primitive for a transaction you own: it carries a
 rollback, checkpoints, stages, a profile. A traffic perimeter needs
-something else: the CLIENT is the one who leaves, and a client that hangs
+something else: the client is the one who leaves, and a client that hangs
 up is ordinary traffic, not a server fault.
 
 `SnubberNode::admit_slot()` hands out a **slot ticket** (`SlotPermit`):
@@ -886,7 +1151,7 @@ use snubber::{BenignExits, FaultKind, SnubberNode};
 
 let node = SnubberNode::builder("http")
     .max_in_flight(256)
-    // The client leaving is NOT a fault on this node.
+    // The client leaving is not a fault on this node.
     .benign_exits(BenignExits::ClientSide)
     .build();
 
@@ -903,58 +1168,58 @@ ticket.commit(); // the work succeeded
 | exit | meaning | books | takes the mutex |
 |---|---|---|---|
 | `commit()` | the work succeeded | the committed column, the streak reset | no |
-| `fail(kind)` | the BACKEND failed | a `FaultRecord`, the streak, the policy table | yes |
-| `cancel()` | the CLIENT left | the benign column | no |
-| a bare `Drop` | nobody declared the exit | the node's POLICY decides | it depends |
+| `fail(kind)` | the backend failed | a `FaultRecord`, the streak, the policy table | yes |
+| `cancel()` | the client left | the benign column | no |
+| a bare `Drop` | nobody declared the exit | the node's policy decides | it depends |
 
-**The bare Drop is the exit where NO code runs** (the future was
+**The bare Drop is the exit where no code runs** (the future was
 cancelled, the request was dropped mid-flight). A bare Drop cannot call a
-method, so its MEANING has to live on the node: `benign_exits(...)`.
+method, so its meaning has to live on the node: `benign_exits(...)`.
 
-- The DEFAULT is fail-closed: an uncommitted ticket exit is a bug, booked
+- The default is fail-closed: an uncommitted ticket exit is a bug, booked
   exactly like a forgotten guard (`FaultKind::ImplicitDrop`), and it feeds
   the failure streak. Three consecutive uncommitted exits trip the
   breaker -- the same law that governs the guard.
 - `BenignExits::ClientSide` says the opposite: on this node an
-  uncommitted ticket exit is the CLIENT leaving. It is COUNTED in its own
+  uncommitted ticket exit is the client leaving. It is counted in its own
   lock-free column, and it never touches the streak, never writes a
   `FaultRecord`, never takes the mutex.
 
-The crate does not get more forgiving: it gets a DECLARED exit class.
-`permit.cancel()` covers the case where the code DOES run and knows the
+The crate does not get more forgiving: it gets a declared exit class.
+`permit.cancel()` covers the case where the code does run and knows the
 exit was client-side; the node's policy covers the case where it does not.
 
 **The ticket keeps its own ledger.** `slot_started()`,
 `slot_committed()`, `slot_failed()`, `slot_benign_releases()` and
-`slot_live()` are the ticket's four columns. They are NOT the guard's
+`slot_live()` are the ticket's four columns. They are not the guard's
 columns: the cold frame derives its depth from the guard's books, and a
-ticket's traffic must never grow that depth. The OCCUPANCY stays SHARED
+ticket's traffic must never grow that depth. The occupancy stays shared
 (one admission book, two primitives), so `in_flight()` stays exact for
 both and the bulkhead cannot lie.
 
-**`fail(kind)` names an EXISTING kind.** The crate never invents a
+**`fail(kind)` names an existing kind.** The crate never invents a
 category it cannot book: the application picks the closest existing kind
 for its failure (`Timeout`, `ChannelDisconnected`), and the crate books
-it. The kind is the caller's NAME for the failure.
+it. The kind is the caller's name for the failure.
 
-**The async entry PARKS.** `AsyncGate::admit_slot_async()` (and
+**The async entry parks.** `AsyncGate::admit_slot_async()` (and
 `node.admit_slot_async()`) is the same contract in an async handler, and
-when the bulkhead is full it WAITS: the future parks its waker in the node
+when the bulkhead is full it waits: the future parks its waker in the node
 queue (0 % CPU) and is woken when a slot comes home.
 
-The hand-off is a RESERVATION -- the slot travels WITH the waiter -- so a
+The hand-off is a reservation -- the slot travels with the waiter -- so a
 fresh arrival cannot barge in front of a queued ticket, and a cancelled
-ticket gives the permit back, so the baton never stops. A full QUEUE
+ticket gives the permit back, so the baton never stops. A full queue
 refuses with `EnterError::QueueFull` (the ceiling is the node's
 `queue_limit`; `0` disables the queue and the ticket refuses fast).
 
 **The ticket carries no rollback.** The queue's hand-off is guard-shaped,
-but a hand-off only moves a SLOT -- the four exits stay the ticket's.
+but a hand-off only moves a slot -- the four exits stay the ticket's.
 
 **A cancel storm is a verdict, not a fault.** `AnomalyKind::CancelStorm`
 fires when the benign share of the settled ticket exits crosses the flood
 threshold, and the node-level triage card prints the ratio ("70 % of the
-clients left before the answer"). The verdict is NODE-level: the cold
+clients left before the answer"). The verdict is node-level: the cold
 frame is a fixed wire contract and cannot carry the ticket's ledger.
 
 **Runnable:** `examples/26_http_perimeter_ticket.rs` -- one node, six
@@ -979,38 +1244,38 @@ do_async_io().await?;
 guard.commit();
 ```
 
-Reservation semantics: when a guard settles, the freed slot is handed to ONE
-parked waiter as a RESERVATION — it moves WITH the waiter, so the slot stays
+Reservation semantics: when a guard settles, the freed slot is handed to one
+parked waiter as a reservation — it moves with the waiter, so the slot stays
 counted and no concurrent admission can take it in the window between the
 wake and the woken task's re-poll. The waiter redeems the slot on its next
 poll; its admission check still runs from scratch (breaker, epoch, rate),
 but the bulkhead is already satisfied.
 
-The slot is also never released INTO the open: while a waiter is queued the
-settle TRANSFERS the slot (the occupancy stays at the ceiling) instead of
+The slot is also never released into the open: while a waiter is queued the
+settle transfers the slot (the occupancy stays at the ceiling) instead of
 freeing it, so a fresh arrival finds a full bulkhead and cannot take the
 place of a task that has been waiting. The waiter count rides in the same
 atomic word as the slot count, so the question "is somebody waiting?" and
 the release are one atomic step — there is no window between them.
 
-A waiter that is DROPPED before it polls (cancelled) or whose admission is
-refused GIVES THE SLOT BACK, and the node hands it to the next waiter: the
+A waiter that is dropped before it polls (cancelled) or whose admission is
+refused gives the slot back, and the node hands it to the next waiter: the
 baton never stops, and a cancelled task never holds a slot hostage.
 
-A settle that CANNOT free a slot wakes NOBODY. A wake without a slot would be
-a hint, and a hinted waiter re-parks at the BACK of the queue — that
+A settle that cannot free a slot wakes nobody. A wake without a slot would be
+a hint, and a hinted waiter re-parks at the back of the queue — that
 scrambles the very order the queue promises. The queue stays untouched until
 a settle really frees a slot, so the order is absolute.
 
-Consequences: the queue is FIFO-fair (a fresh arrival cannot barge in front
+Consequences: the queue is fifo-fair (a fresh arrival cannot barge in front
 of a task that has been waiting), and a queued task is never refused with
 `Err(QueueFull)` after it was woken — that refusal now belongs to a task
 that never queued, because the queue really is full. The queue also evicts
-its OLDEST parked waiter (telemetry parity with the sync `EvictOldest` path)
+its oldest parked waiter (telemetry parity with the sync `EvictOldest` path)
 so a queue never hides a wedged consumer.
 
 ### 2. Async Settle Across `.await` (`settle_async`)
-`TrackedGuard` holds **NO mutex across `.await` points**. The lock is taken only for the
+`TrackedGuard` holds **no mutex across `.await` points**. The lock is taken only for the
 admission/completion bookkeeping — the same short critical sections behind the measured
 `node.enter_auto` / `commit` latencies in the benchmark table (tens of nanoseconds on the
 bench machine, unbenchmarked in isolation):
@@ -1022,7 +1287,7 @@ let response = guard.settle_async(async {
 }).await?;
 ```
 
-**The guard rides the future.** `TrackedGuard` holds NO mutex across
+**The guard rides the future.** `TrackedGuard` holds no mutex across
 `.await`, but it does live in the caller's future state machine: a task
 that keeps a guard across an `.await` carries the guard's 336 B with it,
 so every concurrent async task pays that footprint (336 B is a little over
@@ -1075,15 +1340,15 @@ let node = SnubberNode::builder("task_pipeline")
     .build();
 ```
 
-* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle does not *lose* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks. The expiry books a `FaultKind::Timeout` record (the `watchdog_timeouts_total` metric) and refuses the caller with `Err(EnterError::QueueTtlExpired)` — `Refusal::Ignore`, so the request is DISCARDED, not retried. A refusal is not a settled failure: it never feeds the failure streak and never trips the breaker.
-* **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking. `queue_capacity(0)` DISABLES the queue: nobody may park, so a caller that finds the bulkhead full is refused immediately (`QueueFull`).
+* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle does not *lose* the slot to a newer admission (the slot is reserved for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks. The expiry books a `FaultKind::Timeout` record (the `watchdog_timeouts_total` metric) and refuses the caller with `Err(EnterError::QueueTtlExpired)` — `Refusal::Ignore`, so the request is discarded, not retried. A refusal is not a settled failure: it never feeds the failure streak and never trips the breaker.
+* **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking. `queue_capacity(0)` Disables the queue: nobody may park, so a caller that finds the bulkhead full is refused immediately (`QueueFull`).
 * **`queue_depth()` / `queue_capacity()`**: Live waiter-queue gauge (`waiters.len()`) and its ceiling. Synchronous nodes have no waiter queue; their pre-admission wait is reported by `TrackedGuard::queue_wait_ms()`.
-* **Sync queue horizon (telemetry-only)**: the admission horizon is its OWN knob — `admission_horizon(n)` (`0` disables it; the default follows the queue capacity, so an unchanged builder behaves exactly as before). When live admissions (`queued` — an admissions counter, not a buffer) reach the horizon, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. The two ceilings are separate numbers on purpose: `queue_capacity` governs the ASYNC waiter queue, `admission_horizon` the SYNC gauge. One number, one law.
+* **Sync queue horizon (telemetry-only)**: the admission horizon is its own knob — `admission_horizon(n)` (`0` disables it; the default follows the queue capacity, so an unchanged builder behaves exactly as before). When live admissions (`queued` — an admissions counter, not a buffer) reach the horizon, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. The two ceilings are separate numbers on purpose: `queue_capacity` governs the async waiter queue, `admission_horizon` the sync gauge. One number, one law.
 * **`payload_budget`**: Rejects oversized inputs before memory allocation (`Err(EnterError::PayloadBudgetExceeded)`).
 
 ### 6. Memory Limits (external sampler, zero measurement inside)
 The crate never reads RSS itself — `no_std` firmware, `/proc`, Win32 and a
-Tokio runtime disagree on how. YOUR sampler passes one reading per second:
+Tokio runtime disagree on how. Your sampler passes one reading per second:
 
 ```rust
 use snubber::{MemoryVerdict, SnubberNode};
@@ -1098,7 +1363,7 @@ let verdict = node.note_memory_kb(rss_kb);
 match verdict {
     MemoryVerdict::Ok => {}
     MemoryVerdict::Soft => { /* draining: finish in-flight, then restart */ }
-    MemoryVerdict::Hard => { /* supervisor terminates WITHOUT draining */ }
+    MemoryVerdict::Hard => { /* supervisor terminates without draining */ }
 }
 ```
 
@@ -1107,7 +1372,7 @@ match verdict {
   normally (cooperative drain). A later sample below soft clears the flag.
 * **Hard (`used >= hard_kb`)**: same refusal, plus the supervisor's
   `DeathCause::MemoryLimit` path may terminate the process immediately.
-* **Refusal is lock-free**: admissions read one `AtomicBool` BEFORE the node
+* **Refusal is lock-free**: admissions read one `AtomicBool` Before the node
   mutex, so a pressured node never contends with the sampler or a snapshotter.
   `retry_after_ms()` advises 1 s and `classify()` maps it to `Refusal::Backoff`.
 * **No limits (`0`, the default)**: a single relaxed load per admission; the
@@ -1141,25 +1406,25 @@ match verdict {
   (`Warming { samples }`, `Stable { growth_kb }`, `Rising { growth_kb,
   rate_kb_sec }`, `Sawtooth`, `Advisory { growth_kb, projected_growth_kb,
   samples, rate_kb_sec }`). Both are computed on every call, so a `Soft`
-  level never masks a rising window. `report.is_pressured()` is the OR of the two;
+  level never masks a rising window. `report.is_pressured()` is the logical or of the two;
   `report.code()` is `"hard"` / `"soft"` / `"leaking"` / `"ok"` (the trend
   text is `trend.code()`: `"warming"` / `"stable"` / `"rising"` /
   `"sawtooth"` / `"advisory"`).
   `trend.verdict()` re-reads the same report without feeding the ring, and
   `trend.classification()` returns just the `trend` half.
 
-  The window only decides when it is FULL and every sample beats its
+  The window only decides when it is full and every sample beats its
   predecessor; one sample below its predecessor clears it, because a healthy
   process is allowed to oscillate (a collection, a tray collapse, a pool
   draining). `N` is policy, not the detector's; `N = 0` never reports. The
-  trip mark is a GROWTH (`trip_kb == 0` disables the verdict) and stays
+  trip mark is a growth (`trip_kb == 0` disables the verdict) and stays
   caller policy: the crate names the growth, your app names the threshold.
   `Sawtooth` is the honest gap in the monotonic rule — a leak that climbs and
   drops never trips, and this variant makes it nameable instead of invisible.
   Rates divide by the span the caller owns: `growth * 1000 / ((N - 1) *
   interval_ms)`, `None` when `interval_ms == 0` or `N < 2`.
 
-  A PARTIAL window can still name its slope: when it holds at least
+  A partial window can still name its slope: when it holds at least
   `ADVISORY_MIN_SAMPLES` (3) samples — at least half of `N` — rose without a
   dip, and its growth projected linearly across a full window (`growth *
   (N - 1) / (samples - 1)`) would cross the trip mark, the shape is
@@ -1198,8 +1463,8 @@ match verdict {
 * **Snapshot v8** carries `memory_used_kb`, `memory_peak_kb`,
   `memory_soft_kb`, `memory_hard_kb`, `memory_rejections`, `memory_pressure`,
   `queue_depth`, `queue_capacity`, the flight tape (`len` + `next` + six
-  `TapeEntry` cells in 146 B starting at `SNAPSHOT_TAPE_OFFSET` (330)) AND
-  the node NAME: 32 B at `SNAPSHOT_LABEL_OFFSET` (476) — length, a 23-byte
+  `TapeEntry` cells in 146 B starting at `SNAPSHOT_TAPE_OFFSET` (330)) and
+  the node name: 32 B at `SNAPSHOT_LABEL_OFFSET` (476) — length, a 23-byte
   prefix and the FNV-1a hash of the full name. Still 512 B (508/508 payload
   bytes used): the tape ends at 476 and the name fills 476..508 exactly,
   compile-asserted. The node leaves the ring empty — the app records into
@@ -1220,7 +1485,7 @@ let (tx, rx) = LeaseChannel::pair(256);
 ```
 
 **The guard can drive the reaper itself.** Bind the mailbox to the node and
-every NON-COMMIT settle of a typed guard fires ONE `LeaseEvent`: the stage
+every non-commit settle of a typed guard fires one `LeaseEvent`: the stage
 reached, the business key, and the fault kind the node booked. `commit()` is
 silent -- a successful transaction needs no compensation.
 
@@ -1228,14 +1493,14 @@ silent -- a successful transaction needs no compensation.
 let (tx, rx) = LeaseChannel::pair(256);
 let node = SnubberNode::builder("orders").lease_sink(tx).build();
 
-let mut guard = node.enter_auto(|| hold.release())?;   // EMERGENCY, sync, idempotent
+let mut guard = node.enter_auto(|| hold.release())?;   // emergency, sync, idempotent
 guard.checkpoint(2, "gateway_charged");
-guard.set_context(order_id);   // the business key, set AFTER the admission
+guard.set_context(order_id);   // the business key, set after the admission
 // ... step 3 fails -> guard.abort("db_error") ...
 ```
 
-**THE CAPACITY CONTRACT: the mailbox must hold EVERY death notice.**
-A notice that does not fit is LOST FOREVER -- the compensation never runs,
+**The capacity contract: the mailbox must hold every death notice.**
+A notice that does not fit is lost forever -- the compensation never runs,
 the node books `uncompensated_deliveries()` and stays CRIT. So the capacity
 is not a performance knob, it is a contract with the builder:
 
@@ -1245,61 +1510,61 @@ is not a performance knob, it is a contract with the builder:
 | `OverflowPolicy::EvictOldest` | `max_in_flight + 1` |
 
 `EvictOldest` lets one newcomer in over the ceiling (`max_in_flight + 1`),
-so it needs one more slot. `SnubberNodeBuilder::build()` REFUSES a mailbox
-that cannot hold that many notices, and the refusal NAMES the numbers
+so it needs one more slot. `SnubberNodeBuilder::build()` refuses a mailbox
+that cannot hold that many notices, and the refusal names the numbers
 (`capacity 64, already promised 0, required 16`), so the fix is one number.
 
-The promises are COUNTED: two nodes on ONE channel cannot overcommit it
+The promises are counted: two nodes on one channel cannot overcommit it
 (the second `build()` panics with `already promised`), and a promise goes
-back when the node's LEDGER dies -- and the queued notices HOLD that ledger
-(each carries the slot), so the promise outlives the node's HANDLE: a
+back when the node's ledger dies -- and the queued notices hold that ledger
+(each carries the slot), so the promise outlives the node's handle: a
 channel is free again only after the reaper has taken the old notices.
 
-Why the contract holds for a node-bound sink: every queued delivery RIDES a
+Why the contract holds for a node-bound sink: every queued delivery rides a
 `SlotPermit`, so the pending notices never outnumber the occupied slots
 (`pending <= in_flight <= required`). A mailbox sized to the requirement
 cannot overflow, whatever the reaper does.
 
-The ONE way to still overflow a node-bound mailbox is a slot-less event (a
+The one way to still overflow a node-bound mailbox is a slot-less event (a
 standalone `AsyncLease`, or a bare `LeaseEvent` fired into the same
 channel): it holds no slot, so nothing bounds it. Give it its own channel.
 
-**ONE owner per failure.** The sync body is the EMERGENCY cleanup: it must
+**One owner per failure.** The sync body is the emergency cleanup: it must
 be idempotent and it must not need an `.await` (the crate's rollback
-contract says so -- `send-money-twice` is NOT idempotent, so a refund does
-NOT belong there). The BUSINESS compensation is the reaper's job, it runs
-once, and it is triggered by the event. Put the refund in BOTH places and
+contract says so -- `send-money-twice` is not idempotent, so a refund does
+not belong there). The business compensation is the reaper's job, it runs
+once, and it is triggered by the event. Put the refund in both places and
 you refund twice: that is the double-spend this binding removes.
 
-The reaper sees `stage = 2` and `context = order_id` -- it knows WHICH order
+The reaper sees `stage = 2` and `context = order_id` -- it knows which order
 to compensate, and it needs no external map from task id to business object.
 
 | Exit | `LeaseEvent.kind` | What the reaper does |
 |---|---|---|
 | `commit()` | (nothing flies) | nothing to compensate |
-| `scoped_async` on `Err` | (nothing flies) | nothing to compensate -- the compensation ran IN PLACE |
+| `scoped_async` on `Err` | (nothing flies) | nothing to compensate -- the compensation ran in place |
 | implicit drop (`return`, `?`, panic unwind) | `Some(ImplicitDrop)` | undo up to `stage` |
-| `abort(reason)` | `None` -- no FAULT KIND was booked (the abort was PLANNED, not a crash) | undo up to `stage` -- the compensation is still OWED |
+| `abort(reason)` | `None` -- no fault kind was booked (the abort was planned, not a crash) | undo up to `stage` -- the compensation is still owed |
 | `check_timeout()` -> `Err` | `Some(Timeout)` | undo up to `stage` |
 
-**`abort(reason)` is NOT a no-op.** "Planned" names the FAULT KIND, not the
+**`abort(reason)` is not a no-op.** "Planned" names the fault kind, not the
 compensation: an `abort` books no fault kind (the node counts it in
 `explicit_aborts`, so the snapshot's faults line stays clean), but the
-transaction still needs undoing, so the notice flies and the reaper MUST
+transaction still needs undoing, so the notice flies and the reaper must
 undo up to `stage`. Only `commit()` and `scoped_async` on `Err` leave the
-reaper with nothing to do -- and there the compensation ALREADY RAN.
-`guard.abort()` and the `Err` of `scoped_async` are NOT the same thing: one
+reaper with nothing to do -- and there the compensation already ran.
+`guard.abort()` and the `Err` of `scoped_async` are not the same thing: one
 asks the reaper to compensate, the other compensated in place.
 
-The rule behind the table: **the event flies when the compensation did NOT
+The rule behind the table: **the event flies when the compensation did not
 happen in place.** A dead stack (a `select!` kill, a panic unwind) has no
 `.await` left to run -- only a reaper can compensate it. A live stack that
 returned `Err` has one, and uses it (see below).
 
-The event carries ONE more fact: `compensation_interrupted`. It is `true`
-only when the transaction died WHILE its in-place compensation was in
+The event carries one more fact: `compensation_interrupted`. It is `true`
+only when the transaction died while its in-place compensation was in
 flight -- a `select!` kill above the compensation, a timeout, or a panic
-inside it. The interrupted attempt may have landed HALFWAY (whatever it
+inside it. The interrupted attempt may have landed halfway (whatever it
 applied stays applied), so the reaper is told "compensate again, and the
 last attempt may have landed halfway" instead of a plain "compensate".
 `SnubberNode::compensation_interruptions()` counts them, and the live
@@ -1309,9 +1574,9 @@ The stage lives in the guard, so the caller never mirrors it into a second
 object. `checkpoint_ctx(stage, label, context)` sets stage, label and key in
 one call.
 
-A FULL mailbox is never a silent loss: the node books `BufferOverflow` for
+A full mailbox is never a silent loss: the node books `BufferOverflow` for
 it, so a missing compensation shows up in the node's telemetry -- and the
-record NAMES the transaction it lost (`FaultRecord.context`), so "order
+record names the transaction it lost (`FaultRecord.context`), so "order
 4711 was not compensated" is an answer, not "something was lost". The
 sender counts the losses too (`dropped_full()` / `dropped_gone()`).
 
@@ -1320,59 +1585,59 @@ same `LeaseEvent`. Its `Drop` counts the overflow legs instead of discarding
 them.
 
 **Runnable:** `examples/22_lease_reaper.rs` runs the whole law on one
-node: the happy path is silent, the honest `Err` compensates IN PLACE
-(`scoped_async`), a dead stack flies ONE event to a reaper, the slot stays
+node: the happy path is silent, the honest `Err` compensates in place
+(`scoped_async`), a dead stack flies one event to a reaper, the slot stays
 held until the reaper acknowledges, and a delivery dropped without the
-acknowledgement is booked as UNCOMPENSATED.
+acknowledgement is booked as uncompensated.
 
-**The receiving half is OURS too.** `LeaseReceiver` is not a
+**The receiving half is ours too.** `LeaseReceiver` is not a
 `std::sync::mpsc::Receiver`: it carries `core::task::Waker`s, so a reaper
-can WAIT for a death without a spin, without a sleep and without a foreign
+can wait for a death without a spin, without a sleep and without a foreign
 runtime:
 
 | Read | Cost | Use it |
 |---|---|---|
 | `try_recv()` | never blocks | a poll loop, a drain pass |
-| `recv()` | BLOCKS the calling THREAD | a plain thread |
-| `recv_async().await` | parks the TASK, 0% CPU | an async reaper (Tokio, any) |
+| `recv()` | blocks the calling thread | a plain thread |
+| `recv_async().await` | parks the task, 0% CPU | an async reaper (Tokio, any) |
 
 ```rust
 // The reaper: a plain `std` future, polled by Tokio -- no `spawn_blocking`,
 // no `tokio::sync::mpsc`, no sleep, no spin.
 let reaper = tokio::spawn(async move {
     while let Some(delivery) = rx.recv_async().await {
-        let ev = delivery.event;                      // WHAT and HOW FAR
-        gateway.refund(ev.context, ev.stage).await;   // the slot is held HERE
-        let _ = delivery.settle_compensated();        // "compensated": the slot comes home HERE
+        let ev = delivery.event;                      // what and how far
+        gateway.refund(ev.context, ev.stage).await;   // the slot is held here
+        let _ = delivery.settle_compensated();        // "compensated": the slot comes home here
     }
 });
 ```
 
-A delivery dropped WITHOUT the acknowledgement is booked as UNCOMPENSATED:
+A delivery dropped without the acknowledgement is booked as uncompensated:
 the crate cannot prove that the compensation ran, so it says so instead of
 assuming. The slot still comes home (the permit drops either way) -- but the
 node's own columns and the node-level gate see a transaction nobody proved.
 
-The future is CANCEL-SAFE: a wait dropped mid-flight (the timeout branch of
+The future is cancel-safe: a wait dropped mid-flight (the timeout branch of
 a `select!`) retires its waker, so a later event never wakes a dead task.
-The channel ENDS when the last sender is gone -- the reaper loop finishes
+The channel ends when the last sender is gone -- the reaper loop finishes
 on its own.
 
-The mailbox is BOUNDED: the ceiling is the queue length, an overflow is
+The mailbox is bounded: the ceiling is the queue length, an overflow is
 counted (`dropped_full()` / `dropped_gone()`), and the node books
 `BufferOverflow` for the events that could not land.
 
-### 7a. The honest `Err` compensates IN PLACE (`scoped_async`)
+### 7a. The honest `Err` compensates in place (`scoped_async`)
 
-There is exactly ONE failure mode where the stack is still alive: the work
+There is exactly one failure mode where the stack is still alive: the work
 returned `Err`. The task is running, the executor is right there, and
 there is no reason to ship the compensation to another task -- it can be
-AWAITED here, with the slot still held (backpressure) and no lock held.
+awaited here, with the slot still held (backpressure) and no lock held.
 
 ```rust
 let receipt = node
     .scoped_async(
-        || async { gateway.refund(order_id).await },  // runs ONLY on Err
+        || async { gateway.refund(order_id).await },  // runs only on Err
         async { charge().await },                    // the work
     )
     .await?;
@@ -1381,41 +1646,41 @@ let receipt = node
 | Exit | What runs | Lease event |
 |---|---|---|
 | `Ok` | the guard commits | nothing flies |
-| `Err` | the compensation, IN PLACE, before the error reaches you | nothing flies |
-| the compensation ALSO fails | -- | nothing flies, and the error carries BOTH failures (`SnubberError::CompensationFailed`) |
+| `Err` | the compensation, in place, before the error reaches you | nothing flies |
+| the compensation also fails | -- | nothing flies, and the error carries both failures (`SnubberError::CompensationFailed`) |
 | cancelled / panic unwind | the reaper compensates (the stack is dead) | `Some(ImplicitDrop)` |
-| a PLANNED abort (`guard.abort(reason)`) | the reaper compensates (nobody compensated in place) | `None` -- no fault kind, but the notice STILL FLIES |
+| a planned abort (`guard.abort(reason)`) | the reaper compensates (nobody compensated in place) | `None` -- no fault kind, but the notice still flies |
 
-The sync rollback body is DISARMED on the `Err` path
-(`TrackedGuard::settle_compensated`): the in-place compensation IS the
+The sync rollback body is disarmed on the `Err` path
+(`TrackedGuard::settle_compensated`): the in-place compensation is the
 rollback for that failure mode, and two owners would mean two refunds for
 one dead transaction.
 
-**Disarm AFTER the compensation, never before.** `settle_compensated()`
-means "the compensation already ran": it disarms the guard AND stops the
-lease event from flying. Disarm it BEFORE the compensation and a
+**Disarm after the compensation, never before.** `settle_compensated()`
+means "the compensation already ran": it disarms the guard and stops the
+lease event from flying. Disarm it before the compensation and a
 cancellation in between loses the compensation with nobody to redo it --
 the node books a clean planned abort (no fault kind) and the reaper hears
 nothing, so the compensation is lost. The
 crate's `scoped_async` keeps that order (the disarm happens after the
 `await`); if you compensate by hand, keep it too.
 
-A cancellation DURING the compensation does not lose it: the guard is
+A cancellation during the compensation does not lose it: the guard is
 still armed, so its death fires the lease event -- and the event says
 `compensation_interrupted`, because the interrupted attempt may have
 landed halfway.
 
 **The manual path: `TrackedGuard::compensate(fut)`.** When you own the
-work yourself, the crate still owns the ORDER. The method consumes the
-guard, awaits your compensation in place and disarms the guard AFTER it
+work yourself, the crate still owns the order. The method consumes the
+guard, awaits your compensation in place and disarms the guard after it
 -- so "disarm before the compensation" has no door:
 
 ```rust
 let mut guard = node.enter_auto(|| emergency_cleanup())?;
 guard.set_context(order_id);
 if work_failed() {
-    // The crate runs it and disarms after. The sync body is DISARMED
-    // (never run): this compensation IS the rollback for this failure.
+    // The crate runs it and disarms after. The sync body is disarmed
+    // (never run): this compensation is the rollback for this failure.
     guard.compensate(async { gateway.refund(order_id).await }).await?;
 }
 guard.commit();
@@ -1428,83 +1693,83 @@ must still be idempotent.
 
 Two honest limits:
 
-* the compensation MUST be idempotent -- a scope cancelled DURING the
+* the compensation must be idempotent -- a scope cancelled during the
   compensation leaves the reaper to compensate too;
 * the deadline is cooperative, so it cannot be checked while the
   compensation is awaited: bound the compensation yourself (your own
   timeout). The armed `rollback_budget_ms` still names an overrun.
 
-### 7b. The guard owns the TRANSACTION, not the RESOURCE (`AsyncResource`)
+### 7b. The guard owns the transaction, not the resource (`AsyncResource`)
 
-A cancelled scope drops its futures SYNCHRONOUSLY, on the spot: there is
-no `.await` left to run there. A resource that needs an ASYNC teardown (a
+A cancelled scope drops its futures synchronously, on the spot: there is
+no `.await` left to run there. A resource that needs an async teardown (a
 TLS `close_notify`, a flushed outbox, a graceful protocol shutdown) would
 therefore die mid-flight on the dead stack.
 
-The law: **the guard bounds the life of a TRANSACTION (a slot, a stage, a
-rollback). Your resources are YOUR objects.** When the resource needs an
+The law: **the guard bounds the life of a transaction (a slot, a stage, a
+rollback). Your resources are your objects.** When the resource needs an
 async teardown, hand it over:
 
 ```rust
 let (rtx, mut rrx) = ResourceChannel::pair_bound::<TcpStream>(64, &node);
 let reaper = tokio::spawn(async move {
     while let Some(mut hand) = rrx.recv_async().await {
-        // The teardown runs IN PLACE -- and it may FAIL.
+        // The teardown runs in place -- and it may fail.
         let closed = hand.value_mut().shutdown().await.is_ok();
         if closed {
-            // ONLY on Ok: the node can now PROVE the teardown ended.
+            // only on Ok: the node can now prove the teardown ended.
             let _ = hand.settle_teardown();
         }
-        // On Err the handover dies WITHOUT the acknowledgement: the node
-        // books an UNFINISHED teardown -- the resource may be half
+        // On Err the handover dies without the acknowledgement: the node
+        // books an unfinished teardown -- the resource may be half
         // closed, and the crate says so instead of assuming.
     }
 });
 
 // inside the transaction:
 let armed = AsyncResource::new(stream, rtx.clone());
-// ... the scope dies here -> the resource is MOVED to the reaper ...
+// ... the scope dies here -> the resource is moved to the reaper ...
 // ... or, on success: let back = armed.into_inner();   // the caller keeps it
 ```
 
-`AsyncResource` holds the resource in an `Option<T>` and MOVES it into a
+`AsyncResource` holds the resource in an `Option<T>` and moves it into a
 bounded typed mailbox on `Drop`: the hand-off never blocks, a full mailbox
-COUNTS the loss (`dropped_full()`), and a resource that could not be
+counts the loss (`dropped_full()`), and a resource that could not be
 handed over dies here -- counted, not silent. The reaper waits on a
-`core::task::Waker` and burns ZERO CPU while it waits.
+`core::task::Waker` and burns zero CPU while it waits.
 
-The reaper does NOT get the bare resource: it gets a `ResourceHandover` --
-the resource AND the `TeardownToken` that reports the END of the teardown.
-The token lives INSIDE the handover, so it cannot die before the teardown
+The reaper does not get the bare resource: it gets a `ResourceHandover` --
+the resource and the `TeardownToken` that reports the end of the teardown.
+The token lives inside the handover, so it cannot die before the teardown
 did: the reaper holds the handover across its `.await`, and the gauge
-falls when the handover dies. A resource is still OPEN until its teardown
+falls when the handover dies. A resource is still open until its teardown
 ended, and a node that cannot see that lies in its shutdown barrier (see
 7e).
 
 **The acknowledgement.** `hand.settle_teardown()` is how the reaper says
 "the teardown ran to the end". Without it the node books the teardown as
-`unfinished_teardowns()` -- the SAME law as the lease side: a reaper that
+`unfinished_teardowns()` -- the same law as the lease side: a reaper that
 died inside `stream.shutdown().await` and a reaper that forgot to
-acknowledge look the same to the crate, and the resource may be HALF
+acknowledge look the same to the crate, and the resource may be half
 closed. The crate does not assume the best.
 
 **Runnable:** `examples/23_async_resource.rs` -- a node-bound resource
-channel: the hand-off at the dead stack, the teardown IN PLACE, the
+channel: the hand-off at the dead stack, the teardown in place, the
 acknowledgement, and the two columns the node keeps (`pending_teardowns()`,
 `unfinished_teardowns()`) plus the strict barrier `is_quiescent()`.
 
-**The ORDER inside `scoped_async`.** The hand-off happens at `Drop` --
-that is, when the OWNING frame dies -- so inside an async scope it
-happens when the work COMPLETES. On the honest-`Err` path the order is
+**The order inside `scoped_async`.** The hand-off happens at `Drop` --
+that is, when the owning frame dies -- so inside an async scope it
+happens when the work completes. On the honest-`Err` path the order is
 therefore: the work returns `Err`, its frame dies, the resource goes to
-the background reaper, and ONLY THEN the in-place compensation runs. The
+the background reaper, and only then the in-place compensation runs. The
 compensation and the background reaper must never own the same resource:
 if the compensation has to close it, take it back on the error path
 (`armed.into_inner()`) and close it there -- then it never reaches the
 reaper. The crate cannot defer the hand-off for you: the frame's cleanup
 is your own code.
 
-A channel built with `ResourceChannel::pair_bound(cap, &node)` is VISIBLE
+A channel built with `ResourceChannel::pair_bound(cap, &node)` is visible
 to that node: a hand-off the mailbox could not take is booked in the
 node's faults (`BufferOverflow` or `ChannelDisconnected`) instead of
 living only in the sender's counter, and the teardowns the node still
@@ -1512,26 +1777,26 @@ owes are counted in its own column (`pending_teardowns()`). A plain
 `ResourceChannel::pair(cap)` stays invisible to every node -- that is the
 opt-in.
 
-Two channels, two kinds of truth: the LEASE events say WHICH transaction
-died (stage + business key), the RESOURCE mailbox carries the object to
+Two channels, two kinds of truth: the lease events say which transaction
+died (stage + business key), the resource mailbox carries the object to
 close. Each has exactly one owner.
 
 ### 7c. The slot outlives the death (`LeaseDelivery`)
 
-A guard settling is NOT the end of the transaction. When the node is bound
+A guard settling is not the end of the transaction. When the node is bound
 to a reaper mailbox, the compensation still has to run -- and until it does,
-the transaction's EFFECT is still live. Releasing the slot at the settle
+the transaction's effect is still live. Releasing the slot at the settle
 would let the next arrival walk into the perimeter while the compensation
 was still running: the bulkhead would stop bounding the live effect.
 
-So the slot travels INTO the delivery:
+So the slot travels into the delivery:
 
 ```rust
 let reaper = tokio::spawn(async move {
     while let Some(delivery) = rx.recv_async().await {
         let ev = delivery.event;                      // Copy: the notice
-        gateway.refund(ev.context, ev.stage).await;   // the delivery is ALIVE here
-        let _ = delivery.settle_compensated();        // <- "compensated": the slot comes home HERE
+        gateway.refund(ev.context, ev.stage).await;   // the delivery is alive here
+        let _ = delivery.settle_compensated();        // <- "compensated": the slot comes home here
     }
 });
 ```
@@ -1541,15 +1806,15 @@ let reaper = tokio::spawn(async move {
 | | |
 |---|---|
 | `delivery.event` | `LeaseEvent` -- `Copy`: the stage, the business key, the fault kind |
-| `delivery.permit` | the admission slot, released when the DELIVERY is dropped |
+| `delivery.permit` | the admission slot, released when the delivery is dropped |
 
 The permit is not `Clone` (a clone would release the slot twice) and it
-has no TTL: its `Drop` releases the slot EXACTLY once -- the reaper
+has no TTL: its `Drop` releases the slot exactly once -- the reaper
 finished the compensation, the reaper died mid-flight, or the mailbox was
 too full to take the delivery. The slot can neither leak nor come back
 early.
 
-The mailbox is bounded, and a delivery the mailbox cannot take is LOST: the
+The mailbox is bounded, and a delivery the mailbox cannot take is lost: the
 permit drops, the slot comes home, and the node books the outcome as
 `uncompensated_deliveries()` -- forever, with no re-delivery. That is why
 the builder refuses a mailbox that is too small (see 7: `cap >=
@@ -1559,14 +1824,14 @@ branch above is reachable only by a slot-less event on the same channel.
 
 Two consequences worth knowing:
 
-* **`in_flight() == 0` is a SHUTDOWN BARRIER.** It means "no live
-  transaction AND no pending compensation". An executor may stop the world
+* **`in_flight() == 0` is a shutdown barrier.** It means "no live
+  transaction and no pending compensation". An executor may stop the world
   only now -- not when the guards died, the slots stay held until the
   reaper finishes, so its tail cannot die with the process. With
   a node-bound resource channel, use `is_quiescent()`: it also waits for
   the teardowns (see 7e).
 * **`settle_compensated()` is the acknowledgement.** A delivery that is
-  dropped WITHOUT it is booked as `uncompensated_deliveries()`: the crate
+  dropped without it is booked as `uncompensated_deliveries()`: the crate
   cannot prove the compensation ran, so it says so instead of assuming.
   The slot comes home either way -- the acknowledgement is what makes the
   two outcomes distinguishable.
@@ -1582,17 +1847,17 @@ nothing.
 
 ### 7d. One reaper, many resource types (the enum, zero allocations)
 
-The lease channel is NOT generic: it carries `LeaseDelivery`, and the
-delivery carries a `u64` business key -- never an object. So ONE node's
+The lease channel is not generic: it carries `LeaseDelivery`, and the
+delivery carries a `u64` business key -- never an object. So one node's
 reaper already hears about every resource type the transaction touched.
 
-The RESOURCE hand-off is the typed half: `ResourceChannel::pair::<T>`
-makes a channel for ONE concrete type, and the reaper that closes it
+The resource hand-off is the typed half: `ResourceChannel::pair::<T>`
+makes a channel for one concrete type, and the reaper that closes it
 knows that type. That is deliberate (no `Box<dyn Any>`, no type
 erasure, no allocation), but it leaves one shape unsupported: a single
-reaper that closes resources of MANY types at runtime.
+reaper that closes resources of many types at runtime.
 
-You do not need type erasure for that -- you need an ENUM:
+You do not need type erasure for that -- you need an enum:
 
 ```rust
 enum MyResource {
@@ -1608,37 +1873,37 @@ let reaper = tokio::spawn(async move {
             MyResource::Outbox(o) => o.flush().await.is_ok(),
         };
         if closed {
-            // ONLY on Ok: the node can PROVE the teardown ended.
+            // only on Ok: the node can prove the teardown ended.
             let _ = hand.settle_teardown();
         }
-        // On Err the handover dies WITHOUT the acknowledgement: the node
+        // On Err the handover dies without the acknowledgement: the node
         // books an unfinished teardown -- the resource may be half closed.
     }
 });
 ```
 
-ONE channel, ONE reaper, ZERO allocations: the enum IS the type erasure,
+One channel, one reaper, zero allocations: the enum is the type erasure,
 and it is checked at compile time. The alternatives are worse:
 
 | shape | what it costs |
 |---|---|
 | `Box<dyn Future<Output = ()> + Send>` per compensation | an allocation exactly when the service may be choking on memory, plus `'static` + `Send` (no `LocalSet`, no `Rc`) |
-| `Arc<dyn Closer>` | the allocation moves to the resource's creation, and the close still needs a boxed future (MSRV 1.70 has no RPITIT) |
+| `Arc<dyn Closer>` | the allocation moves to the resource's creation, and the close still needs a boxed future (MSRV 1.70 has no rpitit) |
 | `Box<dyn Any>` | a box per resource plus a downcast |
 
-A `!Send` resource is fine as long as the channel stays on ITS thread:
+A `!Send` resource is fine as long as the channel stays on its thread:
 the payload makes the channel `!Send`, so it lives on the LocalSet that
-owns it. Only a CROSS-thread reaper needs `Send` -- that is a property
+owns it. Only a cross-thread reaper needs `Send` -- that is a property
 of threads, not of the crate.
 
-### 7e. What the node can SEE (the visibility law)
+### 7e. What the node can see (the visibility law)
 
 Two holes, both found by measurement, both closed:
 
-**The lease side.** A delivery the reaper dropped WITHOUT compensating
-looked EXACTLY like a compensated one: the permit died either way, the
+**The lease side.** A delivery the reaper dropped without compensating
+looked exactly like a compensated one: the permit died either way, the
 slot came home either way. So the crate could not tell a reaper that did
-its job from a reaper that gave up. Now the reaper SAYS SO
+its job from a reaper that gave up. Now the reaper says so
 (`delivery.settle_compensated()`), and the node keeps two columns:
 
 | | |
@@ -1646,110 +1911,110 @@ its job from a reaper that gave up. Now the reaper SAYS SO
 | `compensated_deliveries()` | the reaper acknowledged the compensation |
 | `uncompensated_deliveries()` | nobody proved the compensation ran |
 
-A delivery lost to a FULL mailbox lands in the second column: the
+A delivery lost to a full mailbox lands in the second column: the
 transaction died and nobody will ever compensate it. The backlog is
 visible too: `LeaseSender::pending()` is the number of death notices
-still queued -- a number that only grows is a STUCK reaper (and the slots
+still queued -- a number that only grows is a stuck reaper (and the slots
 those deliveries hold stay held, so the barrier never opens).
 
-**The resource side.** The hand-off loss is counted in BOTH places: the
-sender's counter AND the node's own column. A resource whose teardown is still
+**The resource side.** The hand-off loss is counted in both places: the
+sender's counter and the node's own column. A resource whose teardown is still
 running is visible to the node too: `in_flight() == 0` is not enough, because
 the neighbouring channel may still be closing sockets. A node-bound channel
 closes both holes:
 
 | | |
 |---|---|
-| `pending_teardowns()` | resources handed over whose teardown has NOT ended |
-| `unfinished_teardowns()` | teardowns nobody PROVED finished (a dead reaper, or a lost hand-off) |
+| `pending_teardowns()` | resources handed over whose teardown has not ended |
+| `unfinished_teardowns()` | teardowns nobody proved finished (a dead reaper, or a lost hand-off) |
 | `resource_handovers_lost()` | hand-offs the mailbox could not take |
-| `is_quiescent()` | the STRICT barrier: no live transaction AND no pending teardown |
+| `is_quiescent()` | the strict barrier: no live transaction and no pending teardown |
 
-The teardown's END is not a promise: it rides the handover
+The teardown's end is not a promise: it rides the handover
 (`ResourceHandover` + `TeardownToken`), so it cannot be reported early
 by accident.
 
-These counters are the node's OWN columns: they are NOT in the `stats()`
+These counters are the node's own columns: they are not in the `stats()`
 snapshot (a fixed wire frame). Read them through the accessors -- and
-read them through the GATE, because a gate that cannot see them is a gate
+read them through the gate, because a gate that cannot see them is a gate
 that reads `OK` while the compensation is broken.
 
 **What the node cannot see, the node says so.** The snapshot is a fixed
-wire frame, so the cold scan (`find_anomalies_for_snapshot`) CANNOT carry
+wire frame, so the cold scan (`find_anomalies_for_snapshot`) cannot carry
 these columns: a node whose compensation broke reads clean there. The
-NODE-level scan is the one that sees them:
+node-level scan is the one that sees them:
 
 | | |
 |---|---|
-| `find_anomalies_for_node(&node, &policy)` | the snapshot verdict PLUS the node's own columns |
+| `find_anomalies_for_node(&node, &policy)` | the snapshot verdict plus the node's own columns |
 | `assert_no_anomalies!(&node)` | the CI gate -- now the node-level scan |
-| `write_triage_node(&mut out, &node)` | the triage card PLUS a `live` line, and `CRIT` when the protection broke |
+| `write_triage_node(&mut out, &node)` | the triage card plus a `live` line, and `CRIT` when the protection broke |
 
-**Runnable:** `examples/24_diagnostics_triage.rs` -- a PLANNED abort whose
+**Runnable:** `examples/24_diagnostics_triage.rs` -- a planned abort whose
 death notice nobody acknowledged: the faults line reads all zeros (no fault
 kind), the live line reads `uncompensated=1`, and the card still says
 `verdict=CRIT`.
 
 Two new verdicts: `Uncompensated` (a delivery whose compensation nobody
 proved) and `UnfinishedTeardown` (a teardown nobody proved finished).
-Both ignore `min_sample` -- ONE broken compensation is a verdict, not a
+Both ignore `min_sample` -- one broken compensation is a verdict, not a
 statistic.
 
-**TWO ceilings, and they are not the same one.** The bulkhead bounds
-TRANSACTIONS: a slot is held until the compensation is done. A resource
-whose teardown runs in the BACKGROUND reaper is a different clock -- the
+**Two ceilings, and they are not the same one.** The bulkhead bounds
+Transactions: a slot is held until the compensation is done. A resource
+whose teardown runs in the background reaper is a different clock -- the
 slot came home with the compensation, and the teardown may still be
 running, so the bulkhead does not cover it. The barrier that does is
-`is_quiescent()` (no live transaction AND no pending teardown). If the
-resource must be covered by the bulkhead too, close it INSIDE the
+`is_quiescent()` (no live transaction and no pending teardown). If the
+resource must be covered by the bulkhead too, close it inside the
 compensation (take it back on the error path) -- then the slot is still
 held while it closes.
 
-**When the backlog grows.** A `pending()` that only grows is a STUCK
+**When the backlog grows.** A `pending()` that only grows is a stuck
 reaper -- and the slots those deliveries hold stay held, so the barrier
 never opens. Two moves, both cheap:
 
-* run K reapers on K CLONED receivers: the receiver is `Clone`, and one
+* run K reapers on K cloned receivers: the receiver is `Clone`, and one
   event goes to exactly one waiter (the mailbox hands it to a single
   poller), so the reapers really do work in parallel;
-* keep ONE spare clone of the receiver. A reaper that dies does NOT drop
+* keep one spare clone of the receiver. A reaper that dies does not drop
   the queued deliveries -- the queue lives in the shared mailbox, and the
-  channel closes only when the LAST sender is gone (the node holds one).
+  channel closes only when the last sender is gone (the node holds one).
   The spare clone simply takes over the queue.
 
 (That is the opposite of the intuition: a dead reaper does not release
-the slots, it LEAVES them held. The stuck state is visible now -- that is
+the slots, it leaves them held. The stuck state is visible now -- that is
 what `pending()` is for.)
 
-**THE CASCADE: a SLOW reaper is a refusal point.** The bulkhead bounds the
-LIVE EFFECT, and a pending compensation IS a live effect -- its slot stays
+**The cascade: a slow reaper is a refusal point.** The bulkhead bounds the
+Live effect, and a pending compensation is a live effect -- its slot stays
 held until the reaper acknowledges it. So a reaper that is slower than the
 traffic (a compensation gateway that stalls) does not only delay the
-compensation: it FILLS the bulkhead with dead transactions, and every
+compensation: it fills the bulkhead with dead transactions, and every
 newcomer is refused with `BulkheadFull`. The node admits `max_in_flight`
 concurrent transactions, so a reaper that cannot keep up turns that many
 slots into a queue.
 
-The refusal is PROMPT -- the caller is shed, not parked -- and counted
+The refusal is prompt -- the caller is shed, not parked -- and counted
 (`bulkhead_rejections`); the backlog is visible (`pending()` on the sender,
 `in_flight()` on the node). This is the honest price of the slot law: the
-slot travels WITH the transaction because the effect is still live. The
+slot travels with the transaction because the effect is still live. The
 alternative is worse -- releasing the slot at the settle would let the
 bulkhead admit more work than the compensation can undo, and the pending
 effects would pile up unbounded.
 
-**The price of `wake_all`.** The mailbox wakes ALL the waiters that were
+**The price of `wake_all`.** The mailbox wakes all the waiters that were
 parked when the event arrived -- that is exactly what makes a lost wakeup
 impossible, no waiter can be asleep while an event waits -- and the price
-is a thundering herd: with K cloned reapers ONE event wakes K wakers, ONE
-wins it and the others go back to sleep. The arrival RETIRES the waiters
+is a thundering herd: with K cloned reapers one event wakes K wakers, one
+wins it and the others go back to sleep. The arrival retires the waiters
 it woke (the send drains the waiter list), so a woken waiter that has not
-re-parked is not woken again -- it is already AWAKE, which is the other
+re-parked is not woken again -- it is already awake, which is the other
 half of the no-lost-wakeup guarantee. For a handful of reapers that is
-cheap. Do NOT scale one mailbox to dozens of threads: the wake storm, not
+cheap. Do not scale one mailbox to dozens of threads: the wake storm, not
 the queue, is the limit.
 
-**One machine, two payloads.** The RESOURCE channel is the SAME mailbox
+**One machine, two payloads.** The resource channel is the same mailbox
 (`one generic implementation, two payload types`), so it obeys the same
 waker law: one resource goes to exactly one waiter, a cancelled wait
 neither strands the resource nor steals it from the waiter that is
@@ -1759,27 +2024,31 @@ its own cancel-safety tests (`tests/resource_reaper.rs`).
 ### 8. Zero-Sleep HTTP/gRPC Checkpoint (`AsyncGate`)
 For web frameworks (Axum, Actix, Tonic) where sleeping in request handlers is forbidden:
 ```rust
-use snubber::{AsyncGate, Refusal};
+use snubber::{classify, retry_after_ms, AsyncGate, Refusal};
 
 let gate = AsyncGate::new(node)?;
 match gate.admit_auto(|| rollback()) {
-    Ok(guard) => { /* process request */ guard.commit(); }
-    Err(Refusal::Backoff) => {
-        // Wall pressure — sleep retry_after_ms() in YOUR runtime,
-        // then return HTTP 429 Too Many Requests with Retry-After header.
-    }
-    Err(Refusal::FailFast) => {
-        // Circuit breaker open -> HTTP 503 Service Unavailable / fallback
-    }
-    Err(Refusal::BadRequest(reason)) => {
-        // Invariant breached -> HTTP 400 Bad Request
-    }
-    Err(Refusal::Ignore) => {
-        // Stale epoch -> HTTP 200 OK (silent discard).
-        // ONLY a CALLER's epoch can land here (a replayed or reordered
-        // packet). `admit_auto` mints its own ticket, and a minted ticket
-        // is never stale -- a live request cannot be discarded this way.
-    }
+    Ok(guard) => { /* process the request */ guard.commit(); }
+    Err(err) => match classify(&err) {
+        Refusal::Backoff => {
+            // Capacity is full: sleep retry_after_ms(&err) in your runtime,
+            // then answer HTTP 429 with a Retry-After header.
+        }
+        Refusal::FailFast => {
+            // The breaker is open: answer HTTP 503, or serve the fallback.
+        }
+        Refusal::BadRequest => {
+            // The invariant rejected the input: answer HTTP 400.
+        }
+        Refusal::Ignore => {
+            // A stale epoch: answer HTTP 200 and drop the request. Only a
+            // caller's epoch can land here -- `admit_auto` mints its own
+            // ticket, and a minted ticket is never stale.
+        }
+        // `Refusal` is `#[non_exhaustive]`: a new verdict gets the
+        // conservative answer, never a panic.
+        _ => { /* HTTP 503 */ }
+    },
 }
 ```
 
@@ -1851,59 +2120,59 @@ handle.resume(); // Proceed == resume (there is no Directive::Resume)
 
 The supervisor owns the child process; the drain classifies its wire frames.
 
-**A dead child is a normal event, not a crash.** The supervisor writes the 68 B handoff digest into the child's pipe; the child may already be gone, and then the write fails with a broken pipe. The crate absorbs that error ON PURPOSE (the replacement that never read its digest is a replacement that DIED — the supervisor reports a death, not a crash). Do not "fix" it with `expect()`: a parent that panics over a child that died on purpose loses the very rescue it was there for. **Runnable:** `tests/misuse_dead_child.rs`.
+**A dead child is a normal event, not a crash.** The supervisor writes the 68 B handoff digest into the child's pipe; the child may already be gone, and then the write fails with a broken pipe. The crate absorbs that error on purpose (the replacement that never read its digest is a replacement that died — the supervisor reports a death, not a crash). Do not "fix" it with `expect()`: a parent that panics over a child that died on purpose loses the very rescue it was there for. **Runnable:** `tests/misuse_dead_child.rs`.
 
 ### Threat model (read this before you trust the wire)
 
 The crate has two jobs and they are not the same job: **fault tolerance**
 (the worker crashed, the machine lost power — nobody is attacking) and
-**security** (somebody is writing into your channel). Only Layer 4 ever
+**Security** (somebody is writing into your channel). Only Layer 4 ever
 crosses into the second, and the boundary is worth stating out loud.
 
-**Who the adversary is.** The adversary is a WRITER into the channel: a
+**Who the adversary is.** The adversary is a writer into the channel: a
 third process, a plugin, a log line that carried the magic, a file
-somebody else can write. It is NOT the producer — a producer that holds
+somebody else can write. It is not the producer — a producer that holds
 the key can sign anything, and a compromised producer is already inside.
 
 **Two threat models, two answers.**
 
-| | (A) the worker is YOUR trusted code | (B) the child itself is compromised |
+| | (A) the worker is your trusted code | (B) the child itself is compromised |
 |---|---|---|
-| what happens | it crashes, hangs, is `kill -9`ed, OOMs; it processes hostile INPUT | RCE in a parser, a malicious plugin, an FFI bug |
+| what happens | it crashes, hangs, is `kill -9`ed, OOMs; it processes hostile input | rce in a parser, a malicious plugin, an ffi bug |
 | what it needs | fault tolerance: the rescue must work | the parent must not execute what it was not told to execute |
-| what the crate gives | CRC seals, the armed-token table, the private channel, the rescue | the namespace check, the opcode allowlist, and an OPAQUE digest |
+| what the crate gives | CRC seals, the armed-token table, the private channel, the rescue | the namespace check, the opcode allowlist, and an opaque digest |
 
-Under (A) you need NO cryptography on the hot path: a CRC32 seal catches
+Under (A) you need no cryptography on the hot path: a CRC32 seal catches
 the flipped bit, the torn pipe and the bad disk. Under (B) no CRC and no
 separate pipe help — the child is inside the boundary already, and only
 the parent's rules can help.
 
 **What each mechanism actually buys — and what it does not.**
 
-| Mechanism | Catches | Does NOT catch |
+| Mechanism | Catches | Does not catch |
 |---|---|---|
-| CRC32 seal (`StateDigest`, `SnapshotV1`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is PUBLIC, so anyone recomputes it |
-| keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a COMPROMISED producer (it knows the key); a key stored next to the data it protects; a REPLAY — the tag carries no nonce and no sequence, so a CAPTURED frame verifies again when it is re-sent. The wire cannot PREVENT it (freshness is the app's channel discipline: private pipe, monotonic task ids per lineage); the crate can STATE it — see the next paragraph |
+| CRC32 seal (`StateDigest`, `SnapshotV1`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is public, so anyone recomputes it |
+| keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a compromised producer (it knows the key); a key stored next to the data it protects; a replay — the tag carries no nonce and no sequence, so a captured frame verifies again when it is re-sent. The wire cannot prevent it (freshness is the app's channel discipline: private pipe, monotonic task ids per lineage); the crate can state it — see the next paragraph |
 | private channel (stdout = frames, stderr = logs) | an injection through your own logs | a reader of the pipe; a compromised child (it owns the write end) |
-| lane namespace (a token names its lane) | a child that rolls back ANOTHER lineage's hardware | a child that names its OWN lane with a foreign opcode |
+| lane namespace (a token names its lane) | a child that rolls back another lineage's hardware | a child that names its own lane with a foreign opcode |
 | lane opcode allowlist | a child that arms an opcode the lane was never authorized to run | a child that arms an authorized opcode on its own resource |
 
-**A REPLAY is now VISIBLE, and the app decides what it means.** The keyed wire cannot prevent a replay (the tag carries no nonce and no sequence — a field the 44/48 B frame does not have), but the crate can STATE the fact. Every drain remembers the last `SETTLED_RING_MAX` (64) task ids it SETTLED — and only a commit that really settled an arm counts (a commit for an unknown task does not poison the ring). An arm that names one of those ids is a RE-ARM of a settled id: it is COUNTED (`replayed_arms()`), KEPT for forensics (`take_replayed_tokens()`) and MARKED on the rescued token (`RescuedToken::replayed`).
+**A replay is now visible, and the app decides what it means.** The keyed wire cannot prevent a replay (the tag carries no nonce and no sequence — a field the 44/48 B frame does not have), but the crate can state the fact. Every drain remembers the last `SETTLED_RING_MAX` (64) task ids it settled — and only a commit that really settled an arm counts (a commit for an unknown task does not poison the ring). An arm that names one of those ids is a RE-arm of a settled id: it is counted (`replayed_arms()`), kept for forensics (`take_replayed_tokens()`) and marked on the rescued token (`RescuedToken::replayed`).
 
-**The window IS the scope of the detector.** It sees the last 64 SETTLEMENTS of this lineage -- and nothing older. A captured frame replayed after 65 newer transactions names an id that has fallen out of the window: the crate does NOT see it, does NOT count it, does NOT mark it -- the arm is armed normally, and `ReplayPolicy::Refuse` cannot refuse what it cannot see. So the ring is a NEIGHBOURHOOD detector (an immediate repeat inside the last 64 commits), NOT a lineage-lifetime guarantee: the long tail belongs to the APP's own id discipline (monotonic task ids per lineage).
+**The window is the scope of the detector.** It sees the last 64 settlements of this lineage -- and nothing older. A captured frame replayed after 65 newer transactions names an id that has fallen out of the window: the crate does not see it, does not count it, does not mark it -- the arm is armed normally, and `ReplayPolicy::Refuse` cannot refuse what it cannot see. So the ring is a neighbourhood detector (an immediate repeat inside the last 64 commits), not a lineage-lifetime guarantee: the long tail belongs to the app's own id discipline (monotonic task ids per lineage).
 
-**The window is a TIME window in disguise.** 64 settlements is 64/R seconds of
-history, where R is the settlement rate of THIS drain: 64 ms at 1000 tx/s,
+**The window is a time window in disguise.** 64 settlements is 64/R seconds of
+history, where R is the settlement rate of this drain: 64 ms at 1000 tx/s,
 640 ms at 100 tx/s, 6.4 s at 10 tx/s. The same 64 slots cover a minute of a
 quiet line and a blink of a hot one -- so the detector's reach depends on the
-load, and no RATE the crate knows makes it a barrier. On a hot lineage, treat
+load, and no rate the crate knows makes it a barrier. On a hot lineage, treat
 the detector as what it is: a fast duplicate check, not a security control.
 
 **Runnable:** `examples/25_replay_fact.rs` -- the captured frame, the fact, the mark and both policies.
 
-The crate does NOT call it an attack: an app that REUSES task ids (a fixed id in a loop) sees a legitimate re-arm flagged instead, so the STRICT reaction is opt-in. `ReplayPolicy::Refuse` schedules NO rescue for a re-arm (it ASSERTS that your task ids are not reused INSIDE that window — the window, not the lineage, is the scope); the DEFAULT is `ReplayPolicy::Arm` — the arm is armed anyway, MARKED, so no rescue is ever lost (a lost rescue is worse than a duplicate compensation: the compensation is idempotent by contract).
+The crate does not call it an attack: an app that reuses task ids (a fixed id in a loop) sees a legitimate re-arm flagged instead, so the strict reaction is opt-in. `ReplayPolicy::Refuse` schedules no rescue for a re-arm (it asserts that your task ids are not reused inside that window — the window, not the lineage, is the scope); the default is `ReplayPolicy::Arm` — the arm is armed anyway, marked, so no rescue is ever lost (a lost rescue is worse than a duplicate compensation: the compensation is idempotent by contract).
 
-**The parent's duties under (B).** The crate executes NOTHING on the
+**The parent's duties under (B).** The crate executes nothing on the
 child's behalf — it hands tokens back and the app's rollback body runs.
 Three rules make that safe, and all three are yours to enforce:
 
@@ -1912,10 +2181,10 @@ Three rules make that safe, and all three are yours to enforce:
 2. **only the lane's authorized opcodes are executed** — declare the
    lane's vocabulary with `PoolLane::allow_rollback_opcodes`; an opcode
    outside it is refused, counted and kept;
-3. **the digest is OPAQUE** — the crate never interprets its fields, never
-   reads a generation out of it (the generation is the supervisor's OWN
-   clock) and never writes a file from it. YOUR app owns that layout, so
-   YOUR app bound-checks it: read it with `StateDigest::get_u32` /
+3. **the digest is opaque** — the crate never interprets its fields, never
+   reads a generation out of it (the generation is the supervisor's own
+   clock) and never writes a file from it. Your app owns that layout, so
+   your app bound-checks it: read it with `StateDigest::get_u32` /
    `get_u64` / `get_bytes`, which return `None` for a field that does
    not fit instead of a wrapped value.
 
@@ -1924,10 +2193,10 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 `snubber` provides a turnkey process supervisor with 44-byte framed pipe intercom:
 
 1. **Generation Clock (`GenerationClock`):** The supervisor starts workers with `gen=N`. If the worker dies, the supervisor increments to `gen=N+1`. Any delayed zombie packets from the dead worker are cut off at the gate.
-2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a SEALED frame is a token: text that happens to carry the magic is dropped, never armed.
+2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a sealed frame is a token: text that happens to carry the magic is dropped, never armed.
 3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`seal_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
-4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a TABLE of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are BOTH rescued: `take_armed_all()` hands back every open transaction, oldest first. The rescue now carries what the drain KNOWS: it hands back a `RescuedToken` — the token plus `replayed`, the mark that says the frame re-armed an ALREADY SETTLED task id (see the threat model above). The app decides what that means for it: skip the compensation, or run it (it is idempotent by contract).
-5. **Authorization:** a rescued token is executed by the lane it NAMES. A child that emits a token for another lineage's resource is REFUSED, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the AUTHENTICATED wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below. The namespace says whose hardware; the OPCODE says what the parent would do with it, and only the POOL layer can police that (`PoolLane::allow_rollback_opcodes`). The single-lineage path (`run_supervised_guard_with_grace(..., on_dead_token)`) has no lanes — there the callback itself must check that the opcode is one the app allows, because a token inside the app's own namespace can still name an action it must not run.
+4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a table of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are both rescued: `take_armed_all()` hands back every open transaction, oldest first. The rescue now carries what the drain knows: it hands back a `RescuedToken` — the token plus `replayed`, the mark that says the frame re-armed an already settled task id (see the threat model above). The app decides what that means for it: skip the compensation, or run it (it is idempotent by contract).
+5. **Authorization:** a rescued token is executed by the lane it names. A child that emits a token for another lineage's resource is refused, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the authenticated wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below. The namespace says whose hardware; the opcode says what the parent would do with it, and only the pool layer can police that (`PoolLane::allow_rollback_opcodes`). The single-lineage path (`run_supervised_guard_with_grace(..., on_dead_token)`) has no lanes — there the callback itself must check that the opcode is one the app allows, because a token inside the app's own namespace can still name an action it must not run.
 
 ### Single-Line Supervised Wire-Up:
 ```rust
@@ -1943,7 +2212,7 @@ let guard = node.arm_supervised_probe(
 
 ### Transport and clock injection (`feed`, `write_to`, `ClockFn`)
 The wire format is transport-agnostic; only the default helpers assume stdout
-and an OS reader thread. Three drivers share ONE incremental scanner:
+and an OS reader thread. Three drivers share one incremental scanner:
 
 | Driver | Signature | Use |
 |---|---|---|
@@ -1962,7 +2231,7 @@ use snubber::PipeDrain;
 fn app_tick_ms() -> u64 { 0 } // app-owned monotonic ms (firmware SysTick), never SystemTime
 let uart_chunk: [u8; 44] = [0; 44]; // chunk pushed by the UART/DMA task
 
-let drain = PipeDrain::manual_with_clock(app_tick_ms); // ClockFn = fn() -> u64, NOT a number
+let drain = PipeDrain::manual_with_clock(app_tick_ms); // ClockFn = fn() -> u64, not a number
 let frames = drain.feed(&uart_chunk);                  // 0..=N complete frames
 let idle = drain.idle_ms();                            // measured on app_tick_ms
 drain.finish();                                        // EOF, idempotent
@@ -1982,14 +2251,14 @@ frames to any `std::io::Write` (socket, UART bridge, buffer).
 
 ### 4.4 The authenticated wire (keyed frames)
 
-The frame seal is a CRC32. It detects ACCIDENTS — a bit flip, a text line
-that happens to carry the magic. It does not AUTHENTICATE the producer:
+The frame seal is a CRC32. It detects accidents — a bit flip, a text line
+that happens to carry the magic. It does not authenticate the producer:
 CRC32 is public, so anyone who can write into the token pipe recomputes
 it and forges a frame that verifies. When the channel is shared (a log
 stream, a file another process can write, a third party with access to
 the pipe), the seal is a checksum, not a promise.
 
-The crate therefore has a second wire with a KEYED tag:
+The crate therefore has a second wire with a keyed tag:
 
 | Wire | Magic | Frame | Who may write a frame that verifies |
 |---|---|---|---|
@@ -2000,19 +2269,19 @@ The 36 B body is the same on both wires: `u64` task + `u32` opcode + 24 B
 of app data. The sealed wire adds a 4 B CRC32 in the payload tail, the
 authenticated wire an 8 B keyed tag — the bytes add up: 4 + 36 + 4 = 44
 and 4 + 36 + 8 = 48. (`TOKEN_BODY_AUTH_LEN` is 44 because it counts the
-bytes that FOLLOW the magic: 36 B of body + the 8 B tag.)
+bytes that follow the magic: 36 B of body + the 8 B tag.)
 
-Whatever the wire, a DECODED token carries the same 28 B payload: 24 B of
+Whatever the wire, a decoded token carries the same 28 B payload: 24 B of
 app data plus the 4 B frame seal in the tail. The authenticated wire has
 no seal field — it has a keyed tag — so the decoder computes the same
 CRC32 over the same body bytes. The tail is therefore never app data and
 never a zero-filled hole a reader could mistake for data, and the same
-transaction decodes IDENTICALLY on both wires: `payload[..TOKEN_DATA_LEN]` is the
+transaction decodes identically on both wires: `payload[..TOKEN_DATA_LEN]` is the
 only app data on either.
 
 `snubber::auth` holds the primitive: `AuthKey` (128 bits) and SipHash-2-4 under it
 (`sip_hash_2_4`, `SipHasher` for a streamed payload, `ct_eq` for the
-constant-time comparison). The crate never MINTS a key: std has no CSPRNG
+constant-time comparison). The crate never mints a key: std has no CSPRNG
 and a homebrew PRNG is not a key. The app mints one with the OS
 (getrandom, BCryptGenRandom, /dev/urandom) and hands the same 16 bytes to
 both ends. `AuthKey::from_hex` / `write_hex` carry it as 32 hex digits — the
@@ -2042,23 +2311,23 @@ not:
 | Counter | Meaning |
 |---|---|
 | `seal_failures()` | a frame arrived whose tag did not verify (a forgery or a corruption) |
-| `auth_failures()` | a frame arrived on the WRONG wire (a plain frame on a keyed drain, or an authenticated frame on a keyless one) |
+| `auth_failures()` | a frame arrived on the wrong wire (a plain frame on a keyed drain, or an authenticated frame on a keyless one) |
 
-A keyed drain REFUSES a plain CRC frame on purpose: its checksum is
+A keyed drain refuses a plain CRC frame on purpose: its checksum is
 public, so accepting it would hand the attacker back the exact hole the
 key closed.
 
 **Files on disk are the same problem.** A state file (`app.snub`, an
 `SNBK` snapshot, any app-side checkpoint) that only carries a CRC
 can be edited by anyone who can write the file — the CRC is public. MAC it
-with the same primitive and keep the key OUTSIDE the file:
+with the same primitive and keep the key outside the file:
 
 ```rust
 use snubber::AuthKey;
 
 // Read the file, tag it, compare in constant time — the key never sits
 // in the file it protects.
-let key = load_key_from_the_os();          // NOT from the state file
+let key = load_key_from_the_os();          // not from the state file
 let mut hasher = key.hasher();             // a streamed file, no big buffer
 hasher.update(&file_bytes);
 let mut want = [0u8; 8];
@@ -2068,7 +2337,7 @@ if !key.verify(&file_bytes, &want) {
 }
 ```
 
-**What a key does NOT buy.** It does not help against a COMPROMISED
+**What a key does not buy.** It does not help against a compromised
 producer: that producer knows the key and signs its own frames. It does
 not help if the attacker can read the key. It does not replace transport
 separation — a private channel is still the cleanest answer, and the
@@ -2078,26 +2347,26 @@ to stderr) when you can; sign the frames when you cannot.
 
 ### 4.4b A private protocol channel (stdout = frames, stderr = logs)
 
-The trust boundary of the wire is the CHANNEL. If the protocol shares a
+The trust boundary of the wire is the channel. If the protocol shares a
 pipe with log output, then a log line is a frame attempt and a third
 party with access to the pipe is a frame author. The crate cannot create
 OS pipes for the app (`#![forbid(unsafe_code)]`, zero-dep: passing a handle is
-unsafe and platform-specific), so it gives the app the INSTRUMENTS and
+unsafe and platform-specific), so it gives the app the instruments and
 the app owns the wiring.
 
 **The rule, three lines:**
 
-1. the child's STDOUT carries FRAMES and nothing else;
-2. the child's LOGS go to STDERR (`eprintln!`);
-3. the KEY travels in the ENVIRONMENT, never in argv — argv is visible to
+1. the child's stdout carries frames and nothing else;
+2. the child's logs go to stderr (`eprintln!`);
+3. the key travels in the environment, never in argv — argv is visible to
    every process on the machine.
 
 **The instruments:**
 
 | Instrument | What it does |
 |---|---|
-| `snubber::spawn_protocol_child(cmd, key)` | spawns the child with stdout PIPED and returns `(Child, PipeDrain)`; with a key the drain DEMANDS the authenticated wire |
-| `snubber::ProtocolWriter` | the protocol sink: ONE wire per sink, so a plain frame can never land in a keyed channel — `write_token`, `write_digest`, `flush` |
+| `snubber::spawn_protocol_child(cmd, key)` | spawns the child with stdout piped and returns `(Child, PipeDrain)`; with a key the drain demands the authenticated wire |
+| `snubber::ProtocolWriter` | the protocol sink: one wire per sink, so a plain frame can never land in a keyed channel — `write_token`, `write_digest`, `flush` |
 | `ProtocolWriter::stdout()` / `stdout_with_key(key)` | the sink of a supervised child |
 | `snubber::AuthKey::from_env(name)` | the child reads the key from the environment; `None` for a missing or malformed value |
 | `snubber::AuthKey::hex()` | the parent writes the key into the environment (32 hex digits) |
@@ -2111,10 +2380,10 @@ use snubber::{spawn_protocol_child, AuthKey};
 // The key comes from the app's own store (the OS CSPRNG minted it).
 let key = AuthKey::from_env("SNUBBER_KEY").ok_or("no key")?;
 let mut cmd = std::process::Command::new(exe);
-// The key rides in the ENV — never in argv.
+// The key rides in the env — never in argv.
 cmd.env("SNUBBER_KEY", std::str::from_utf8(&key.hex())?);
 
-// ONE call: stdout becomes the protocol pipe, the drain reads it.
+// one call: stdout becomes the protocol pipe, the drain reads it.
 let (mut child, drain) = spawn_protocol_child(&mut cmd, Some(key))?;
 // drain.counters().arms, drain.expired(lease_ms), drain.take_armed_all() ...
 ```
@@ -2125,25 +2394,25 @@ let (mut child, drain) = spawn_protocol_child(&mut cmd, Some(key))?;
 use snubber::{AuthKey, ProcessToken, ProtocolWriter};
 
 let key = AuthKey::from_env("SNUBBER_KEY").ok_or("no key")?;
-eprintln!("[worker] a log line — this belongs on stderr");   // LOGS -> stderr
-let mut protocol = ProtocolWriter::stdout_with_key(key);      // FRAMES -> stdout
+eprintln!("[worker] a log line — this belongs on stderr");   // logs -> stderr
+let mut protocol = ProtocolWriter::stdout_with_key(key);      // frames -> stdout
 protocol.write_token(ProcessToken::simple(task_id, opcode, tag))?;
 protocol.flush()?;
 ```
 
-**The key does not leave the child.** `AuthKey::from_env` READS the
-variable; the variable itself STAYS in the child's environment — and every
+**The key does not leave the child.** `AuthKey::from_env` reads the
+variable; the variable itself stays in the child's environment — and every
 process the child spawns inherits it. A worker that launches an external
 tool (a script, `ffmpeg`, an OS utility) hands that tool the key unless it
 says otherwise:
 
 ```rust
-// The child must NOT leak the key into a third-party process.
+// The child must not leak the key into a third-party process.
 cmd.env_remove("SNUBBER_KEY");   // or .env_clear() for a clean environment
 ```
 
 `env_remove` on the child's own `Command` is the clean way: it changes
-what the CHILD sees, not the process-wide environment (mutating
+what the child sees, not the process-wide environment (mutating
 `std::env` is `unsafe` in Rust 2024 and racy in a threaded worker).
 
 **What the crate guarantees:** its own output never touches stdout. The
@@ -2153,11 +2422,11 @@ the middle of a frame stream would be the very hole the wire closes —
 the oracle `tests/protocol_channel.rs::the_crate_never_writes_to_stdout`
 scans `src/` and fails the suite on the first bare `println!`.
 
-**What it does NOT buy:** separation stops INJECTION; the keyed tag stops
-FORGERY. The channel is private only as far as the OS allows — a
+**What it does not buy:** separation stops injection; the keyed tag stops
+Forgery. The channel is private only as far as the OS allows — a
 compromised child owns the write end, and a third party with access to
 the pipe can still write garbage into it (the scanner drops and counts
-that). Do both: a private channel AND a keyed frame.
+that). Do both: a private channel and a keyed frame.
 
 **Runnable:** `examples/21_private_protocol_channel.rs` — the parent
 spawns the child on a private channel, the child writes a log line and
@@ -2166,7 +2435,7 @@ and takes the rescue:
 
 ```powershell
 cargo run --example 21_private_protocol_channel
-# [PROTOCOL] frames=1 arms=1 rescue=1 task=Some(7) seal_failures=0 auth_failures=0
+# [protocol] frames=1 arms=1 rescue=1 task=Some(7) seal_failures=0 auth_failures=0
 ```
 
 ### Out-of-Process Hard Termination Harness (10,000 OS Kills):
@@ -2178,7 +2447,7 @@ For capacity, scale by lineage rather than by threads: `scripts/stress_multi_lin
 
 `scripts/stress_multi_lineage.py` is the Linux/macOS equivalent (Python 3 standard library only). It sends `SIGKILL` instead of `TerminateProcess` and verifies `(starttime, image basename)` before every kill: `/proc/<pid>/stat` field 22 plus `/proc/<pid>/exe` on Linux, `ps -o lstart=,comm=` on macOS. A recycled pid, a stale pid file or a foreign image therefore cannot redirect a kill, supervisors are excluded from the target set, and failed identity reads are never cached. Per-lane RSS growth is gated on both platforms; handle growth is sampled from `/proc/<pid>/fd` on Linux and from `lsof -nP -p <pid> -F f` on macOS, so the handle gate applies on both runners. `.github/workflows/stress.yml` runs three shapes — 4 x 250 armed-hold (70% ambush gate), 8 x 125 saturation and 4 x 500 free-running — on `ubuntu-latest` for every non-doc push and pull request, and on `macos-latest` (alongside `single-process-harness` and `multi-lineage-windows`) on schedule and manual dispatch, each preceded by the Python compile and unbound-name gates.
 
-Measured storm figures live in [BENCHMARKS.md](BENCHMARKS.md#multi-lineage-termination-storm-out-of-process-rescue): the repository rows are quoted from the storm runs of the commands above — the raw reports are NOT published, the evidence folder is local to the repository owner — and the CI rows from one named workflow run, because a runner's report is not a repository artifact.
+Measured storm figures live in [BENCHMARKS.md](../BENCHMARKS.md#multi-lineage-termination-storm-out-of-process-rescue): the repository rows are quoted from the storm runs of the commands above — the raw reports are not published, the evidence folder is local to the repository owner — and the CI rows from one named workflow run, because a runner's report is not a repository artifact.
 
 ```powershell
 # 10,000-kill Rust integration target:
@@ -2250,7 +2519,7 @@ let digest = StateDigest::new(packed_64_bytes);
 digest.emit_if_supervised(); // no-op when unsupervised
 // …death… supervisor hands it to the replacement process stdin tick 0:
 ```
-Chain closed 100% in-crate (debt 2): the parent side pipes stdin,
+Chain closed 100% in-crate: the parent side pipes stdin,
 writes 68 B (the 64 B digest + a 4 B CRC32 seal — fits any 4 KB kernel
 buffer, never blocks), drops for EOF; the replacement process reads on its
 first line:
@@ -2258,21 +2527,21 @@ first line:
 use snubber::{StateDigest, Supervisor};
 // Parent: caller builds Command (exe+args+env), crate pipes + writes:
 let mut child = Supervisor::spawn_with_digest(cmd, &digest)?;
-// Replacement process, first line of main (ONCE — second call sees EOF):
+// Replacement process, first line of main (once — second call sees EOF):
 if let Some(digest) = snubber::take_stdin_digest() {
     restore_from_bytes(digest.bytes); // 42 is back, state restored
 }
 ```
 
 ### 4.6b Memory euthanasia (`MemoryPolicy`, Phase 3)
-Same external-sample law as §6, supervisor side: the APP's sampler reads the
+Same external-sample law as §6, supervisor side: the app's sampler reads the
 child's RSS, `MemoryPolicy` only does integer compares and names the verdict.
 
 ```rust
 use snubber::{DeathCause, MemoryPolicy, Supervisor};
 
 let policy = MemoryPolicy::new(64 * 1024, 96 * 1024); // soft drain, hard kill
-// Sampler: pid -> resident KiB (the APP's platform call: /proc, Win32, cgroup).
+// Sampler: pid -> resident KiB (the app's platform call: /proc, Win32, cgroup).
 let sample = |pid: u32| read_rss_kb(pid);
 Supervisor::run_supervised_guard_with_memory(
     "--worker", 5_000, policy, sample, on_dead_token,
@@ -2280,12 +2549,12 @@ Supervisor::run_supervised_guard_with_memory(
 ```
 
 * **Soft** — logged once as `[SUPERVISOR:MEMORY_DRAIN]`. Telemetry for the
-  operator, NOT a control message: the pipe is one-way (child → out), so the
+  operator, not a control message: the pipe is one-way (child → out), so the
   supervisor cannot command the drain. The worker is expected to sample its
   own memory (`SnubberNode` soft limit → `EnterError::MemoryPressure`),
   refuse admissions, drain in-flight guards, emit a `StateDigest` (§4.6) and
   exit for a successor generation. The supervisor never kills at soft.
-* **Hard** — `child.kill()` WITHOUT draining; the death is stamped
+* **Hard** — `child.kill()` Without draining; the death is stamped
   `DeathCause::MemoryLimit` (`"process exceeded hard memory limit"`, never
   confused with `HangTimeout`).
 * **`hard < soft`** clamps up to soft, so a drain phase always exists;
@@ -2316,7 +2585,7 @@ let policy = MemoryPolicy::new(64 * 1024, 96 * 1024);
 let mut rotation = Rotation::new(RotationPolicy::new(250, 4)); // 250 ms, 4 max
 let mut clock = GenerationClock::new();
 
-// One sample per tick, fed to BOTH accountants:
+// One sample per tick, fed to both accountants:
 let verdict = policy.note(sample(pid)?);
 if policy.should_kill() { /* hard: kill without draining */ }
 match rotation.observe(verdict, now_ms()) {
@@ -2342,10 +2611,10 @@ match rotation.observe(verdict, now_ms()) {
   death (`rotation.restart()`) never spends the budget.
 * `handoff` consumes the digest (`PipeDrain::take_state`) and bumps the
   generation in one call. No verified digest (killed mid-publish) means
-  `None`: `spawn_successor` then gives the successor a NULL stdin, an
+  `None`: `spawn_successor` then gives the successor a null stdin, an
   immediate EOF, so it starts from its own defaults instead of blocking or
   restoring a hybrid.
-* The crate still owns no process: the loop above is the APP's. The crate
+* The crate still owns no process: the loop above is the app's. The crate
   owns the decision, the lineage bump and the stdin delivery.
 
 ### 4.6c Checkpoint physics: 64 B is a ticket, not storage
@@ -2357,13 +2626,13 @@ CRC32 over all 64 bytes (`StateDigest::crc`), splits them into three
 silently drops any torn or mismatched set. The field layout below is the
 recommended worker-to-successor protocol; the crate does not parse it.
 
-> **Level Budget, Not Time Budget**
+> **Level budget, not time budget**
 > `hard_kb - soft_kb` is not a reserve of seconds. It is the allocator's
 > headroom. A process that normally holds 64 MiB with `hard_kb = 96 MiB`
 > has 32 MiB of one-shot headroom; a single allocation above that is
 > killed on the next sampler tick (10 ms), before it can flush state.
 
-> **The Ticket Law**
+> **The ticket law**
 > `StateDigest` stores nothing. It certifies that a file was already
 > written, synced and sealed by `rename`. A process killed mid-write has
 > no sealed file, so no ticket is emitted, and the successor must roll
@@ -2441,15 +2710,15 @@ takes ~100 ms plus `sync_all`; the level crossing is not a countdown.
 #### Streaming recipe (bounded heap)
 
 ```rust
-const BUF: usize = 64 * 1024;
+const buf: usize = 64 * 1024;
 
 fn write_checkpoint(path: &Path, state: &[u8]) -> std::io::Result<u32> {
     let tmp = path.with_extension("tmp");
     use std::io::Write;
     let mut file = std::fs::File::create(&tmp)?;
-    let mut buf = [0u8; BUF]; // stack, reused for every chunk
+    let mut buf = [0u8; buf]; // stack, reused for every chunk
     let mut crc = 0u32;
-    for chunk in state.chunks(BUF) {
+    for chunk in state.chunks(buf) {
         buf[..chunk.len()].copy_from_slice(chunk);
         crc = crc32(crc, &buf[..chunk.len()]);
         file.write_all(&buf[..chunk.len()])?;
@@ -2516,13 +2785,13 @@ process chains.
 
 ### 4.6d Worker pool (`WorkerPool`): N lineages, one pipe per worker
 
-One `Supervisor` is one lineage. Its `PipeDrain` keeps ONE armed table —
+One `Supervisor` is one lineage. Its `PipeDrain` keeps one armed table —
 each entry settled only by the `OP_COMMIT` whose `task` names it, so a
-foreign commit cannot turn an ambush into an escape — and ONE `OP_STATE`
+foreign commit cannot turn an ambush into an escape — and one `OP_STATE`
 scratch slot, and `take_armed()` returns a token without a lineage id — two
 workers behind one supervisor would merge rescue accounting, and one silent
 child would stall every waiter behind `child.wait()`. The pool keeps the
-wire format and the drain semantics intact and scales the COUNT:
+wire format and the drain semantics intact and scales the count:
 
 | Part | Single lineage | Pool |
 |---|---|---|
@@ -2553,7 +2822,7 @@ match reap.decision {
 ```
 
 `note_death` waits up to `eof_grace_ms` (default 250 ms) for EOF and then
-classifies from THAT lane's drain only: **ambush** (un-settled arm, token
+classifies from that lane's drain only: **ambush** (un-settled arm, token
 returned for the app's rollback), **escape** (commit seen), **stillborn**
 (neither). A pipe that never reaches EOF inside the grace window is a
 fourth honest bucket — `ReapClass::Deadlocked`, no token claimed — and
@@ -2563,23 +2832,23 @@ holds per lane and in the totals:
 
 App ownership is unchanged: the app spawns, kills, sleeps and owns pid
 files; the crate owns the classification, the per-lane restart math and
-the aggregated `PoolReport` (ASCII card + totals). Task ids can be
+the aggregated `PoolReport` (ascii card + totals). Task ids can be
 namespaced (`task = lane << 48 | local`) so a rescued token names its
 lineage: `namespace_task`, `task_lane`, `task_local`, `MAX_LANES = 2^16`.
 
-**A lane executes only the tokens it NAMES.** The namespace is not
+**A lane executes only the tokens it names.** The namespace is not
 decoration — it is the authorization. A child that emits a token for
 another lineage's resource (a broken child, a hijacked child, a
 misconfigured app) must not make this supervisor release hardware it does
-not own: such a token is REFUSED, counted (`lane.foreign_tokens()`) and
+not own: such a token is refused, counted (`lane.foreign_tokens()`) and
 kept (`lane.take_refused_tokens()`), and the reap stays an
 `Ambush` because the hardware is still held. The rule is strict: the
 claim must equal the lane index, so a legacy un-namespaced id (which
-claims lane 0) belongs to lane 0 — a multi-lane app MUST namespace its
+claims lane 0) belongs to lane 0 — a multi-lane app must namespace its
 ids, and a lane that refuses a token says so instead of executing it.
 
 **And only the opcodes the lane was told about.** The namespace says
-WHOSE hardware; the opcode says WHAT the parent would do with it. Give
+Whose hardware; the opcode says what the parent would do with it. Give
 the lane its vocabulary with `lane.allow_rollback_opcodes(Some(&[OP_HARDWARE_RELEASE]))`
 before the child is attached: an armed token whose opcode is outside that
 list is refused, counted (`lane.unauthorized_opcodes()`) and kept — the
@@ -2599,9 +2868,9 @@ locks only its own state, so per-reap figures scale with lanes, not with
 the pool (per-operation numbers: [BENCHMARKS.md](../BENCHMARKS.md)).
 The three pool storms run in the release profile
 (`cargo test --release --test supervisor_pool_stress -- --ignored`, plus
-`_mixed` and `_lease`); their raw reports are NOT published — the evidence
+`_mixed` and `_lease`); their raw reports are not published — the evidence
 folder is local to the repository owner — so the figures live in
-BENCHMARKS.md: 4 lanes × 8 armed
+Benchmarks.md: 4 lanes × 8 armed
 kills reap 32/32 into the ambush bucket with `[9, 9, 9, 9]` generations;
 the mixed storm produces an equal four-way split (A/E/S/D = 8/8/8/8, 8
 rescued) with `deadlock=true` — the orphan mode keeps its pipe open past
@@ -2697,7 +2966,7 @@ let verdict = sentinel.observe(drain.sentinel_sample());
 ```
 
 Waiting is not optional: a bare `take_armed()` races the reader thread and
-reports CLEAN while the child's last frame is still in flight — the
+reports clean while the child's last frame is still in flight — the
 hardware stays armed after the crash. `tests/sentinel_pipe.rs` fails that
 injection.
 
@@ -2762,7 +3031,7 @@ let (_event, profile, verdict) = guard.commit_enveloped(payload_bytes);
 * `pad_to_floor(wall_us)` / `pad_payload_to_floor(bytes)` raise a value to
   the declared floor and leave anything above it untouched. It exists for the
   caller that must not finish faster than its floor — a pacer, a coalescing
-  window — which pads its own WAIT with the result. Padding the reported
+  window — which pads its own wait with the result. Padding the reported
   duration of work that did not happen is the very signal the floor is there
   to catch, so pad the wait, never the story; the ceiling is unaffected and
   an overrun still reads `Over`.
@@ -2814,15 +3083,15 @@ to see operational backpressure **before** it becomes an unrecoverable failure.
 
 Two rules the table alone does not say:
 
-* **A SETTLED failure feeds the streak; a REFUSAL never does.** The streak is
+* **A settled failure feeds the streak; a refusal never does.** The streak is
   fed by a guard that ended badly (a panic, a watchdog timeout, an implicit
-  drop). An admission that was REFUSED — `BulkheadFull`, `QueueFull`,
+  drop). An admission that was refused — `BulkheadFull`, `QueueFull`,
   `RateLimited`, `MemoryPressure`, `QueueTtlExpired` — never touches it and
   never trips the breaker. Backpressure sheds load; it does not isolate the
   node.
-* **The one hybrid is the QUEUE TTL expiry.** `task_ttl` books a
+* **The one hybrid is the queue TTL expiry.** `task_ttl` books a
   `FaultKind::Timeout` record — the `watchdog_timeouts_total` metric — so a
-  node whose ASYNC QUEUE was merely slow reads `CRIT` on the card and trips
+  node whose async queue was merely slow reads `CRIT` on the card and trips
   the `Catastrophic` anomaly scan. Nothing was armed, nothing was rolled
   back, and the refusal is not a settled failure: the streak stays clean and
   the breaker stays closed. Read the card's `timeouts=` line as "watchdog +
@@ -2854,8 +3123,8 @@ use snubber::{AnomalyPolicy, print_health};
 let snap = node.snapshot_v1(); // cold 512 B snapshot, cached
 let policy = AnomalyPolicy::default(); // 15% bottleneck / 30% flood / min 100
 print_health("worker", &snap, &policy);
-// [PROTECTION PULSE] node="worker"
-// CRITICAL: 0 breaches
+// [protection pulse] node="worker"
+// critical: 0 breaches
 //   bulk_path  | calls: 124000 | shed_bulk: 0 (0%)   | OK
 //   spam_path  | calls: 124000 | shed_rate: 142 (0%) | OK
 //   stale_path | calls: 124000 | shed_stale: 0       | OK
@@ -2897,8 +3166,8 @@ let mut text = String::new();
 diff.write_summary(&mut text)?;
 // diff: admitted +120 committed +118 aborted +2 dropped +0
 //       bulkhead +3 evicted +0 preempted +0 rate +0 stale +0
-//       breaker CLOSED->CLOSED trips +0 timeouts +0 pulse +0 lag +0ms
-//       memory 4096->6144kb peak +8192kb reject +0 pressure ok->PRESSURE queue 0->2
+//       breaker closed->closed trips +0 timeouts +0 pulse +0 lag +0ms
+//       memory 4096->6144kb peak +8192kb reject +0 pressure ok->pressure queue 0->2
 ```
 
 `SnapshotDiff::catastrophic_faults()` gives the panic + timeout +
@@ -2907,15 +3176,15 @@ transition inside the window; memory/queue gauges are reported as
 `from/to` pairs (`memory_peak_kb` and `memory_rejections` are monotonic,
 so they are deltas). Pure `Copy` math — no wire change.
 
-### Triage card: one ASCII verdict per node
+### Triage card: one ascii verdict per node
 
 ```rust
 use snubber::write_triage;
 
 let mut card = String::new();
 write_triage(&mut card, &snubber::NodeLabel::new("worker"), &snap)?;
-// [PROTECTION TRIAGE] node="worker" verdict=OK
-//   breaker  CLOSED
+// [protection triage] node="worker" verdict=OK
+//   breaker  closed
 //   admits   124000 (committed 123858 / 99%)
 //   faults   drops=0 panics=0 timeouts=0 died=0
 //   shed     bulk=0 evict=0 rate=142 stale=0 preempt=0
@@ -3008,7 +3277,7 @@ for entry in tape.iter() {                   // oldest → newest
   `FlightSlot` and belong to the `std` recorder. `code` is your vocabulary
   (a `FaultKind::index()`, a transition number, an `OP_*` byte); the crate
   never interprets it.
-* **A full tape overwrites its oldest cell**, so it always holds the LAST
+* **A full tape overwrites its oldest cell**, so it always holds the last
   `N` events in order. `N = 0` records nothing instead of panicking — a tape
   sized from a config value must survive a zero.
 * `last_with_code(code)` walks newest first, which is the question an error
@@ -3046,7 +3315,7 @@ for entry in tape.iter() {                   // oldest → newest
 `.friction_fn(f)` accepts any `Fn(u32, u32) -> u64 + Send + Sync +
 'static` — a plain `fn` still compiles unchanged, a capturing closure now
 compiles too. The handler is stored behind `Arc<dyn Fn>` and invoked
-OUTSIDE the node lock (the lock is dropped before the call, so a handler
+outside the node lock (the lock is dropped before the call, so a handler
 may re-enter the node). `.friction_fn_ptr(f)` is the explicit
 fn-pointer wrapper kept for code that names `FrictionFn` in signatures.
 
@@ -3115,10 +3384,10 @@ let c = SnubberNode::builder(NodeName::owned("worker-3".to_string())).build();
 `node.name()` returns `NodeName` (clone: a fat-pointer copy for
 `Static`, one `Arc` increment for `Owned`). `FaultRecord::node` carries
 the same label. The `Copy` telemetry frames (`SnapshotV1`, `MetricSample`,
-`Anomaly`) carry a `NodeLabel` — 32 bytes with the NAME INLINE: a
+`Anomaly`) carry a `NodeLabel` — 32 bytes with the name inline: a
 23-byte prefix you can read (`"shard-07"`) plus the FNV-1a hash of the
 full name, so two names that share a prefix never collide. The old
-`<owned>` marker is GONE: a runtime-named node is visible in the anomaly
+`<owned>` marker is gone: a runtime-named node is visible in the anomaly
 rows, in the metric export and in the post-mortem dump.
 
 ### Mapped invariant gate
@@ -3165,17 +3434,17 @@ seal (`TOKEN_CRC_OFFSET`) — in a 40 B body (`TOKEN_PAYLOAD_LEN` /
 250 ms default pool EOF grace (`DEFAULT_EOF_GRACE_MS`). Changing any of
 them is a wire-format version bump, not a patch.
 
-#### The 512 B frame is FULL, and FULL is not the same as FIXED
+#### The 512 B frame is full, and full is not the same as fixed
 
 `SNAPSHOT_LEN = 512` is not a rounded number: all 508 payload bytes are used
 (the flight tape 330..476, the node label 476..508, the CRC32 seal 508..512),
 and the crate compile-asserts the layout. A new field in the cold frame is
-therefore a VERSION BUMP, not a patch -- and the bump has three consequences
+therefore a version bump, not a patch -- and the bump has three consequences
 an app must plan for:
 
 - **The size is in the type.** `encode()` returns `[u8; SNAPSHOT_LEN]` and
   `decode()` takes `&[u8; SNAPSHOT_LEN]`. A frame persisted under the old size
-  does not fit the new decoder: the failure lands on the APP side
+  does not fit the new decoder: the failure lands on the app side
   (`try_into()` -> "short frame"), not in the crate.
 - **The version moves with it.** `SNAPSHOT_VERSION` 8 -> 9 makes every older
   frame decode as `BadVersion` -- the crate refuses to half-parse. A file
@@ -3184,19 +3453,19 @@ an app must plan for:
   seal is ~97 % of the encode cost (the bitwise `crc32_ieee`, roughly two
   nanoseconds per byte), and growing the frame from 512 B to 544 B (four live
   delivery counters inserted before the node label) cost +5.2 % on encode and
-  +7.1 % on decode. The frame is cheap; the FILE FORMAT is the expensive part.
+  +7.1 % on decode. The frame is cheap; the file format is the expensive part.
 
-**The reaper's counters split by KIND, and only one kind is a gauge.**
-`pending_teardowns()` and `in_flight()` are GAUGES -- they rise and fall, so
+**The reaper's counters split by kind, and only one kind is a gauge.**
+`pending_teardowns()` and `in_flight()` are gauges -- they rise and fall, so
 a frame catches them only in the instant it was taken; the node-level scan
 (`find_anomalies_for_node`) and the card (`write_triage_node`) read the live
 values, and that is where they belong. `uncompensated_deliveries()` and
-`unfinished_teardowns()` are MONOTONIC FAILURE COUNTERS, exactly like
-`total_aborted` or `memory_rejections`, which DO ride in the frame: a broken
-compensation has to be visible in the DISK snapshot, because after the
+`unfinished_teardowns()` are monotonic failure counters, exactly like
+`total_aborted` or `memory_rejections`, which do ride in the frame: a broken
+compensation has to be visible in the disk snapshot, because after the
 process dies the cold scan has no live node left to read. They stay out of
-the CURRENT frame version only because that format is frozen -- a version
-bump, not a principle -- and they are the FIRST candidates for the NEXT
+the current frame version only because that format is frozen -- a version
+bump, not a principle -- and they are the first candidates for the next
 frame version.
 
 ## Multiplatform POSIX / Linux & Embedded Integration
@@ -3242,66 +3511,62 @@ impl snubber::OrphanGuard for LinuxPdeathsigGuard {
 |---|---|---|
 | **Windows** | `GetThreadTimes` | Returns `(KernelTime + UserTime) / 10_000` (ms). |
 | **Linux (glibc / musl)** | `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` | Returns `ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000`. |
-| **ARM Cortex-M (no_std)** | `DWT->CYCCNT` | Read cycle counter directly: `DWT::cycle_count() / (CPU_FREQ_HZ / 1000)`. |
+| **arm Cortex-M (no_std)** | `DWT->CYCCNT` | Read cycle counter directly: `DWT::cycle_count() / (CPU_FREQ_HZ / 1000)`. |
 
 ---
 
 ## API & Cost Quick Reference
 
-Measured latencies live in [BENCHMARKS.md](../BENCHMARKS.md) — the single
-numeric home. Its figures are re-checked against the owner's local
-Criterion snapshot by
-`tests/doc_sync.rs::test_bench_numbers_match_evidence_artifact`, which
-skips loudly where that snapshot is absent: the evidence is local to the
-repository owner, so a reader sees the numbers, not the raw runs. This
-table is the signature, layer and footprint dictionary and quotes none
-of them. Sub-2 ns deltas are run-to-run noise everywhere in the bench
-suite. The `Layer` column is the chapter number of this guide plus
-what the row requires: `core` (no `std`), `alloc`, `std`, `cold`
-(diagnostics cold path), `contended` (saturated bench lane). A row must
-never disagree with the chapter map above.
+The signature, the layer and the structural cost of every operation — an
+index, not a second copy of the numbers. Measured latencies live in
+[BENCHMARKS.md](../BENCHMARKS.md), and this table quotes none of them.
+
+The `Layer` column is the chapter number of this guide plus what the row
+needs: `core` (no `std`), `alloc`, `std`, `cold` (the diagnostics cold
+path), `contended` (a saturated bench lane). A row never disagrees with
+the chapter map above.
 
 | Operation | Layer | Cost / Footprint | When to Use |
 |---|---|---|---|
 | `snub_check!(cond, reason)` | 1 / core | single branch | Universal invariant check, returns `Err` |
 | `SnubberGuard::new` | 1 / core | stack move + owned-field drop | Single function synchronous rollback |
 | `EpochGate::observe` | 1 / core | 2-D generation + monotonic epoch filter | Monotonic ordering & reboot re-handshake |
-| `classify_stall(wall, cpu, wb, cb)` / `classify_stall_ceiling(.., ceiling)` | 1.5 / core | const math, no clock reads | SPIN vs SLEEP vs DEADLOCK verdict from one sample pair (+ silence ceiling) |
+| `classify_stall(wall, cpu, wb, cb)` / `classify_stall_ceiling(.., ceiling)` | 1.5 / core | const math, no clock reads | spin vs sleep vs deadlock verdict from one sample pair (+ silence ceiling) |
 | `WorkerPulse::kick` + `PulseWatch::observe` | 1.5 / core | 8 B, 1 atomic store | Heartbeat: missed pulse = de-energize past thread, never kill it |
-| `SystemClock` (`MonotonicMs`) | 1.5 / `std` | 1 `Instant` read | Boot-relative monotonic ms; NTP/DST edits never move deadlines |
-| `node.cpu_budget_ms(n)` + `node.stall_ceiling_ms(n)` + `guard.with_cpu_sampler(f)` | 1.5 / std | 1 fn call at arming | CPU-spin budget + silence ceiling; `check_timeout` settles spin/deadlock distinctly |
-| `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B inside the 336 B guard (the `Arc<dyn Fn>` fat pointer); caller's `Arc` is the only allocation | Same verdicts for per-thread state (thread handle, worker counter); wins over the plain `fn` when both are attached |
+| `SystemClock` (`MonotonicMs`) | 1.5 / `std` | 1 `Instant` read | Boot-relative monotonic ms |
+| `node.cpu_budget_ms(n)` + `node.stall_ceiling_ms(n)` + `guard.with_cpu_sampler(f)` | 1.5 / std | 1 fn call at arming | CPU-spin budget + silence ceiling |
+| `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B inside the 336 B guard (the `Arc<dyn Fn>` fat pointer) | Same verdicts for per-thread state (thread handle, worker counter) |
 | `guard.stall_kind()` | 1.5 / std | 1 clock + 1 sample | Non-destructive hang verdict (no settle) |
 | `guard.check_timeout()` | 1.5 / std | 1 clock + 1 sample | Cooperative watchdog: `WithinBudget` / `TimedOut` / `SpinDetected` / `DeadlockSuspected` |
-| `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the OLDEST live rollback body, past the node's own `rollback_budget_ms`, with THAT body's `epoch`/`task_id`; books nothing |
-| `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | kept for callers that outrank the builder; cannot manufacture age |
-| `snubber::watchdog::poll_rollback_all_node(&node)` | 1 / std | 1 pass over the live-body registry; allocates only when a body is over the budget | Every verdict: EVERY live body past the node's own `rollback_budget_ms`, oldest first, each naming its own body; books nothing |
-| `snubber::watchdog::poll_rollback_all(&node, budget_ms)` | 1 / std | same read, caller's threshold | The list form of `poll_rollback`; empty exactly when the single verdict is `None` |
+| `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the oldest live rollback body, past the node's own `rollback_budget_ms`, with that body's `epoch`/`task_id` |
+| `snubber::watchdog::poll_rollback(&node, budget_ms)` | 1 / std | same read, caller's threshold | kept for callers that outrank the builder |
+| `snubber::watchdog::poll_rollback_all_node(&node)` | 1 / std | 1 pass over the live-body registry | Every verdict: every live body past the node's own `rollback_budget_ms`, oldest first, each naming its own body |
+| `snubber::watchdog::poll_rollback_all(&node, budget_ms)` | 1 / std | same read, caller's threshold | The list form of `poll_rollback` |
 | `node.rollback_budget_ms()` | 1 / std | 1 field read | The armed budget, so the watcher and the builder cannot disagree |
-| `node.rollback_phase()` | 1 / std | 1 pass over the live-body registry (relaxed loads, +1 clock read only while a body is armed), no lock/alloc | Live rollback view, PER BODY: `active`, `epoch`, `task_id`, `elapsed_ms`, `budget_ms`, `max_ms`, `stalls`, `reentries`, `untracked` |
-| `node.rollback_bodies()` | 1 / std | 1 pass over the live-body registry; allocates only while a body runs | Every LIVE body, oldest first, each with its own `epoch`/`task_id`/`elapsed_ms` |
-| `node.builder(..).rollback_budget_ms(n)` | 1 / std | per body: 1 `active` add + 1 `active` sub + 1 slot claim (strong CAS) + 1 slot release; 2 clock reads when `n > 0` (start stamp + own billing) | Arms the rollback clock; off by default, so `abort`/drop stays clock-free |
-| `RollbackReentrancy::{Allow, Refuse}` + `.rollback_reentrancy(..)` | 1 / std | 1 relaxed load per admission; TLS marker read only while a body is active | Policy for an admission attempted from this node's own rollback thread: `Refuse` returns `EnterError::RollbackReentrant` before any lock |
-| `IsrBridge::try_push/pop` + `trip/take_trips` + `IsrSignal` | 1.5 / core | 80 B, ~2 bus cycles | ISR signal into main loop; trip latch bypasses a full ring; no mutex/alloc/`unsafe` (M0-safe byte atomics); `head`/`tail` separated by 64 B cells, no `align(64)` pads |
+| `node.rollback_phase()` | 1 / std | 1 pass over the live-body registry (relaxed loads, +1 clock read only while a body is armed), no lock/alloc | Live rollback view, per body: `active`, `epoch`, `task_id`, `elapsed_ms`, `budget_ms`, `max_ms`, `stalls`, `reentries`, `untracked` |
+| `node.rollback_bodies()` | 1 / std | 1 pass over the live-body registry | Every live body, oldest first, each with its own `epoch`/`task_id`/`elapsed_ms` |
+| `node.builder(..).rollback_budget_ms(n)` | 1 / std | per body: 1 `active` add + 1 `active` sub + 1 slot claim (strong CAS) + 1 slot release | Arms the rollback clock |
+| `RollbackReentrancy::{Allow, Refuse}` + `.rollback_reentrancy(..)` | 1 / std | 1 relaxed load per admission | Policy for an admission attempted from this node's own rollback thread: `Refuse` returns `EnterError::RollbackReentrant` before any lock |
+| `IsrBridge::try_push/pop` + `trip/take_trips` + `IsrSignal` | 1.5 / core | 80 B, ~2 bus cycles | ISR signal into main loop |
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
 | `IdlePark::park` (`SpinPark`/firmware `wfi`/`wfe`) | 1.5 / core | structural: 0% CPU by design | 0%-CPU park: `Condvar` on `std`, `wfi`/`wfe` impl on firmware (`wfe` needs `SEVONPEND=1` at boot) |
 | `WdtSink::feed` / `NoWdt` | 1.5 / core | structural: no-op on std | Stroke HW WDT on firmware (same `kick()` feeds it) |
 | `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (the pulse fields) + `AnomalyKind::PulseStall` |
-| `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard); admissions refuse lock-free above soft |
-| `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware; `hard < soft` clamps up |
-| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window; `Advisory { projected_growth_kb }` names a steep partial window without latching; `Warming` / `Stable` / `Sawtooth` name the rest |
-| `HandleWatch<N>::sample(probe)` / `note(count)` | 4 / core | the ring plus two `u64`s, no clock, no allocation | Handle/fd/socket leak by derivative; the same `Advisory` slope never reads as `is_leaking()`; an unreadable probe returns `None` and records **no** sample (a `0` would be a false dip that disarms the detector) |
-| `MemoryPolicy::new(soft, hard)` + `note(used)` | 4 / std | pure integer compares | Supervisor verdict: soft drains, hard kills; `death_cause()` names `MemoryLimit` |
-| `Supervisor::run_supervised_guard_with_memory(..)` | 4 / std | 1 sampler call / 10 ms tick | Lease + RSS watchdog; soft logs `MEMORY_DRAIN`, hard `kill()` without draining |
-| `Rotation::new(policy)` + `observe(verdict, now)` | 4 / std | pure integer compares, caller clock | Preventive rotation: a soft window of `grace_ms`, then bounded generation retirements; `Hard` stays the kill path |
-| `Rotation::handoff(&drain, &mut clock)` / `Supervisor::spawn_successor` | 4 / std | one 64 B digest copy + one spawn | Retire gen N: last verified digest + `generation + 1`; no digest → NULL stdin (immediate EOF), never a hybrid |
-| `node.transition(&mut s, next, rb, work)` | 2 / std | one enum write; zero flag drift | ONE enum state machine, no flag drift |
+| `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard) |
+| `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware |
+| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window |
+| `HandleWatch<N>::sample(probe)` / `note(count)` | 4 / core | the ring plus two `u64`s, no clock, no allocation | Handle/fd/socket leak by derivative |
+| `MemoryPolicy::new(soft, hard)` + `note(used)` | 4 / std | pure integer compares | Supervisor verdict: soft drains, hard kills |
+| `Supervisor::run_supervised_guard_with_memory(..)` | 4 / std | 1 sampler call / 10 ms tick | Lease + RSS watchdog |
+| `Rotation::new(policy)` + `observe(verdict, now)` | 4 / std | pure integer compares, caller clock | Preventive rotation: a soft window of `grace_ms`, then bounded generation retirements |
+| `Rotation::handoff(&drain, &mut clock)` / `Supervisor::spawn_successor` | 4 / std | one 64 B digest copy + one spawn | Retire gen N: last verified digest + `generation + 1` |
+| `node.transition(&mut s, next, rb, work)` | 2 / std | one enum write | one enum state machine, no flag drift |
 | `node.transition_checked(s, rb, work)` + `LegalMove` | 2 / std | compile-time only (E0277) | Closed graphs: illegal edges rejected at compile (E0277) |
 | `node.enter_with_priority(prio)` | 2 / std | same band as plain enter | Critical over Background yields cooperatively |
 | `Protected::new(res, guard)` + `commit()` | 1 / core | 0 ns (generics) | Resource burns with guard unless committed |
 | `node.scoped_sealed(rb, work)` + `ScopeToken` | 2 / std | same as `scoped` | `!Send` seal: thread-leak fails at compile |
-| `StaticNode::<I, Q>::build(name)` | 2 / std | same as builder | Capacities validated FIRST in `build()` |
-| `gateway::<T>(cap)` + `host.recv()` | 2 / std | send+receive roundtrip (a bare `try_send` is cheaper — the roundtrip is what the bench row measures) | Multiple senders, one receiver channel; HWM/LWM throttle paces at 75%/50% with integer `retry_after_ms`, `send_critical` bypasses |
+| `StaticNode::<I, Q>::build(name)` | 2 / std | same as builder | Capacities validated first in `build()` |
+| `gateway::<T>(cap)` + `host.recv()` | 2 / std | send+receive roundtrip (a bare `try_send` is cheaper — the roundtrip is what the bench row measures) | Multiple senders, one receiver channel |
 | `RestartTracker::note_death(code, now)` | 4 / std | pure math | Process respawn backoff tracker, caller sleeps |
 | `StateDigest` + `take_state()` | 4 / core | 64 B, copy | Hot handoff: memory survives death |
 | `NoOrphanGuard` / `OrphanGuard` | 4 / std | trait only | Parent death = child processes reaped (app impl) |
@@ -3309,75 +3574,74 @@ never disagree with the chapter map above.
 | `node.admit_slot()` + `SlotPermit` | 2 / std | one compare-exchange: no mutex, no allocation | The HTTP perimeter: one slot per request, four exits (`commit` / `fail` / `cancel` / the declared bare Drop) |
 | `node.admit_slot_async()` | 3 / std | one waker parked, 0 % CPU while queued | The same ticket in an async handler: it waits in the node queue when the bulkhead is full |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | 2 / std | 1 `Box` at arm + 1 clock read/stage | Stage wall/CPU breakdown (opt-in; default path untouched) |
-| `enter_async_auto_profiled` | 3 / std | 1 `Box` + 2 clock reads | Profiled async admission; arms on the admitting poll |
+| `enter_async_auto_profiled` | 3 / std | 1 `Box` + 2 clock reads | Profiled async admission |
 | `guard.profile_snapshot()` | 2 / std | 1 wall + 1 CPU read | Mid-flight profile without settling |
 | `ConflateSender::pair()` + `publish` / `take_latest` | 4 / std | queue 0 or 1, replacement counted | Latest-value channel (queue 0 or 1), coalescing counted, no `Clone` bound on payload |
-| `ExecutionEnvelope::new(..)` + `execution_envelope(env)` + `commit_enveloped(bytes)` | 4 / std | 16 B `Copy` header; settle judged at commit | Corridor catches too slow/too big and too fast/too small; underflow/overflow in own stats columns, breaker untouched |
-| `ExecutionEnvelope::pad_to_floor(us)` / `pad_payload_to_floor(bytes)` | 4 / core | one compare per call, `const` | Raise a value to the declared floor, never shorten one; for padding a WAIT (pacer, coalescing window), never the reported duration; the ceiling is untouched |
+| `ExecutionEnvelope::new(..)` + `execution_envelope(env)` + `commit_enveloped(bytes)` | 4 / std | 16 B `Copy` header | Corridor catches too slow/too big and too fast/too small |
+| `ExecutionEnvelope::pad_to_floor(us)` / `pad_payload_to_floor(bytes)` | 4 / core | one compare per call, `const` | Raise a value to the declared floor, never shorten one |
 | `ExecutionEnvelope::{off, is_off, is_inside, has_underflow, has_overflow, time_verdict, payload_verdict}` | 4 / std | `const fn` header math on one `Copy` value | Inspect a corridor without admitting: `off()`/`is_off()` disable it, `is_inside()` answers the four-bound question, `time_verdict(wall_us)` / `payload_verdict(bytes)` classify one measurement into `TimeVerdict` / `PayloadVerdict` |
-| `ProfileHarness` + `HarnessReport` / `run_boundary_harness` | 4 / std | one `Vec` of samples + sort | Deterministic PRNG, min/median/max/jitter/burst matrix, `report.envelope(headroom)`; accessors: `HarnessReport::mean_us()`, `ProfileHarness::{samples, burst_len}`; `FastPrng` is the xorshift32 payload generator behind `run` |
+| `ProfileHarness` + `HarnessReport` / `run_boundary_harness` | 4 / std | one `Vec` of samples + sort | Deterministic PRNG, min/median/max/jitter/burst matrix, `report.envelope(headroom)` |
 | `snapshot.diff(&later)` + `write_summary` | 5 / cold | pure `Copy` math | Counter deltas + memory/queue window (`SnapshotDiff`) |
-| `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ASCII verdict card per node |
+| `write_triage(&mut out, &snubber::NodeLabel::new(node), &snap)` | 5 / cold | `fmt::Write`, no alloc | One ascii verdict card per node |
 | `node_passthrough_enter` | 2 / std canary | lock-free count + unstamped dummy guard | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough_scoped` | 2 / std canary | same transit as passthrough enter | Same transit through `scoped()` — work runs, books stay clean |
-| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | Lock-free admission AND lock-free success settle on the packed atomic word: the claim is ONE compare-exchange and the mutex is never taken on the way in or out. What the contended row still pays is the shared ceiling and the settle's occasional hand-off to a parked waiter — shard the node (see "One node, ONE lock for the books") |
+| `contended_node_enter_threads_6` (6 threads, shared `enter_auto` admit counter) | 2 / std contended | 6-thread saturation | Lock-free admission and lock-free success settle on the packed atomic word: the claim is one compare-exchange and the mutex is never taken on the way in or out |
 | `contended_node_scoped_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | Full transactional cycle under contention (entry + work + auto-commit) |
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |
-| `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency; the freed slot is a RESERVATION that moves with the woken waiter, so the queue is FIFO-fair and a queued task is never refused after it was woken |
-| `node.in_flight()` | 2 / std | one atomic load | The live occupancy: armed guards plus outstanding reservations, read LOCK-FREE (no ledger lock) — the depth gauge beside `node.lane_in_flight()` |
-| `guard.commit()` (the success settle) | 2 / std | 3 atomic RMWs, no mutex | The slot, the `committed` column and the failure streak settle in the ONE atomic book. The mutex is reached only to hand a freed slot to a parked waiter, or when the node has an armed windowed-batch breaker |
-| `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The SYNC backpressure GAUGE, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs); `0` disables the gauge. The async waiter queue has its own ceiling (`queue_capacity`), so the two never share a number by accident |
+| `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency |
+| `node.in_flight()` | 2 / std | one atomic load | The live occupancy: armed guards plus outstanding reservations, read lock-free (no ledger lock) — the depth gauge beside `node.lane_in_flight()` |
+| `guard.commit()` (the success settle) | 2 / std | 3 atomic RMWs, no mutex | The slot, the `committed` column and the failure streak settle in the one atomic book |
+| `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The sync backpressure gauge, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs) |
 | `guard.settle_async(fut)` | 3 / std | zero lock during await | Commit across `.await` points |
 | `TaskConduit` / `TaskHandle` | 2 / std | lock-free atomics | 2-way live steering, pause/resume waker, drafts |
 | `PipeDrain` + `ProcessToken` | 4 / std | 44-byte stream | Hardware rollback across process death (`kill -9`) |
-| `AuthKey` / `sip_hash_2_4` / `SipHasher` / `ct_eq` | 4 / core | 16 B key + 8 B tag, no allocation | Keyed authentication for a channel that is NOT private: SipHash-2-4 under a 128-bit key the APP mints with the OS CSPRNG (the crate never mints one); `ct_eq` compares tags in constant time; `from_hex` / `write_hex` carry the key as 32 hex digits |
-| `PipeDrain::manual_with_key` / `spawn_with_key` / `drain_sync_with_key` | 4 / std | one key per drain | The AUTHENTICATED wire (`SNUK`, 48 B): a frame is a token only if its keyed tag verifies. A plain CRC frame on a keyed drain is REFUSED (`auth_failures()`) — its checksum is public — and an authenticated frame on a keyless drain is refused too (`seal_failures()` counts a tag that did not verify) |
-| `ProcessToken::to_bytes_authenticated` / `write_to_authenticated` | 4 / core / std | 48-byte frame, 8 B tag | Sign a frame instead of writing the plain one; the tag covers task + opcode + payload data, the comparison is constant time, and the same primitive MACs a state file on disk |
-| `PipeDrain::replayed_arms()` / `take_replayed_tokens()` / `set_replay_policy()` / `RescuedToken::replayed` | 4 / std | one drain lock each | The REPLAY FACT: an arm naming an ALREADY SETTLED task id (the last `SETTLED_RING_MAX` = 64 settlements) is counted, kept for forensics and marked on the rescued token. `ReplayPolicy::Arm` (the default) keeps the rescue and marks it; `ReplayPolicy::Refuse` schedules NO rescue for it — opt-in, and scoped to the WINDOW: it refuses a re-arm whose id is still among the last 64 settlements of this drain, and nothing older (an id that fell out of the window is not seen at all) |
+| `AuthKey` / `sip_hash_2_4` / `SipHasher` / `ct_eq` | 4 / core | 16 B key + 8 B tag, no allocation | Keyed authentication for a channel that is not private: SipHash-2-4 under a 128-bit key the app mints with the OS CSPRNG (the crate never mints one) |
+| `PipeDrain::manual_with_key` / `spawn_with_key` / `drain_sync_with_key` | 4 / std | one key per drain | The authenticated wire (`SNUK`, 48 B): a frame is a token only if its keyed tag verifies |
+| `ProcessToken::to_bytes_authenticated` / `write_to_authenticated` | 4 / core / std | 48-byte frame, 8 B tag | Sign a frame instead of writing the plain one |
+| `PipeDrain::replayed_arms()` / `take_replayed_tokens()` / `set_replay_policy()` / `RescuedToken::replayed` | 4 / std | one drain lock each | The replay fact: an arm naming an already settled task id (the last `SETTLED_RING_MAX` = 64 settlements) is counted, kept for forensics and marked on the rescued token |
 | `PoolLane::replayed_tokens()` / `take_replayed_tokens()` / `set_replay_policy()` | 4 / std | one lane lock each | The same replay fact, seen from the lane: how many arms named an already settled id, what the channel tried to re-arm, and the policy this lane's drain enforces |
-| `PoolLane::take_refused_tokens` / `foreign_tokens` / `refused_overflow` | 4 / std | one lane lock each | Authorization: a token naming ANOTHER lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware; a multi-lane app namespaces its ids with `namespace_task`; the kept list is BOUNDED (`REFUSED_SLOTS_MAX`, 64) and every token it dropped is counted |
-| `spawn_protocol_child(cmd, key)` | 4 / std | one pipe + one drain | Spawn the child with stdout PIPED: that pipe is the PROTOCOL CHANNEL and the returned drain reads it; with a key the drain demands the authenticated wire. The child's logs go to stderr — stdout carries frames and nothing else |
-| `ProtocolWriter` (+ `stdout` / `stdout_with_key`) | 4 / std | one sink, one wire | The protocol sink of a child: `write_token` / `write_digest` / `flush`. One wire per sink, so a plain frame can never land in a keyed channel |
-| `AuthKey::from_env(name)` / `AuthKey::hex()` | 4 / core (`from_env`: std) | 32 hex digits | Key provisioning through the ENVIRONMENT, never argv — argv is visible to every process on the machine; a missing or malformed value is refused, never repaired |
-| `PoolLane::allow_rollback_opcodes(list)` / `unauthorized_opcodes()` | 4 / std | one `Arc<[u32]>` read outside the lane lock | The lane's OWN vocabulary: a token whose opcode is not in the list is REFUSED, counted and kept — the parent never runs a command the lane was not authorized to run. `None` = every opcode (the default), `Some(&[])` = none |
-| `StateDigest::get_u32 / get_u64 / get_bytes` | 4 / core | `Option`, no allocation | Bound-checked readers for the OPAQUE digest: a field that does not fit yields `None`, never a wrapped value — the app owns the layout, so the app checks the bounds |
-| `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation; `commit(task)` builds the settle-clean marker (`OP_COMMIT`, zero payload) without touching the wire codec |
+| `PoolLane::take_refused_tokens` / `foreign_tokens` / `refused_overflow` | 4 / std | one lane lock each | Authorization: a token naming another lane's namespace is refused, counted and kept — never executed by a supervisor that does not own that hardware |
+| `spawn_protocol_child(cmd, key)` | 4 / std | one pipe + one drain | Spawn the child with stdout piped: that pipe is the protocol channel and the returned drain reads it |
+| `ProtocolWriter` (+ `stdout` / `stdout_with_key`) | 4 / std | one sink, one wire | The protocol sink of a child: `write_token` / `write_digest` / `flush` |
+| `AuthKey::from_env(name)` / `AuthKey::hex()` | 4 / core (`from_env`: std) | 32 hex digits | Key provisioning through the environment, never argv — argv is visible to every process on the machine |
+| `PoolLane::allow_rollback_opcodes(list)` / `unauthorized_opcodes()` | 4 / std | one `Arc<[u32]>` read outside the lane lock | The lane's own vocabulary: a token whose opcode is not in the list is refused, counted and kept — the parent never runs a command the lane was not authorized to run |
+| `StateDigest::get_u32 / get_u64 / get_bytes` | 4 / core | `Option`, no allocation | Bound-checked readers for the opaque digest: a field that does not fit yields `None`, never a wrapped value — the app owns the layout, so the app checks the bounds |
+| `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation |
 | `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |
 | `NodeSet` set | 5 / cold | explicit `&Node` list + saturating aggregates | Multi-node pulse, never a `static` |
-| `RankedSet<CAP>::insert(RankedNode::<R>::new(node))` | 5 / cold | fixed `[Option<RankedEntry>; CAP]`, one backward shift per insert, no allocation | Teardown order pinned by `const RANK` (higher stops first, ties stable); a full set refuses rather than evicting a stop step |
-| `FlightTape<N>::record_code(epoch, task_id, code)` | 5 / core | 24 B per cell in a fixed array, no allocation, no clock | Last `N` events before a crash; a full tape overwrites its oldest cell, `last_with_code` walks newest first, `N = 0` records nothing |
+| `RankedSet<CAP>::insert(RankedNode::<R>::new(node))` | 5 / cold | fixed `[Option<RankedEntry>; CAP]` | Teardown order pinned by `const RANK` (higher stops first, ties stable) |
+| `FlightTape<N>::record_code(epoch, task_id, code)` | 5 / core | 24 B per cell in a fixed array, no allocation, no clock | Last `N` events before a crash |
 | `SafeLockExt` (`Mutex::safe_lock(&node)`) | 1 / std | structural: 1 counter on recovery | Poison-tolerant locking: foreign panic recovers the lock, `poison_recoveries` counts each recovery |
 | `ClosurePolicy::new(closure)` + `run()` | 2 / alloc | 1 `Box` at construction | Capturing self-healing command: `run()` executes the boxed closure outside the node lock |
-| `TransactionHeader { generation, epoch, task_id }` | 1 / core | 24 B `Copy` | Stamped header for trust boundaries; `task_id` doubles as the reply-correlation check |
+| `TransactionHeader { generation, epoch, task_id }` | 1 / core | 24 B `Copy` | Stamped header for trust boundaries |
 | `GatewayStats` | 2 / std | plain `Copy` counters | Gateway channel books: `sent` / `admitted` / `shed` / `throttled` (saturating) |
-| `ResumeFuture` | 3 / std | 0% CPU waker park | Future resolved by the next directive (pause/resume/cancel); reads the directive under the wakers lock, never duplicates a payload |
-| `PulseTick` (type alias) | 1.5 / core | structural: one atomic | Internal tick storage type behind `WorkerPulse` (a private detail surfaced through `WorkerPulse::observe`): `AtomicU64`, or `AtomicU32` wrapping at 2^32 on targets without 64-bit CAS. Not a public API — drive pulses through `WorkerPulse` |
-| `EnvelopeVerdict`, `crc32_ieee`, `diagnostic_hash`, `scan_anomalies_for_snapshot`, `find_anomalies_for_snapshot`, `write_diagnostic_line`, `write_health` (Layer 5 helpers) | 5 / std (`find_anomalies_for_snapshot`: alloc) | `Copy` verdict / pure fns / `Write` renderers | Frame-envelope verdict types and the anomaly-scan/hash/render helpers the pool and diagnostic layers are built on; exposed for harnesses that reuse the same classification outside the crate |
-| `LeaseEvent { task_id, stage, kind }` | 3 / std | `Copy` event | Reaper mailbox payload fired by `AsyncLease` drop; overflow accounting goes through `LeaseChannel::fire` |
-| `run_supervised_guard_with_grace(worker_flag, lease_ms, eof_grace_ms, on_dead_token)` | 4 / std | one reaped child process | Supervised guard with a configurable terminal EOF grace: a slow-flushing child (big buffered stdout) gets more than the default grace before death classification, so an in-flight rescue token is never misreported CLEAN |
-| `ProcessToken` / `SnubScanner` (core `drain` module) | 4 / core | 44-byte wire frame; zero allocation | Token parser reachable without `std`: `ProcessToken::commit` / `to_bytes` / `from_bytes` / `from_body_bytes` and the streaming `SnubScanner::push` work on bare metal; the scanner verifies the frame seal and drops what does not match |
-| `PipeDrain::feed` / `finish` / `write_to` (transport) | 4 / std | `feed`: caller-pushed chunks, no reader thread; `write_to` needs `std::io::Write` | Chunk transport layered ON the core scanner: `feed` takes raw bytes (UART/DMA adapters call it directly), `write_to` requires a `std::io::Write` sink — on bare metal implement the adapter yourself |
-| `lane.attach(..)` / `lane.note_death(..)` → `PoolReap` | 4 / std | one lane lock each | One reap: `class` (`Ambush`/`Escape`/`Stillborn`/`Deadlocked`), rescued `token`, next `generation`, last `StateDigest`, per-lane `RestartDecision` (`respawn_delay_ms()`); the app owns sleep + spawn |
-| `PoolConfig::{with_memory, with_eof_grace}` + `WorkerPool::new` | 4 / std | `const` builder; one `Vec<Arc<PoolLane>>` | Pool configuration: per-lane soft/hard RSS limits and the terminal EOF grace (default `DEFAULT_EOF_GRACE_MS`); `new` validates capacity and returns `PoolError` |
+| `ResumeFuture` | 3 / std | 0% CPU waker park | Future resolved by the next directive (pause/resume/cancel) |
+| `EnvelopeVerdict`, `crc32_ieee`, `diagnostic_hash`, `scan_anomalies_for_snapshot`, `find_anomalies_for_snapshot`, `write_diagnostic_line`, `write_health` (Layer 5 helpers) | 5 / std (`find_anomalies_for_snapshot`: alloc) | `Copy` verdict / pure fns / `Write` renderers | Frame-envelope verdict types and the anomaly-scan/hash/render helpers the pool and diagnostic layers are built on |
+| `LeaseEvent { task_id, stage, kind }` | 3 / std | `Copy` event | Reaper mailbox payload fired by `AsyncLease` drop |
+| `run_supervised_guard_with_grace(worker_flag, lease_ms, eof_grace_ms, on_dead_token)` | 4 / std | one reaped child process | Supervised guard with a configurable terminal EOF grace: a slow-flushing child (big buffered stdout) gets more than the default grace before death classification, so an in-flight rescue token is never misreported clean |
+| `ProcessToken` / `SnubScanner` (core `drain` module) | 4 / core | 44-byte wire frame | Token parser reachable without `std`: `ProcessToken::commit` / `to_bytes` / `from_bytes` / `from_body_bytes` and the streaming `SnubScanner::push` work on bare metal |
+| `PipeDrain::feed` / `finish` / `write_to` (transport) | 4 / std | `feed`: caller-pushed chunks, no reader thread | Chunk transport layered on the core scanner: `feed` takes raw bytes (UART/DMA adapters call it directly), `write_to` requires a `std::io::Write` sink — on bare metal implement the adapter yourself |
+| `lane.attach(..)` / `lane.note_death(..)` → `PoolReap` | 4 / std | one lane lock each | One reap: `class` (`Ambush`/`Escape`/`Stillborn`/`Deadlocked`), rescued `token`, next `generation`, last `StateDigest`, per-lane `RestartDecision` (`respawn_delay_ms()`) |
+| `PoolConfig::{with_memory, with_eof_grace}` + `WorkerPool::new` | 4 / std | `const` builder | Pool configuration: per-lane soft/hard RSS limits and the terminal EOF grace (default `DEFAULT_EOF_GRACE_MS`) |
 | `PoolLane::{next_epoch, pid, counters, idle_ms, expired, memory_verdict, snapshot}` | 4 / std | one short lane lock per call | Lane introspection: next generation ticket (handshake value), current pid, `DrainCounters`, idle time, lease expiry, last `MemoryVerdict`, and a `LaneSnapshot` row |
-| `WorkerPool::total_rescued` / `PoolReport::{deadlocked, conserved, healthy, final_generations}` | 4 / std | saturating fold over lane snapshots; one `Vec<u64>` | Pool-wide rescue count; `deadlocked()` = any lane had an unverifiable pipe; `conserved()` = every lane books its reaps; `healthy()` = both; `final_generations()` = the generation each lane stopped at (`kills + 1` on a clean storm) |
-| `pool.report()` / `PoolTotals::of(&lanes)` | 4 / std | four short lane locks + one fold | Aggregated row per lineage (`LaneSnapshot`) plus pool-wide sums; `report()` performs one `Vec<LaneSnapshot>` allocation (`lanes.len()` rows), included in the measurement |
-| `pool.expired_lanes(lease_ms)` | 4 / std | one state lock per lane | Lease sweep: names only lanes whose parsed heartbeat froze past the lease; the app kills them itself |
-| `LaneSnapshot` / `PoolTotals` | 4 / std | `Clone` row / `Copy` totals | Rows carry `conserved()` (`ambush+escape+stillborn+deadlocks == reaps`); totals fold the same four honest buckets, never a guessed fifth |
-| `DEFAULT_EOF_GRACE_MS` (250 ms) | 4 / std | published const, compile-asserted | Default terminal EOF grace; `run_supervised_guard_with_grace` and the pool builder override it per call/site |
+| `WorkerPool::total_rescued` / `PoolReport::{deadlocked, conserved, healthy, final_generations}` | 4 / std | saturating fold over lane snapshots | Pool-wide rescue count |
+| `pool.report()` / `PoolTotals::of(&lanes)` | 4 / std | four short lane locks + one fold | Aggregated row per lineage (`LaneSnapshot`) plus pool-wide sums |
+| `pool.expired_lanes(lease_ms)` | 4 / std | one state lock per lane | Lease sweep: names only lanes whose parsed heartbeat froze past the lease |
+| `LaneSnapshot` / `PoolTotals` | 4 / std | `Clone` row / `Copy` totals | Rows carry `conserved()` (`ambush+escape+stillborn+deadlocks == reaps`) |
+| `DEFAULT_EOF_GRACE_MS` (250 ms) | 4 / std | published const, compile-asserted | Default terminal EOF grace |
 | `Supervisor::run_supervised_guard_with_lease_argv(..)` / `..._with_memory_argv(..)` | 4 / std | explicit `&[String]` argv | Argv twins of the lease/RSS watchdogs for tests, embedded launchers and shells that parsed their own command line (index 0 is the program name) |
-| `DrainCounters { frames, arms, commits }` | 4 / std | `Copy`, updated per parsed frame | Drain-side frame census: `commits > 0` means the worker settled at least once; `arms > commits` means it was armed more often than it settled (`OP_SNAPSHOT` frames are diagnostics, never counted as arms) |
-| `TokenRollback` (`fn(RescuedToken)`) | 4 / std | bare fn pointer | Emergency handler invoked in the supervisor when a dead child leaves an armed token; fast, idempotent, lock-free; it receives the WHOLE rescue — the token (task + opcode + payload: the first 24 B are app data, the 4 B tail is the frame seal, never app data) AND the mark that says the frame re-armed a settled id |
-| `ProfiledEnterFuture` | 3 / std (opt-in) | 1 `Box` + clock reads | Future returned by `enter_async_auto_profiled`: same waker parking; profile arms on the admitting poll |
+| `DrainCounters { frames, arms, commits }` | 4 / std | `Copy`, updated per parsed frame | Drain-side frame census: `commits > 0` means the worker settled at least once |
+| `TokenRollback` (`fn(RescuedToken)`) | 4 / std | bare fn pointer | Emergency handler invoked in the supervisor when a dead child leaves an armed token |
+| `ProfiledEnterFuture` | 3 / std (opt-in) | 1 `Box` + clock reads | Future returned by `enter_async_auto_profiled`: same waker parking |
 | `backpressure_of(&EnterError)` | 2 / std | pure | `Some(Backpressure)` (retry-after + queue depth) for capacity refusals, `None` when retrying cannot help |
-| `Backpressure::jittered(pct, salt)` + `jitter_ms(base, pct, salt)` | 2 / core | pure integer math (SplitMix64 finalizer), no RNG, no clock | Spreads retries inside a symmetric ±`pct`% band; same salt → same delay, `salt == 0` → low edge |
+| `Backpressure::jittered(pct, salt)` + `jitter_ms(base, pct, salt)` | 2 / core | pure integer math (SplitMix64 finalizer), no RNG, no clock | Spreads retries inside a symmetric ±`pct`% band |
 | `AimdLimit::new(init, min, max, step, keep_pct)` + `on_success` / `on_pressure` | 2 / core | 16 B, two integer ops per window | Ceiling that finds the sustainable limit: `+step` per clean window, keep `pct`% per pressure window, floored at `min` |
-| `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone`; host unique | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle; the host runs the consumer loop |
-| `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue EVERY transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
-| `REFUSED_SLOTS_MAX` (64) | 4 / std | const, published ceiling | The refused-token list of ONE lane: the newest 64 are kept, the rest are dropped and counted (`PoolLane::refused_overflow()`) — a child that floods the pipe cannot eat the supervisor's memory |
-| `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body); the encoder writes the seal, the scanner verifies it, and every decoder fills the tail with it — so the tail means the same on every wire |
-| `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB` / `SNAP`) | Two wire formats, TWO magics: the 44-byte token frame and the 512-byte snapshot header must never be mistaken for each other. The token magic is a SYNC WORD — the seal is the CRC in the frame tail |
-| `LANE_SHIFT` (48) / `TASK_LOCAL_MASK` | 4 / core | published consts | Task-id packing: `lane << LANE_SHIFT \| (local & TASK_LOCAL_MASK)`; use `namespace_task` / `task_lane` / `task_local` |
-| `STATE_LEN` (64) | 4 / core | const, compile-asserted | Size of `StateDigest`; streamed as three `OP_STATE` frames (24 + 24 + 16) |
+| `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone` | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle |
+| `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue every transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
+| `REFUSED_SLOTS_MAX` (64) | 4 / std | const, published ceiling | The refused-token list of one lane: the newest 64 are kept, the rest are dropped and counted (`PoolLane::refused_overflow()`) — a child that floods the pipe cannot eat the supervisor's memory |
+| `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body) |
+| `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB` / `SNAP`) | Two wire formats, two magics: the 44-byte token frame and the 512-byte snapshot header must never be mistaken for each other |
+| `LANE_SHIFT` (48) / `TASK_LOCAL_MASK` | 4 / core | published consts | Task-id packing: `lane << LANE_SHIFT \| (local & TASK_LOCAL_MASK)` |
+| `STATE_LEN` (64) | 4 / core | const, compile-asserted | Size of `StateDigest` |

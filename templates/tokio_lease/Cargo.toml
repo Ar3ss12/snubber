@@ -1,0 +1,15 @@
+[package]
+name = "snubber-template-tokio-lease"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# A PRODUCTION TEMPLATE, not part of the library: the library stays
+# zero-dependency, and this crate needs tokio to show a real `select!`.
+# It is excluded from the published .crate (the package `exclude` list).
+# Copy it into your project and point the dependency at the published
+# version (`snubber = "0.10"`) instead of the path below.
+
+[dependencies]
+snubber = { path = "../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

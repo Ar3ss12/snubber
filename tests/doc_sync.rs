@@ -141,7 +141,7 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
          (`enter_erased_auto`) as the ceiling over live transactions."
     );
     assert!(
-        guide.contains("### The iron law: WHO DOES THE WORK TAKES THE SLOT"),
+        guide.contains("### The iron law: the worker takes the slot"),
         "TRIPWIRE FIRED: the User Guide lost the heading the API doc names for \
          the scope law — the pointer would dangle."
     );
@@ -1316,7 +1316,7 @@ fn test_the_spread_rows_quote_their_own_measurement() {
         by_label.len()
     );
 
-    const HEADING: &str = "## THE SPREAD";
+    const HEADING: &str = "## Spread of each run";
     let Some(doc_start) = bench_doc.find(HEADING) else {
         panic!(
             "TRIPWIRE FIRED: BENCHMARKS.md has no {HEADING} section -- the \
@@ -4239,7 +4239,7 @@ fn test_the_task_ttl_scope_is_stated_the_same_way_everywhere() {
 fn test_the_threat_model_names_the_replay_limit() {
     let guide = read_doc("docs/USER_GUIDE.md");
     assert!(
-        guide.contains("a REPLAY"),
+        guide.contains("a replay"),
         "TRIPWIRE FIRED: the guide's threat table must name the replay limit of \
          the keyed wire -- the tag carries no nonce, so a captured frame \
          verifies again."
@@ -4271,7 +4271,7 @@ fn test_the_threat_model_names_the_replay_fact() {
          rescue for a re-arm)."
     );
     assert!(
-        guide.contains("the crate can STATE the fact"),
+        guide.contains("the crate can state the fact"),
         "TRIPWIRE FIRED: the guide must say that the crate states the FACT and the \
          app judges it -- the crate does not call a re-arm an attack."
     );
@@ -4290,12 +4290,12 @@ fn test_the_threat_model_names_the_replay_fact() {
 fn test_the_contours_classify_the_queue_ttl_expiry() {
     let guide = read_doc("docs/USER_GUIDE.md");
     assert!(
-        guide.contains("A SETTLED failure feeds the streak"),
+        guide.contains("A settled failure feeds the streak"),
         "TRIPWIRE FIRED: the guide must keep the rule that a REFUSAL never feeds \
          the failure streak -- only a settled failure does."
     );
     assert!(
-        guide.contains("QUEUE TTL expiry"),
+        guide.contains("queue TTL expiry"),
         "TRIPWIRE FIRED: the guide's contours must name the QUEUE TTL expiry -- \
          it is booked as a Timeout record, so it lands in the catastrophic \
          contour even though it never trips the breaker."
@@ -4598,8 +4598,8 @@ fn test_the_spread_prose_quotes_the_spread_table() {
     );
 
     // The prose block that sits DIRECTLY under the spread table.
-    let Some(doc_start) = bench_doc.find("## THE SPREAD") else {
-        panic!("TRIPWIRE FIRED: BENCHMARKS.md has no THE SPREAD section");
+    let Some(doc_start) = bench_doc.find("## Spread of each run") else {
+        panic!("TRIPWIRE FIRED: BENCHMARKS.md has no Spread section");
     };
     let mut prose = String::new();
     let mut seen_table = false;
@@ -4710,8 +4710,8 @@ fn test_the_contended_prose_figures_come_from_a_recorded_run() {
     let mut checked = 0usize;
     for heading in [
         "## Contended Multi-Threaded Latencies",
-        "## THE FAULT STORM",
-        "## COMPARED WITH OTHER LIBRARIES",
+        "## Fault storm",
+        "## Compared with other libraries",
     ] {
         let Some(start) = bench_doc.find(heading) else {
             panic!("TRIPWIRE FIRED: BENCHMARKS.md has no {heading} section");
@@ -4797,15 +4797,15 @@ fn test_a_planned_abort_still_owes_its_compensation() {
         "TRIPWIRE FIRED: the abort(reason) row says there is nothing to compensate -- only commit() and scoped_async on Err leave the reaper idle: {row}"
     );
     assert!(
-        guide.contains("the compensation is still OWED"),
+        guide.contains("the compensation is still owed"),
         "TRIPWIRE FIRED: the guide must say, in words, that a planned abort still owes its compensation -- planned names the FAULT KIND, not the work"
     );
     let scoped = guide
         .lines()
-        .find(|line| line.starts_with("| a PLANNED abort"))
+        .find(|line| line.starts_with("| a planned abort"))
         .expect("TRIPWIRE FIRED: the scoped_async table must name the planned abort");
     assert!(
-        scoped.contains("STILL FLIES"),
+        scoped.contains("still flies"),
         "TRIPWIRE FIRED: the planned abort row of the scoped_async table must say that the notice STILL FLIES: {scoped}"
     );
 }

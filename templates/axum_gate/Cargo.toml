@@ -1,0 +1,17 @@
+[package]
+name = "snubber-template-axum-gate"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# A PRODUCTION TEMPLATE, not part of the library: the library stays
+# zero-dependency, and this crate needs a web framework to show the
+# HTTP verdicts. It is excluded from the published .crate (the package
+# `exclude` list).
+# Copy it into your project and point the dependency at the published
+# version (`snubber = "0.10"`) instead of the path below.
+
+[dependencies]
+snubber = { path = "../.." }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

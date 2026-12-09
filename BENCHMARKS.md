@@ -1,180 +1,38 @@
 # Benchmarks
 
 The single home for measured latency figures in the public docs. This file
-carries the full operation matrix, the contended group and the
+carries the full operation matrix, the spread of each run, the contended
+group, the fault-storm group, the same-host comparison and the
 termination-storm tables; README.md and docs/USER_GUIDE.md link here and
-quote no numbers. The API & cost
-quick reference — signatures, layers and footprints, no measurements —
-lives at the end of docs/USER_GUIDE.md. `tests/doc_sync.rs::test_bench_numbers_match_evidence_artifact`
-checks every `~<number>` citation below against the frozen snapshot. The
-artifact itself is NOT published — the evidence folder is local to the
-repository owner — so the oracle runs where the file exists and SKIPS,
-loudly, where it does not. The docs never carry a second copy of a
-measurement, and the command that reproduces every figure is published
-below.
-`tests/doc_sync.rs::test_bench_rows_quote_their_own_measurement` is the
-second half: it pairs each row with the snapshot row it names and requires
-every citation there to round or truncate from THAT measurement. An
-existence check alone is not enough — it let
-`pool.expired_lanes(lease) (4 lanes)` publish 5.4 ns (another row's
-number) for four days while its own sweep measured 516 ns.
+quote no numbers. The API & cost quick reference -- signatures, layers and
+footprints, no measurements -- lives at the end of docs/USER_GUIDE.md.
 
-Measured on AMD Ryzen 5 4600H release build
-(`cargo bench --bench admission_bench`, Criterion: 800 ms warmup,
-2 s measurement, 50 samples, isolated node per bench). The tables hold
-81 rows EACH -- the mean and the spread -- and they are TWO runs of
-the same harness on the same host. 78 rows are the RELEASED 0.10.0
-tree (tag `v0.10.0`): the crate code is exactly the released code, and
-the HARNESS grew six rows since the 0.8.5 line: the four rows 0.8 introduced
-and left unmeasured are measured here too -- the live occupancy gauge
-(`SnubberNode::in_flight`), the telemetry name (`NodeLabel::new`), the
-multi-node board (`NodeSet::snapshots`) and the one-line verdict
-(`diagnostic_line`) -- and the six rows the 0.9.0 lease law and the 0.10.0
-replay FACT introduced are measured here too: the lease death notice, the
-resource hand-off, the node-level anomaly gate, the live triage card, the
-ARMED rate limiter and the price of the replay fact. The tree that carries the
-LOCK-FREE SETTLE and the ANTI-BARGE TRANSFER: a successful `commit()`
-resets the failure streak, books the committed column and releases its
-slot with atomic RMWs and never takes the node mutex. The occupancy, the
-committed column, the failure streak, the parked-waiter depth and the
-breaker position live in ONE atomic book — the mutex keeps no second copy
-of any of them. Since the transfer the waiter depth rides INSIDE that
-book, so "is somebody waiting?" is answered ATOMICALLY with the release,
-and a settle that finds a queued waiter hands the slot over instead of
-freeing it.
-The October re-runs exist because the 2026-10-24 table was not
-reproducible: a full run at that commit today matched every lock-free
-row and read 30–40% higher on the guarded admission rows, which exposed
-the clock regression described under Provenance.
+MEASURED ON THIS HOST. AMD Ryzen 5 4600H, release build, Criterion (800 ms
+warmup, 2 s measurement, 50 samples, an isolated node per bench).
+Reproduce with `cargo bench --locked --bench admission_bench`; the exporter
+renders the tables from the Criterion tree into `target/bench/snapshot.md`.
+To re-print the table from an existing Criterion tree without running the
+benches again, use `scripts/bench.sh --skip-run`.
 
-**Provenance.** Both tables are snapshots from full 50-sample runs on
-the listed machine — they are not re-derived on every release and move
-with hardware, compiler and load. The 2026-10-26 re-run caught a real
-regression: `7481e9a` had hoisted an unconditional `now_ms()` out of
-the node mutex, so every sync admission paid an OS clock read even when
-the token bucket was disarmed (the default). Bench: `node.enter +
-commit` 126 → 166 ns; the bucket's arming is now mirrored outside the
-mutex and the stamp is taken only when a token is actually checked,
-restoring 124 ns. The 2026-10-27 pass went further: a guard with no
-deadline armed takes no stamp at all (`needs_stamp`), which also removed
-the clock read from the passthrough canary — `node.enter + commit`
-124 → 91 ns, `node_passthrough.enter + commit` 96.5 → 55 ns. The
-2026-10-30 pass measured what had been published as structure only: two
-new bench groups, `layer2_watchdogs` (`MemoryTrend::sample`,
-`MemoryTrend::verdict`, `HandleWatch::sample`, `jitter_ms`, `AimdLimit`)
-and `layer5_cold_evidence` (`FlightTape`, `snapshot_v1.decode`,
-`snapshot_v1.diff`, `write_triage`, `RankedSet::insert`), which took the
-exporter label map from 52 keys to 64 and the table from 53 rows to 64.
-Five rows also moved enough to be more than noise against the 2026-10-26
-artifact: `arm_probe_auto + commit` 205.4 → 168.2 ns (the admission
-kind moved into the guard's type in `79c396e`, so the probe path no
-longer branches on it), `static_node.enter + commit` 125.1 → 89.8 ns,
-`guard.commit_enveloped(64 B)` 142.5 → 116.6 ns, `enter_async_auto`
-park/wake 542.2 → 474.0 ns and the ready poll 156.0 → 151.4 ns. Only the
-erased row has an attributed cause; the other four are re-measurements
-across the 0.7.1 → 0.7.6 span and no single commit is claimed for them.
-The 2026-12-04 pass measured the lock-free admission and re-measured
-everything else on the same tree. Two things moved. The CONTENDED GROUP
-is the headline: `node.enter + commit` under six threads 1.03 µs →
-254.8 ns, `node.scoped` 1.04 µs → 248.4 ns, the erased holding path
-1.25 µs → 340.9 ns. The node mutex convoy is gone from the admission
-path; what is left is one atomic word handing its cache line between the
-six threads. The uncontended Layer 2 rows paid for the new book:
-`node.enter + commit` 90.9 → 116.3 ns, because the slot claim is now a
-compare-exchange on the packed word and the explicit-epoch entry still
-takes the ledger lock on top of it. The Layer 4/5 rows moved for a
-DIFFERENT reason — the 0.8.0 wire carries a CRC32 seal on every frame,
-so `process_token.to_bytes()` 7.6 → 56.8 ns, `ProcessToken::write_to`
-2.0 → 57.3 ns and `PipeDrain::feed (one frame)` 97.3 → 193 ns now pay
-for the seal. That is wire work, not admission work. Rows this change
-cannot touch at all (`RankedSet::insert` is a pure data structure) read
-10–50 % above the October artifact because the host carried a background
-load through both December runs; the two runs agree with each other to
-1.61 %, which is the number that says these are reproducible readings of
-THIS tree on THIS host, and the level of the cold rows is not a floor.
-The 2026-12-04 settle pass re-measured the tree on an IDLE host — the two
-earlier December runs carried a background process that held a core — so
-the LEVEL of every row moved down, including rows this change cannot
-touch (`RankedSet::insert` is a pure data structure). What the SETTLE
-bought is the A/B: the stage-1 tree (`e1295be`) re-measured on the SAME
-idle host reads 304.2 ns for `node.enter + commit` under six threads
-against this tree's 232.2 ns, `node.scoped` 295.3 ns against 171.2 ns,
-and the erased holding path 335.4 ns against 264.0 ns. The two rows the
-change cannot touch — the gateway channel (182.0 → 185.4 ns) and the ISR
-bridge (36.7 → 39.9 ns) — are the noise floor of the pair: +1.9 % and
-+8.7 %. The async park row paid +3.2 % (538.5 → 555.5 ns): that is the
-PARK HANDSHAKE, the fenced announcement a waiter makes before it re-reads
-the occupancy. The 2026-12-05 pass measured the ANTI-BARGE TRANSFER: the
-waiter count moved INSIDE the packed admission word, so the settle's
-release and its "is somebody queued?" decision are one atomic step, and a
-settle that finds a queued waiter TRANSFERS the slot instead of releasing
-it. That change adds NO atomic RMW and no lock, and the A/B says so: the
-uncontended settle row reads 95.4 ns against the previous tree's 100.1 ns
-(−4.7 %) and the async park row 547.1 ns against 574.1 ns (−4.7 %), while
-the rows the change cannot touch moved just as much in the same pair of
-runs — the gateway channel −5.1 %, the ISR bridge +12.8 %,
-`RankedSet::insert` (a pure data structure) −17.1 % and `write_triage`
-+10.2 %. That spread is the noise floor of this host, and the contended
-rows sit inside it. The transfer is a CORRECTNESS fix (F44), not a
-performance claim. A second 2026-12-05 pass added the four observer rows and
-re-measured everything else on the SAME code: every delta there is the
-HOST's noise floor, neither a win nor a regression — the rows no code change
-could touch moved as much as the contended ones (`RankedSet::insert`, a pure
-data structure, +51.3 %; the worker-pool rescue +31.5 %). Read the contended
-group as a group — its rows swap places between runs, so the range and the
-control columns are the evidence, not one row.
-The 2026-12-09 pass re-measured the RELEASED 0.10.0 tree on the same host, with
-the HARNESS unchanged since the 0.8.5 line: every row below was measured by
-the same code that measured the December artifact, so the deltas are the
-HOST's, not the crate's. Two of them are worth naming, because they are the
-ones a reader would misread as a performance claim. The COLD VERDICT LINE
-(`diagnostic_line` -- the FNV-1a hash a user pastes into a bug report) reads
-325 ns against the December artifact's 2.24 us, and Criterion's own baseline
-agrees (-85.5 %): the bench closure and the crate function are byte-identical
-between the two runs, so the December figure is NOT reproducible and this
-crate does not claim it. A cold row nobody re-measured for five months can
-drift by an order of magnitude without a byte changing -- a number nobody
-re-measured is a CLAIM, not a measurement. The CONTENDED group moved the other
-way (+12 % on the enter row, +16 % on the scoped row, +8 % on the erased row)
-while the two control rows it cannot touch -- the gateway channel (-5.2 %) and
-the ISR bridge (-8.1 %) -- moved by as much, and the pure data structure
-`RankedSet::insert` moved -25.3 %. Read the group, never a single row.
+WHAT THESE NUMBERS ARE. Each table below is a snapshot of a full run, not a
+live feed: a published number does not move. The tables hold 81 rows EACH --
+the mean and the spread -- and they are TWO runs of the same harness on the
+same host: 78 rows from the released 0.10.0 tree, and the three
+perimeter-ticket rows from a later run of the same harness (the ticket did
+not exist in that release). No delta is claimed between the two runs.
 
-The 2026-12-09 SECOND pass re-measured the same tree with ONE HARNESS FIX,
-and the fix is the lesson: three rows measured a PURE function of a
-loop-invariant input, and rustc 1.100 hoisted the whole call out of the
-timed window. `process_token.to_bytes()` read 7.6 ns and
-`ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
-seal costs ~52 ns -- and `ProcessToken::from_bytes` read 7.7 ns in the
-2026-12-04 artifact for the same reason: a constant input makes the frame a
-loop-invariant expression, and `black_box` on the OUTPUT is not a barrier.
-The harness now varies the task id per iteration, and the three rows read
-53.0 ns, 52.4 ns and 52.6 ns -- the same band, because all three pay the
-same seal. The published table carried the HOISTED numbers while this
-Provenance carried the honest ones (56.8 ns and 57.3 ns, measured on
-2026-12-04): the document contradicted itself and no oracle could see it,
-because the artifact faithfully recorded a broken measurement. The gate was
-blind by construction too: `bench_gate` carries CEILINGS, and a hoisted
-reading is FASTER than the truth. Three tripwires now close that class --
-the harness rule (a bench that measures a pure function must vary its
-input), the gate FLOORS (a CRC frame row below 30 ns means the work was
-hoisted), and a DOC floor (a published frame row cannot read below the
-algorithm's floor). Every number in this file was re-measured in this pass;
-the deltas against the first 2026-12-09 artifact are the HOST's, except for
-the three rows the harness fix repaired.
+PROVENANCE. [PROVENANCE.md](PROVENANCE.md) is the evidence behind these
+numbers: how each run was produced, what moved between runs and why, and
+which measurement traps were found and closed. It is not a contract.
 
-`cargo bench` regenerates the whole table into
-`target/criterion/*/new/estimates.json`. The scheduled `bench-full` CI
-lane runs `cargo bench --locked --bench admission_bench`, then
-`bash scripts/bench.sh --skip-run --github` to render
-`target/bench/snapshot.md` — generated output inside the gitignored
-`target/` tree, not a file in this repository — and archives that file
-plus the raw Criterion trees as artifact `bench-criterion-<run_id>`. To re-print the table from an
-existing `target/criterion` without running benches again, use
-`bash scripts/bench.sh --skip-run`. Both exporters (`bench.sh`,
-`bench.ps1`) carry the same 81-entry label map, so every published row
-reads as an operation rather than a Criterion key. Differences below
-2 ns are inside run-to-run noise and are not claimed as wins.
+THE ORACLE. `tests/doc_sync.rs::test_bench_numbers_match_evidence_artifact`
+checks every `~<number>` citation below against the owner's local Criterion
+snapshot, and skips loudly where that snapshot is absent (the evidence is
+local to the repository owner). The second half,
+`test_bench_rows_quote_their_own_measurement`, pairs each row with the
+snapshot row it names: an existence check alone let
+`pool.expired_lanes(lease) (4 lanes)` publish 5.4 ns -- another row's number
+-- for four days.
 
 ## Full operation matrix
 
@@ -278,7 +136,7 @@ and `EvictOldest` admits exactly one transient
 [`max + 1`](docs/USER_GUIDE.md#layer-2-concurrency-bulkhead-bounded-queues--backpressure)
 slot — beyond that it sheds like every other caller.
 
-## THE SPREAD
+## Spread of each run
 
 The mean above is the number that HIDES a slow core: one batch that ran on a
 loaded core moves the mean and nothing else. The table below is the
@@ -353,7 +211,7 @@ Measured with 6 concurrent OS threads under contention (no CPU affinity pinning)
 
 The table above IS the 2026-12-09 run; the contended group moves between runs by design (the 2026-12-04 settle pass read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns for the same five rows on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 6.23M admissions/sec under 6-thread contention (one contended admission every 160.6 ns); the uncontended fast-path admission row above is 1.74 times cheaper (160.6 ns against 92.3 ns), and the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now.
 
-## THE FAULT STORM
+## Fault storm
 
 The contended group above COMMITS. A storm does not: an abort, a watchdog
 timeout or an implicit drop books a FAULT, and the booking takes the node
@@ -393,7 +251,7 @@ and the burst is exactly when the storm rows are the honest number.
 Measured on the same host and the same criterion profile as the tables
 above: `cargo bench --locked --bench admission_bench fault_storm`.
 
-## COMPARED WITH OTHER LIBRARIES
+## Compared with other libraries
 
 Same host, same criterion profile, one harness: `scripts/bench_compare/` is a
 SEPARATE crate -- the library stays zero-dependency, and the published
@@ -486,7 +344,7 @@ The 8-lane run is what the extra lineages cost a 6-core host: the same 10,000 ki
 
 Rescue accounting, per report: armed-hold reads `tokens_rescued` 10,000 of 10,000 kills, `clean_settles` 0; the saturated run reads `tokens_rescued` 10,000 of 10,000 kills, `clean_settles` 0; the free-running run reads `tokens_rescued` 1,999 of 10,000 kills, `clean_settles` 8,001. `tokens_rescued` equals `true_ambush` in every report and `clean_settles` equals `clean_escape` + `stillborn`, so the two counters partition `kills_completed` — that is what the harness gate `aggregate rescue + clean == reaped` checks, and it is the reason a high ambush rate cannot be manufactured by dropping tokens: an unsettled kill shows up as a missing rescue, not as silence.
 
-Provenance: the raw reports and the console transcripts of these runs are NOT published — the evidence folder is local to the repository owner, so a link here would resolve for nobody. The figures above are quoted from the 2026-10-31 runs of the commands in this section, and `test_storm_tables_match_committed_reports` re-derives every cell from those reports wherever the evidence exists. The 2026-10-30 storm set ran the battery before the `armed_hold matches flag` shape gate existed; it stays in the local evidence set as the record of that 44 / 39 / 84-gate tree, and the oracle refuses a doc that cites it as current evidence. The 2026-10-27 pair is the record of its tree. The per-lane raw dispatch series of these runs (`_stats.json`) is not kept: 10,000 wall-clock samples per report, and this file quotes no number the report does not already carry — the 2026-10-27 `_stats.json` pair, by contrast, is a byte-identical duplicate of its report, because that harness wrote one payload to two paths.
+Provenance: the raw reports and the console transcripts of these runs are not published — the evidence folder is local to the repository owner, so a link here would resolve for nobody. `test_storm_tables_match_committed_reports` re-derives every cell of these tables from those reports wherever the evidence exists; the runs behind the figures, and the older evidence sets they superseded, are recorded in [PROVENANCE.md](PROVENANCE.md). The per-lane raw dispatch series (`_stats.json`) is not kept: 10,000 wall-clock samples per report, and this file quotes no number the report does not already carry.
 
 The same gates run in CI (`.github/workflows/stress.yml`, `--aggressive`, dispatch latency = `SIGKILL` call only; runner-local figures read from the workflow annotations `scripts/ci_storm_summary.py` publishes, which is the only channel an anonymous request can reach — the step log and the artifact zip of a public repository are not. Every cell below is from Stress run #149, commit `7fc5aeb`, the first run whose annotations carry the dispatch percentiles):
 
@@ -533,7 +391,7 @@ python3 scripts/stress_multi_lineage.py --lines 4 --kills-per-line 2500 --aggres
 
 The lease run is the one that measures the observer: 24 children send exactly one heartbeat and go silent, so every reap is `Stillborn` (a heartbeat proves the pipe, not a settlement), `lease_kills` = 24 and the monitor completed 102,471 `report()` + `expired_lanes()` checks with 0 conservation breaks and 0 `token_lane_mismatch`. The mixed run cycles each lane through `armed → clean → silent → orphan`, which is the only shape that produces all four buckets in one process; the `orphan` leg leaves a grandchild holding the pipe open, and the run reporting `deadlock: true` with 8 deadlocks is the honest bucket — a lane that never settles is named, not counted as a rescue. Tokens: `tokens_seen` 32 / 0 / 8 across the three runs, `token_lane_mismatch` 0 everywhere; `final_generation` is `[9, 9, 9, 9]`, `[7, 7, 7, 7]` and `[9, 9, 9, 9]` — one bump per death per lane.
 
-Provenance: the three pool reports are NOT published — the evidence folder is local to the repository owner — and the same three commands run on every push in CI (`.github/workflows/ci.yml`, the `Release ignored lanes (ubuntu)` job, `cargo test --release --locked --test supervisor_pool_stress{,_lease,_mixed} -- --ignored`); that job reports its own verdict and never rewrites the committed rows, so a CI-green pool lane and a doc row can disagree only on `wall_ms`.
+Provenance: the three pool reports are not published — the evidence folder is local to the repository owner — and the same three commands run on every push in CI (`.github/workflows/ci.yml`, the `Release ignored lanes (ubuntu)` job, `cargo test --release --locked --test supervisor_pool_stress{,_lease,_mixed} -- --ignored`); that job reports its own verdict and never rewrites the committed rows, so a CI-green pool lane and a doc row can disagree only on `wall_ms`.
 
 ```bash
 cargo test --release --test supervisor_pool_stress -- --ignored --nocapture

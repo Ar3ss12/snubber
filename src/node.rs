@@ -2283,6 +2283,34 @@ pub enum EnterError {
     RollbackReentrant,
 }
 
+impl core::fmt::Display for EnterError {
+    /// The reason in one line, so an admission refusal can be logged, mapped
+    /// into an application error or returned from a \`?\` without a manual
+    /// match at every call site.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::BreakerOpen => f.write_str("the breaker is open"),
+            Self::BulkheadFull => f.write_str("the bulkhead is full"),
+            Self::RateLimited => f.write_str("the rate limiter refused the admission"),
+            Self::StaleEpoch => f.write_str("the epoch is stale"),
+            Self::InvariantBreach(reason) => write!(f, "the invariant was breached: {reason}"),
+            Self::QueueTtlExpired => f.write_str("the task TTL expired in the queue"),
+            Self::QueueFull => f.write_str("the wait queue is full"),
+            Self::PayloadBudgetExceeded(budget) => {
+                write!(f, "the payload exceeds the budget of {budget} bytes")
+            }
+            Self::MemoryPressure => f.write_str("the node is draining: memory pressure"),
+            Self::RollbackReentrant => {
+                f.write_str("the admission came from inside this node's own rollback body")
+            }
+        }
+    }
+}
+
+/// The refusal is an ERROR: \`?\` carries it out of a fallible function and
+/// an application error type can wrap it.
+impl std::error::Error for EnterError {}
+
 impl EnterError {
     /// Backpressure readings associated with this admission rejection.
     ///
@@ -5873,12 +5901,12 @@ impl SnubberNode {
     /// second one. If the ceiling must bound LIVE work, use
     /// [`Self::enter_erased_auto`] — the law is that `enter_*` means you
     /// took a slot and hold it until you settle. The scope law with its
-    /// boundary spelled out: `docs/USER_GUIDE.md`, "The iron law: WHO DOES
-    /// THE WORK TAKES THE SLOT".
+    /// boundary spelled out: `docs/USER_GUIDE.md`, "The iron law: the worker
+    /// takes the slot".
     ///
     /// **Bulkhead scope:** the ceiling bounds CONCURRENT ADMISSIONS, never
     /// live probe guards. The scope law with its boundary spelled out:
-    /// `docs/USER_GUIDE.md`, "The iron law: WHO DOES THE WORK TAKES THE SLOT".
+    /// `docs/USER_GUIDE.md`, "The iron law: the worker takes the slot".
     #[track_caller]
     #[cfg(feature = "alloc")]
     pub fn arm_probe_auto<F: FnOnce() + Send + 'static>(
