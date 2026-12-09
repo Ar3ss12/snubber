@@ -4,7 +4,7 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
-## 0.10.0 — unreleased
+## 0.10.0 — 2026-12-09
 
 The release path now exists in TWO flavors, and the two are held together by
 one machine-checkable fingerprint.
