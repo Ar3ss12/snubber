@@ -245,6 +245,52 @@ fn diff_tracks_memory_window_and_pressure_edge() {
     assert!(text.contains("queue 0->2"));
 }
 
+/// THE HOOK'S SNAPSHOT MUST CARRY THE REAL REFUSAL COUNT.
+///
+/// The memory-refusal column is counted BEFORE the mutex (that is the
+/// point of the column: a pressured node sheds without locking), so the
+/// books hold no copy of it. The no-alloc snapshot the publish path
+/// builds therefore read 0 -- and a hook (or any observer reading the
+/// snapshot it is handed) saw "no memory refusals" on a node that had
+/// refused every admission under pressure. A false number in a
+/// diagnostic payload.
+///
+/// The fix is the same law the crate already uses elsewhere: ONE book,
+/// TWO handles. The ledger holds a handle to the counter the node
+/// handle bumps, so the snapshot states the truth.
+#[test]
+fn the_hook_snapshot_carries_the_real_refusal_count() {
+    let seen = Arc::new(AtomicU64::new(u64::MAX));
+    let seen_ref = Arc::clone(&seen);
+    let node = SnubberNode::builder("mem/hook")
+        .max_in_flight(4)
+        .memory_limits(100, 200)
+        .on_fault(move |_record, stats, _policy| {
+            seen_ref.store(stats.memory_rejections, Ordering::SeqCst);
+        })
+        .build();
+
+    assert_eq!(node.note_memory_kb(150), MemoryVerdict::Soft);
+    let err = match node.enter(1, 1, || {}) {
+        Ok(_) => panic!("the soft limit must refuse"),
+        Err(e) => e,
+    };
+    assert_eq!(err, EnterError::MemoryPressure);
+    assert_eq!(
+        node.stats().memory_rejections,
+        1,
+        "the refusal is counted in the node's own column"
+    );
+
+    // A fault fires the hook with the snapshot in force.
+    node.report_auto(snubber::FaultKind::ImplicitDrop);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "the hook must see the REAL count, not a zero it cannot prove"
+    );
+}
+
 #[test]
 fn triage_card_carries_memory_and_queue_lines() {
     let snap = Snapshot {

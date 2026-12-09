@@ -250,6 +250,24 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE HOOK'S SNAPSHOT SAID "0 REJECTIONS" ON A NODE THAT HAD REFUSED
+  EVERY ADMISSION.** The memory-refusal column is counted BEFORE the
+  mutex -- that is the whole point of the column: a pressured node sheds
+  without locking -- so the books hold no copy of it. The no-alloc
+  snapshot the publish path builds read that (dead) mirror, and a hook
+  (or any observer reading the snapshot it is handed) saw "no memory
+  refusals" on a node under pressure.
+  - `stats()`, the wire frame and the triage card always read the real
+    counter, so the node's own views were right; only the snapshot a
+    hook receives carried the zero.
+  - The fix is the law the crate already uses elsewhere: ONE book, TWO
+    handles. The ledger holds a handle to the counter the node handle
+    bumps, so the snapshot states the truth -- and the ledger can no
+    longer be blind to a column the node counts.
+  - The oracle has teeth (`tests/memory_pressure.rs`): the hook must
+    see the real count. With the fix reverted the test fails with
+    `left: 0, right: 1`.
+
 - **A HEALTHY NODE WITHOUT A REAPER WAS SITTING AT CRIT.** The delivery
   columns count DELIVERIES -- a death notice a reaper was supposed to
   acknowledge. A node with no reaper has no deliveries: it compensates
@@ -707,7 +725,7 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **919 passed / 0 failed / 7 ignored** (85 unit + 791
+The suite is now **920 passed / 0 failed / 7 ignored** (85 unit + 792
 integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09

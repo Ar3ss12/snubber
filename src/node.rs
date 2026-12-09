@@ -1298,6 +1298,13 @@ impl SnubberNodeBuilder {
         // Pressure flag: read lock-free on every admission, written ONLY
         // by `note_memory_kb` (one owner per knob).
         let memory_pressure = Arc::new(AtomicBool::new(false));
+        // The memory-refusal counter: ONE allocation, TWO handles (the node
+        // handle and the ledger). The refusal is counted BEFORE the mutex
+        // (that is the whole point of the column), so the ledger's publish
+        // path could not see the number -- and the snapshot a hook reads
+        // said 0 for a node that had refused N admissions. One book, two
+        // handles (F1): the ledger points at the same allocation.
+        let memory_rejections = Arc::new(AtomicU64::new(0));
         // The lock-free admission book: ONE book, three owners (the node
         // handle, the ledger, and the books inside it). It is the single
         // source of truth for the occupancy.
@@ -1310,7 +1317,7 @@ impl SnubberNodeBuilder {
             name: self.name.clone(),
             passthrough_admissions: Arc::new(AtomicU64::new(0)),
             memory_pressure: Arc::clone(&memory_pressure),
-            memory_rejections: Arc::new(AtomicU64::new(0)),
+            memory_rejections: Arc::clone(&memory_rejections),
             auto_seq: Arc::new(AtomicU64::new(1)),
             rate_per_sec: self.rate_per_sec,
             rollback_budget_ms: self.rollback_budget_ms,
@@ -1339,6 +1346,9 @@ impl SnubberNodeBuilder {
                 name: self.name.clone(),
                 lease_sink: self.lease_sink,
                 lease_reservation,
+                // The SAME counter the node handle bumps: the ledger's
+                // publish path fills the snapshot a hook reads.
+                memory_rejections: Arc::clone(&memory_rejections),
                 books: Mutex::new(NodeInner {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
@@ -3089,6 +3099,14 @@ pub(crate) struct NodeLedger {
     /// Lock-free mirror of the RESOURCE side: the teardowns the node
     /// still owes, and the hand-offs it lost.
     resource: ResourceMirror,
+    /// The memory-refusal column, seen from the LEDGER side.
+    ///
+    /// The refusals are counted BEFORE the mutex (that is the point of the
+    /// column: a pressured node sheds without locking), so the books cannot
+    /// mirror them. This handle points at the SAME allocation the node
+    /// handle bumps -- one book, two handles (F1) -- so the snapshot a hook
+    /// reads can state the real number instead of a zero it cannot prove.
+    memory_rejections: Arc<AtomicU64>,
     /// THE lock-free book, behind the SAME `Arc` the books hold.
     ///
     /// F39: the guard reaches the book through this handle, so a settle
@@ -4317,6 +4335,13 @@ impl SnubberNode {
     /// `FaultDetail::Owned`) is dropped AFTER the guard is released.
     fn publish_fault(&self, outcome: &mut ReportOutcome, record: &FaultRecord) {
         outcome.snapshot.last_fault = Some(record.clone());
+        // The memory-refusal column lives OUTSIDE the mutex (the refusal is
+        // counted before the lock, by design), so the no-alloc snapshot
+        // cannot see it. Without this line the hook would read 0 for a node
+        // that refused N admissions under memory pressure -- a false number
+        // in a diagnostic payload. `stats()` and the frame read the atomic
+        // themselves; the hook's snapshot must say the SAME thing.
+        outcome.snapshot.memory_rejections = self.memory_rejections.load(Ordering::Relaxed);
         let owned = record.clone();
         let slot = FlightSlot {
             kind: record.kind,
@@ -8086,6 +8111,10 @@ fn record_rollback_stall(node: &Arc<NodeLedger>, site: RollbackStallSite) {
 
 fn publish_fault_arc(node: &Arc<NodeLedger>, outcome: &mut ReportOutcome, record: &FaultRecord) {
     outcome.snapshot.last_fault = Some(record.clone());
+    // The same column as in `publish_fault`: the ledger holds a handle to
+    // the counter the node handle bumps, so the snapshot a hook reads says
+    // the truth (the counter is deliberately outside the mutex).
+    outcome.snapshot.memory_rejections = node.memory_rejections.load(Ordering::Relaxed);
     let owned = record.clone();
     let slot = FlightSlot {
         kind: record.kind,
