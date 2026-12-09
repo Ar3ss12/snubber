@@ -193,6 +193,10 @@ const COVERED: &[&str] = &[
     "snapshot_v1_diff",
     "write_triage_card",
     "ranked_set_insert",
+    "fault_settle_abort",
+    "fault_settle_implicit_drop",
+    "fault_storm_abort_threads_6",
+    "fault_storm_implicit_drop_threads_6",
 ];
 
 /// Split `b.iter_batched(setup, routine, size)` arguments at top-level

@@ -301,6 +301,10 @@ noise floor, named.
 | Layer 2 (`std`, contended) | `node.scoped (6 threads)` |~158.1 ns|~167.8 ns|~180.3 ns|~180.3 ns|
 | Layer 2 (`alloc`, contended) | `enter_erased_auto + commit (6 threads)` |~252.3 ns|~264.1 ns|~332.2 ns|~332.2 ns|
 | Layer 2 (`std`, contended) | `gateway send (6 threads)` |~172.7 ns|~204.2 ns|~253.0 ns|~253.0 ns|
+| Layer 2 (`std`, fault settle) | `node.enter_auto + abort (uncontended)` |~148.6 ns|~151.2 ns|~156.8 ns|~156.8 ns|
+| Layer 2 (`std`, fault settle) | `node.enter_auto + implicit drop (uncontended)` |~198.7 ns|~208.9 ns|~221.9 ns|~221.9 ns|
+| Layer 2 (`std`, fault storm) | `node.enter_auto + abort (6 threads)` |~328.1 ns|~354.4 ns|~378.0 ns|~378.0 ns|
+| Layer 2 (`std`, fault storm) | `node.enter_auto + implicit drop (6 threads)` |~553.2 ns|~579.5 ns|~700.2 ns|~700.2 ns|
 | Layer 1.5 (`core`, contended) | `IsrBridge::try_push + try_pop (2 threads)` |~32.0 ns|~40.0 ns|~48.6 ns|~48.6 ns|
 | Layer 3 (`std`) | `enter_async_auto (ready poll)` |~145.5 ns|~147.0 ns|~156.8 ns|~156.8 ns|
 | Layer 3 (`std`) | `enter_async_auto park/wake/admit` |~572.7 ns|~584.4 ns|~597.5 ns|~597.5 ns|
@@ -336,6 +340,46 @@ Measured with 6 concurrent OS threads under contention (no CPU affinity pinning)
 | `cross_thread_isr_bridge_push_pop` | 2 threads | **~32.9 ns** | Lock-free SPSC ring: cache-line handoff between threads |
 
 The table above IS the 2026-12-09 run; the contended group moves between runs by design (the 2026-12-04 settle pass read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns for the same five rows on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 6.23M admissions/sec under 6-thread contention (one contended admission every 160.6 ns); the uncontended fast-path admission row above is 1.74 times cheaper (160.6 ns against 92.3 ns), and the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now.
+
+## THE FAULT STORM
+
+The contended group above COMMITS. A storm does not: an abort, a watchdog
+timeout or an implicit drop books a FAULT, and the booking takes the node
+mutex -- the one lock the lock-free fast path never touches. These rows
+are the degradation ceiling the happy path cannot show: the ADMISSION is
+the same, the SETTLE is what changes.
+
+| Operation | Mean | Against the happy path |
+|---|---|---|
+| `node.enter_auto + abort (uncontended)` | **~149.4 ns** | 1.62x the uncontended commit (92.3 ns): a fault settle, not a commit |
+| `node.enter_auto + implicit drop (uncontended)` | **~201.1 ns** | 2.18x the uncontended commit: the drop books a fault KIND, the abort books none |
+| `node.enter_auto + abort (6 threads)` | **~325.4 ns** | 2.03x the contended commit (160.6 ns) -- the rest is the convoy on the node mutex |
+| `node.enter_auto + implicit drop (6 threads)` | **~550.8 ns** | 3.43x the contended commit; p99 700.2 ns against the happy path's 185.0 ns |
+
+The shape of the curve: the uncontended fault settle is 1.62x a commit, and
+the SAME work under six threads is 2.03x a CONTENDED commit. The settle
+does not get slower by itself -- it gets slower because every failure in
+the storm books its fault under the SAME mutex. The tail says it louder
+than the mean: the implicit-drop storm reads p99 700.2 ns against the
+happy path's 185.0 ns, and the MEAN alone would never say so.
+
+**Why the abort is cheaper than the drop.** A planned abort books NO fault
+kind: it takes the node mutex ONCE (the `explicit_aborts` column) and
+writes no fault record. An implicit drop books a fault KIND: it takes the
+mutex TWICE (the columns, then the record and the flight slot) and clones
+the fault record twice. That is the whole gap between the two rows -- and
+it is the price of the ZERO-PANIC law, paid in the right place: the record
+is built and cloned OUTSIDE the lock, so the mutex stays unpoisonable and
+the ALLOCATION never happens under it.
+
+**What an operator should do with this.** A node that fails often wants
+its OWN node: the success path and the failure path do not share a lock,
+but they DO share a mutex. Under a storm the failure path is the one that
+queues. A node that fails in BURSTS is the case the bulkhead exists for --
+and the burst is exactly when the storm rows are the honest number.
+
+Measured on the same host and the same criterion profile as the tables
+above: `cargo bench --locked --bench admission_bench fault_storm`.
 
 ## COMPARED WITH OTHER LIBRARIES
 

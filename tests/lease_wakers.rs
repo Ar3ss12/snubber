@@ -178,3 +178,80 @@ fn a_cancelled_wait_does_not_steal_the_event_from_the_waiter_that_is_left() {
         "the surviving waiter was woken by the send"
     );
 }
+
+/// The PRICE of `wake_all`, COUNTED: every parked waiter is woken by
+/// EVERY send.
+///
+/// The mailbox wakes them ALL, and that is exactly what makes a lost
+/// wakeup impossible -- no waiter can be asleep while an event waits.
+/// The price is a thundering herd: with K parked reapers, ONE event wakes
+/// K wakers and exactly ONE of them takes the event. The count is the
+/// measurement: the herd is K wakes PER SEND, not one wake per event.
+///
+/// Slots 4..8 are used on purpose: the other tests in this file use 0..4,
+/// and the suite runs in parallel.
+#[test]
+fn every_send_wakes_every_parked_waiter() {
+    const FIRST: usize = 4;
+    const WAITERS: usize = 4;
+    for counter in &WAKES[FIRST..FIRST + WAITERS] {
+        counter.store(0, Ordering::SeqCst);
+    }
+    let (tx, rx) = LeaseChannel::pair(8);
+    let mut waiters = Vec::new();
+    for slot in FIRST..FIRST + WAITERS {
+        let mut fut = Box::pin(rx.recv_async());
+        let waker = counting_waker(slot);
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "waiter {slot} parks on its waker"
+        );
+        waiters.push(fut);
+    }
+
+    assert_eq!(tx.send(event(1)), LeaseSend::Sent);
+    for (index, counter) in WAKES[FIRST..FIRST + WAITERS].iter().enumerate() {
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "waiter {index} is woken by the send"
+        );
+    }
+
+    // The herd is per ARRIVAL, and the arrival RETIRES the waiters it
+    // woke: the send drains the waiter list, so a waiter that was woken
+    // and did not re-poll is not woken again. It is already AWAKE -- that
+    // is why no wakeup is lost.
+    assert_eq!(tx.send(event(2)), LeaseSend::Sent);
+    for (index, counter) in WAKES[FIRST..FIRST + WAITERS].iter().enumerate() {
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "waiter {index} was retired by the first wake: the send drains the waiter list"
+        );
+    }
+
+    // Re-poll: two waiters take the two events, the others park again.
+    let mut taken = 0;
+    for (index, fut) in waiters.iter_mut().enumerate() {
+        let waker = counting_waker(FIRST + index);
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(Some(_)) = fut.as_mut().poll(&mut cx) {
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, 2, "two events, two owners -- the herd lost nothing");
+
+    // The two that parked again are woken by the next arrival: in a live
+    // executor this is the repeating storm.
+    assert_eq!(tx.send(event(3)), LeaseSend::Sent);
+    let woken_again = WAKES[FIRST..FIRST + WAITERS]
+        .iter()
+        .filter(|counter| counter.load(Ordering::SeqCst) == 2)
+        .count();
+    assert_eq!(
+        woken_again, 2,
+        "the two re-parked waiters are woken again -- the herd repeats per arrival"
+    );
+}

@@ -48,6 +48,10 @@ KEYS=(
   layer5_cold_evidence/write_triage_node_card:8000
   layer3_lease/lease_send_recv:2000
   layer3_lease/resource_handoff:2000
+  fault_storm/fault_settle_abort:1500
+  fault_storm/fault_settle_implicit_drop:2000
+  fault_storm/fault_storm_abort_threads_6:3500
+  fault_storm/fault_storm_implicit_drop_threads_6:6000
 )
 
 # group/bench:floor_ns (mean point estimate, nanoseconds)

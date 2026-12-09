@@ -1630,13 +1630,33 @@ never opens. Two moves, both cheap:
 the slots, it LEAVES them held. The stuck state is visible now -- that is
 what `pending()` is for.)
 
-**The price of `wake_all`.** The mailbox wakes ALL the waiters on every
-send. That is exactly what makes a lost wakeup impossible -- no waiter
-can be asleep while an event waits -- and the price is a thundering
-herd: with K cloned reapers every event wakes K waiters, ONE wins it
-and the others go back to sleep. For a handful of reapers that is cheap.
-Do NOT scale one mailbox to dozens of threads: the wake storm, not the
-queue, is the limit.
+**THE CASCADE: a SLOW reaper is a refusal point.** The bulkhead bounds the
+LIVE EFFECT, and a pending compensation IS a live effect -- its slot stays
+held until the reaper acknowledges it. So a reaper that is slower than the
+traffic (a compensation gateway that stalls) does not only delay the
+compensation: it FILLS the bulkhead with dead transactions, and every
+newcomer is refused with `BulkheadFull`. The node admits `max_in_flight`
+concurrent transactions, so a reaper that cannot keep up turns that many
+slots into a queue.
+
+The refusal is PROMPT -- the caller is shed, not parked -- and counted
+(`bulkhead_rejections`); the backlog is visible (`pending()` on the sender,
+`in_flight()` on the node). This is the honest price of the slot law: the
+slot travels WITH the transaction because the effect is still live. The
+alternative is worse -- releasing the slot at the settle would let the
+bulkhead admit more work than the compensation can undo, and the pending
+effects would pile up unbounded.
+
+**The price of `wake_all`.** The mailbox wakes ALL the waiters that were
+parked when the event arrived -- that is exactly what makes a lost wakeup
+impossible, no waiter can be asleep while an event waits -- and the price
+is a thundering herd: with K cloned reapers ONE event wakes K wakers, ONE
+wins it and the others go back to sleep. The arrival RETIRES the waiters
+it woke (the send drains the waiter list), so a woken waiter that has not
+re-parked is not woken again -- it is already AWAKE, which is the other
+half of the no-lost-wakeup guarantee. For a handful of reapers that is
+cheap. Do NOT scale one mailbox to dozens of threads: the wake storm, not
+the queue, is the limit.
 
 **One machine, two payloads.** The RESOURCE channel is the SAME mailbox
 (`one generic implementation, two payload types`), so it obeys the same
@@ -1780,6 +1800,13 @@ the parent's rules can help.
 **A REPLAY is now VISIBLE, and the app decides what it means.** The keyed wire cannot prevent a replay (the tag carries no nonce and no sequence — a field the 44/48 B frame does not have), but the crate can STATE the fact. Every drain remembers the last `SETTLED_RING_MAX` (64) task ids it SETTLED — and only a commit that really settled an arm counts (a commit for an unknown task does not poison the ring). An arm that names one of those ids is a RE-ARM of a settled id: it is COUNTED (`replayed_arms()`), KEPT for forensics (`take_replayed_tokens()`) and MARKED on the rescued token (`RescuedToken::replayed`).
 
 **The window IS the scope of the detector.** It sees the last 64 SETTLEMENTS of this lineage -- and nothing older. A captured frame replayed after 65 newer transactions names an id that has fallen out of the window: the crate does NOT see it, does NOT count it, does NOT mark it -- the arm is armed normally, and `ReplayPolicy::Refuse` cannot refuse what it cannot see. So the ring is a NEIGHBOURHOOD detector (an immediate repeat inside the last 64 commits), NOT a lineage-lifetime guarantee: the long tail belongs to the APP's own id discipline (monotonic task ids per lineage).
+
+**The window is a TIME window in disguise.** 64 settlements is 64/R seconds of
+history, where R is the settlement rate of THIS drain: 64 ms at 1000 tx/s,
+640 ms at 100 tx/s, 6.4 s at 10 tx/s. The same 64 slots cover a minute of a
+quiet line and a blink of a hot one -- so the detector's reach depends on the
+load, and no RATE the crate knows makes it a barrier. On a hot lineage, treat
+the detector as what it is: a fast duplicate check, not a security control.
 
 **Runnable:** `examples/25_replay_fact.rs` -- the captured frame, the fact, the mark and both policies.
 

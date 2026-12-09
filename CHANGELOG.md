@@ -15,6 +15,27 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE FAULT STORM: the degradation ceiling of the failure path, measured.**
+  The contended bench COMMITS; a storm does not. An abort, a watchdog
+  timeout or an implicit drop books a FAULT, and the booking takes the node
+  mutex -- the one lock the lock-free fast path never touches. The new
+  `fault_storm` group in `benches/admission_bench.rs` measures it on six
+  threads:
+  - `node.enter_auto + abort`: 149.4 ns uncontended (1.62x the 92.3 ns
+    commit), 325.4 ns under six threads (2.03x the contended commit).
+  - `node.enter_auto + implicit drop`: 201.1 ns uncontended, 550.8 ns under
+    six threads (3.43x the contended commit; p99 700.2 ns against the happy
+    path's 185.0 ns).
+  - WHY the abort is cheaper than the drop: a planned abort books NO fault
+    kind (one mutex acquisition, the `explicit_aborts` column, and no fault
+    record), while an implicit drop books a fault KIND (two acquisitions,
+    and the record is cloned twice). The ~52 ns between the rows is that
+    difference -- and it is the ZERO-PANIC law paid in the right place: the
+    record is built and cloned OUTSIDE the lock.
+  - The rows are published in BENCHMARKS.md (THE SPREAD and the new THE
+    FAULT STORM section), mapped in both exporters, and gated in both
+    bench-gate flavors.
+
 - **THE LEASE CAPACITY CONTRACT: the reaper mailbox must hold every death
   notice.** A notice that does not fit is LOST FOREVER -- the compensation
   never runs, the node books `uncompensated_deliveries()` and stays CRIT --
@@ -123,6 +144,28 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   1.74x because it ADMITS.
 
 ### Fixed
+
+- **THE CASCADE WAS NOT NAMED: a slow reaper is a REFUSAL POINT.** The slot
+  law (0.9.0) says the slot travels into the delivery and comes home when
+  the delivery dies -- because the effect of the transaction is still live
+  until the compensation is done. That is mathematically honest, and the User
+  Guide named the DEAD reaper (a stuck state, visible in `pending()`) but
+  never the SLOW one: a reaper slower than the traffic FILLS the bulkhead
+  with dead transactions, and every newcomer is refused with `BulkheadFull`.
+  The refusal is prompt (the caller is shed, not parked) and counted; the
+  backlog is visible. The guide says so now, Invariant 35 carries the
+  cascade as a bullet, and `tests/misuse_lease_cascade.rs` pins the shape:
+  the bulkhead fills, the newcomer is refused, the refusal is prompt, and the
+  acknowledged delivery gives the slot back.
+  - The herd was measured too, and the prose corrected: an arrival wakes
+    EVERY parked waiter (K wakes for one event) but RETIRES them -- the send
+    drains the waiter list -- so a woken waiter that has not re-parked is not
+    woken again. It is already awake, which is the other half of the
+    no-lost-wakeup guarantee. `tests/lease_wakers.rs` counts it.
+  - The replay window was quantified the same way: 64 settlements is 64/R
+    seconds of history (64 ms at 1000 tx/s, 6.4 s at 10 tx/s), so the
+    detector's reach depends on the load -- it is a fast duplicate check,
+    not a security control. The guide says it in those words now.
 
 - **THE PUBLISHED NUMBERS TOLD TWO STORIES, and the prose was the part no
   oracle could see.** Four divergences, all in the docs a reader opens
@@ -377,8 +420,8 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **879 passed / 0 failed / 7 ignored** (83 unit + 754
-integration in 99 files + 49 doc-tests).
+The suite is now **883 passed / 0 failed / 7 ignored** (83 unit + 758
+integration in 100 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

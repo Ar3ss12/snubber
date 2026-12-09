@@ -1059,6 +1059,14 @@ DELIVERY is dropped -- not when the guard died.
 
 - The bulkhead bounds the LIVE EFFECT, not the guard's lifetime: a fresh
   arrival is refused while a compensation is pending.
+- THE CASCADE: a SLOW reaper is a REFUSAL POINT, not a slow path. While the
+  compensations pile up, the slots they hold ARE the bulkhead, and every
+  newcomer is refused with `BulkheadFull` -- promptly (the caller is shed,
+  not parked) and counted (`bulkhead_rejections`). The node admits
+  `max_in_flight` concurrent transactions, so a reaper that cannot keep up
+  turns that many slots into a queue. The backlog is visible (`pending()`,
+  `in_flight()`), and the alternative -- releasing the slot at the settle --
+  would let the bulkhead admit more work than the compensation can undo.
 - `in_flight() == 0` is a SHUTDOWN BARRIER: no live transaction AND no
   pending compensation. An executor may stop the world only now.
 - The permit is not `Clone` and has no TTL: its `Drop` releases the slot
@@ -1078,7 +1086,11 @@ Verification: `tests/lease_slot_law.rs` (the slot stays with the dead
 transaction until the compensation is done, the node looks busy until the
 reaper drains its tail, the overflow names the transaction it lost, the
 re-entrant compensation is refused, a commit releases the slot at once,
-and a node without a reaper releases it at the settle).
+and a node without a reaper releases it at the settle), plus
+`tests/misuse_lease_cascade.rs` (the cascade itself: a reaper that does not
+acknowledge fills the bulkhead with dead transactions, a newcomer is refused
+with `BulkheadFull`, the refusal is prompt, and the acknowledged delivery
+gives the slot back).
 
 ### Invariant 36: an INTERRUPTED compensation is never silent
 

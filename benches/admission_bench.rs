@@ -1444,9 +1444,194 @@ fn bench_lease_resource(c: &mut Criterion) {
     g.finish();
 }
 
+fn bench_fault_storm(c: &mut Criterion) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let mut g = c.benchmark_group("fault_storm");
+
+    // THE FIRE. The contended group COMMITS; a fault settle -- an abort, a
+    // watchdog timeout, an implicit drop -- books a FAULT, and the booking
+    // takes the node mutex that the lock-free fast path never touches. These
+    // rows are the degradation ceiling the happy path cannot show: the
+    // admission stays the same, the SETTLE is what changes.
+    //
+    // The breaker is OFF (trip_after_failures(0)): a storm of faults would
+    // otherwise trip it, and the row would measure the refusal path instead
+    // of the settle.
+    {
+        let node = SnubberNode::builder("bench_fs_abort")
+            .max_in_flight(65536)
+            .trip_after_failures(0)
+            .build();
+        g.bench_function("fault_settle_abort", |b| {
+            b.iter(|| {
+                let guard = node.enter_auto(|| {}).expect("admitted");
+                black_box(guard.abort("bench_fault"));
+            });
+        });
+    }
+    {
+        let node = SnubberNode::builder("bench_fs_drop")
+            .max_in_flight(65536)
+            .trip_after_failures(0)
+            .build();
+        g.bench_function("fault_settle_implicit_drop", |b| {
+            b.iter(|| {
+                let guard = node.enter_auto(|| {}).expect("admitted");
+                drop(guard);
+            });
+        });
+    }
+
+    // THE STORM. Six threads tear their transactions down at the same
+    // moment -- the shape a `select!` kill or a timeout storm produces.
+    // Every settle books a fault under the ONE node mutex, so the storm is
+    // serialized where the happy path is not.
+    {
+        let node = Arc::new(
+            SnubberNode::builder("bench_fs_storm_abort")
+                .max_in_flight(65536)
+                .trip_after_failures(0)
+                .build(),
+        );
+        g.bench_function("fault_storm_abort_threads_6", |b| {
+            let node = Arc::clone(&node);
+            b.iter_custom(|iters| {
+                let iters_per_thread = (iters as usize / 6).max(1);
+                let barrier = Arc::new(Barrier::new(7));
+                let stale = Arc::new(AtomicU64::new(0));
+                let admitted = Arc::new(AtomicU64::new(0));
+                let mut handles = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    let n = Arc::clone(&node);
+                    let br = Arc::clone(&barrier);
+                    let s = Arc::clone(&stale);
+                    let a = Arc::clone(&admitted);
+                    handles.push(thread::spawn(move || {
+                        br.wait();
+                        for _ in 0..iters_per_thread {
+                            let mut entered = false;
+                            for _ in 0..64 {
+                                match n.enter_auto(|| {}) {
+                                    Ok(guard) => {
+                                        black_box(guard.abort("bench_fault"));
+                                        a.fetch_add(1, Ordering::Relaxed);
+                                        entered = true;
+                                        break;
+                                    }
+                                    Err(snubber::EnterError::StaleEpoch) => {
+                                        s.fetch_add(1, Ordering::Relaxed);
+                                        thread::yield_now();
+                                    }
+                                    Err(_) => thread::yield_now(),
+                                }
+                            }
+                            assert!(entered, "stale retry exhausted after 64 attempts");
+                        }
+                    }));
+                }
+                let start = std::time::Instant::now();
+                barrier.wait();
+                for h in handles {
+                    h.join().expect("bench worker panicked");
+                }
+                let elapsed = start.elapsed();
+                let expected = (iters_per_thread * 6) as u64;
+                assert_eq!(
+                    admitted.load(Ordering::Relaxed),
+                    expected,
+                    "iter_custom multiplies by `iters`; every iteration must admit"
+                );
+                let stale_seen = stale.load(Ordering::Relaxed);
+                static STALE_WARNED: std::sync::Once = std::sync::Once::new();
+                if stale_seen * 2 >= expected {
+                    STALE_WARNED.call_once(|| {
+                        eprintln!(
+                            "BENCH WARN: the fault storm spends a large share of iterations on stale retries; ns/op includes retry cost"
+                        );
+                    });
+                }
+                elapsed
+            });
+        });
+    }
+    {
+        let node = Arc::new(
+            SnubberNode::builder("bench_fs_storm_drop")
+                .max_in_flight(65536)
+                .trip_after_failures(0)
+                .build(),
+        );
+        g.bench_function("fault_storm_implicit_drop_threads_6", |b| {
+            let node = Arc::clone(&node);
+            b.iter_custom(|iters| {
+                let iters_per_thread = (iters as usize / 6).max(1);
+                let barrier = Arc::new(Barrier::new(7));
+                let stale = Arc::new(AtomicU64::new(0));
+                let admitted = Arc::new(AtomicU64::new(0));
+                let mut handles = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    let n = Arc::clone(&node);
+                    let br = Arc::clone(&barrier);
+                    let s = Arc::clone(&stale);
+                    let a = Arc::clone(&admitted);
+                    handles.push(thread::spawn(move || {
+                        br.wait();
+                        for _ in 0..iters_per_thread {
+                            let mut entered = false;
+                            for _ in 0..64 {
+                                match n.enter_auto(|| {}) {
+                                    Ok(guard) => {
+                                        drop(guard);
+                                        a.fetch_add(1, Ordering::Relaxed);
+                                        entered = true;
+                                        break;
+                                    }
+                                    Err(snubber::EnterError::StaleEpoch) => {
+                                        s.fetch_add(1, Ordering::Relaxed);
+                                        thread::yield_now();
+                                    }
+                                    Err(_) => thread::yield_now(),
+                                }
+                            }
+                            assert!(entered, "stale retry exhausted after 64 attempts");
+                        }
+                    }));
+                }
+                let start = std::time::Instant::now();
+                barrier.wait();
+                for h in handles {
+                    h.join().expect("bench worker panicked");
+                }
+                let elapsed = start.elapsed();
+                let expected = (iters_per_thread * 6) as u64;
+                assert_eq!(
+                    admitted.load(Ordering::Relaxed),
+                    expected,
+                    "iter_custom multiplies by `iters`; every iteration must admit"
+                );
+                let stale_seen = stale.load(Ordering::Relaxed);
+                static STALE_WARNED_DROP: std::sync::Once = std::sync::Once::new();
+                if stale_seen * 2 >= expected {
+                    STALE_WARNED_DROP.call_once(|| {
+                        eprintln!(
+                            "BENCH WARN: the implicit-drop storm spends a large share of iterations on stale retries; ns/op includes retry cost"
+                        );
+                    });
+                }
+                elapsed
+            });
+        });
+    }
+
+    g.finish();
+}
+
 criterion_group!(
     name = benches;
     config = fast();
-    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_lease_resource, bench_contended
+    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_lease_resource, bench_contended, bench_fault_storm
 );
 criterion_main!(benches);

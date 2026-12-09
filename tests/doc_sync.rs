@@ -4670,9 +4670,10 @@ fn test_the_spread_prose_quotes_the_spread_table() {
 /// quoted 195.6 ns and the comparison paragraph quoted 177 ns -- figures of
 /// NO run in the evidence tree -- while the table right above them said
 /// 160.6 ns. A reader saw four numbers for one entity. The rule now: a
-/// bare figure in those two sections is a figure of SOME artifact under
+/// bare figure in those sections is a figure of SOME artifact under
 /// docs/evidence, so a figure that no run ever produced cannot be
-/// published.
+/// published. The FAULT STORM section joined the list when the storm rows
+/// were published -- it quotes bare figures the same way.
 #[test]
 fn test_the_contended_prose_figures_come_from_a_recorded_run() {
     let dir = std::path::Path::new("docs/evidence");
@@ -4709,6 +4710,7 @@ fn test_the_contended_prose_figures_come_from_a_recorded_run() {
     let mut checked = 0usize;
     for heading in [
         "## Contended Multi-Threaded Latencies",
+        "## THE FAULT STORM",
         "## COMPARED WITH OTHER LIBRARIES",
     ] {
         let Some(start) = bench_doc.find(heading) else {
