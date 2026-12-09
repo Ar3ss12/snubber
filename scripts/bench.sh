@@ -165,10 +165,56 @@ labels = {
     "diagnostic_line_hash": "diagnostic_line (FNV-1a verdict hash)",
     "write_triage_card": "write_triage(card)",
     "ranked_set_insert": "RankedSet::insert (teardown order)",
+    "node_enter_rate_limited": "rate limiter ARMED (node.enter_auto + commit)",
+    "drain_feed_replayed_arm": "PipeDrain::feed (replayed arm, fact stated)",
+    "anomalies_for_node": "find_anomalies_for_node (the node-level gate)",
+    "write_triage_node_card": "write_triage_node(card + live columns)",
+    "lease_send_recv": "LeaseChannel::send + try_recv (death notice)",
+    "resource_handoff": "AsyncResource drop -> mailbox hand-off",
 }
 
-print("| Operation | Average Latency | Notes |")
-print("|---|---|---|")
+import math
+
+
+def format_ns(value):
+    if value < 1000.0:
+        return f"{value:.1f} ns"
+    return f"{value / 1000.0:.2f} us"
+
+
+def batch_means(sample_path):
+    """The per-iteration cost of every measured batch.
+
+    Criterion measures N BATCHES (each an average over many iterations), so
+    the distribution published here is the distribution OF THE BATCHES --
+    not of raw single iterations. The mean can hide a batch that ran on a
+    loaded core; the median and the worst batch cannot.
+    """
+    try:
+        with open(sample_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    times = data.get("times") or []
+    iters = data.get("iters") or []
+    out = []
+    for total, count in zip(times, iters):
+        if count and count > 0:
+            out.append(float(total) / float(count))
+    return sorted(out)
+
+
+def percentile(sorted_values, fraction):
+    """The nearest-rank percentile of the sorted batches."""
+    if not sorted_values:
+        return None
+    rank = math.ceil(fraction * len(sorted_values)) - 1
+    rank = max(0, min(rank, len(sorted_values) - 1))
+    return sorted_values[rank]
+
+
+mean_rows = []
+spread_rows = []
 
 pattern = os.path.join(criterion_dir, "**", "estimates.json")
 estimate_files = sorted(glob.glob(pattern, recursive=True))
@@ -193,17 +239,39 @@ for path in estimate_files:
             if not (mean_ns >= 0.0):
                 raise ValueError(f"non-finite mean {mean_ns!r}")
 
-            if mean_ns < 1000.0:
-                latency = f"{mean_ns:.1f} ns"
-            else:
-                latency = f"{mean_ns / 1000.0:.2f} us"
+            mean_rows.append(f"| `{label}` | **{format_ns(mean_ns)}** | {group} bench |")
 
-            print(f"| `{label}` | **{latency}** | {group} bench |")
+            # The spread: the median, the p90, the p99 and the worst
+            # batch of the SAME run. A row without them is a mean and
+            # nothing else -- the mean is the number that hides a slow
+            # core.
+            sample_path = os.path.join(os.path.dirname(path), "sample.json")
+            batches = batch_means(sample_path)
+            if batches:
+                median = percentile(batches, 0.50)
+                p90 = percentile(batches, 0.90)
+                p99 = percentile(batches, 0.99)
+                worst = batches[-1]
+                spread_rows.append(
+                    f"| `{label}` | **{format_ns(median)}** | **{format_ns(p90)}** | "
+                    f"**{format_ns(p99)}** | **{format_ns(worst)}** | {group} bench |"
+                )
     except Exception as exc:
         # A corrupt or half-written estimate must fail the export: the
         # old `continue` silently dropped rows and still published.
         print(f"[bench] FAIL: cannot parse {path}: {exc}", file=sys.stderr)
         sys.exit(1)
+
+print("| Operation | Average Latency | Notes |")
+print("|---|---|---|")
+for row in mean_rows:
+    print(row)
+
+print("")
+print("| Operation | Median | p90 | p99 | Worst batch | Notes |")
+print("|---|---|---|---|---|---|")
+for row in spread_rows:
+    print(row)
 EOF
 
 if [ ! -s "${TMP_OUT}" ]; then

@@ -122,11 +122,32 @@ $labels = @{
     "diagnostic_line_hash"              = "diagnostic_line (FNV-1a verdict hash)"
     "write_triage_card"                 = "write_triage(card)"
     "ranked_set_insert"                 = "RankedSet::insert (teardown order)"
+    "node_enter_rate_limited"           = "rate limiter ARMED (node.enter_auto + commit)"
+    "drain_feed_replayed_arm"           = "PipeDrain::feed (replayed arm, fact stated)"
+    "anomalies_for_node"                = "find_anomalies_for_node (the node-level gate)"
+    "write_triage_node_card"            = "write_triage_node(card + live columns)"
+    "lease_send_recv"                   = "LeaseChannel::send + try_recv (death notice)"
+    "resource_handoff"                  = "AsyncResource drop -> mailbox hand-off"
+}
+
+function Format-Ns([double]$value) {
+    if ($value -lt 1000.0) { return "{0:F1} ns" -f $value }
+    return "{0:F2} us" -f ($value / 1000.0)
+}
+
+function Get-Percentile($sorted, [double]$fraction) {
+    # The nearest-rank percentile of the sorted batches.
+    if (-not $sorted -or $sorted.Count -eq 0) { return $null }
+    $rank = [int][math]::Ceiling($fraction * $sorted.Count) - 1
+    if ($rank -lt 0) { $rank = 0 }
+    if ($rank -ge $sorted.Count) { $rank = $sorted.Count - 1 }
+    return [double]$sorted[$rank]
 }
 
 $rows = [System.Collections.Generic.List[string]]::new()
 $rows.Add("| Operation | Average Latency | Notes |")
 $rows.Add("|---|---|---|")
+$spreadRows = [System.Collections.Generic.List[string]]::new()
 
 $estimates = Get-ChildItem -Path $criterionDir -Recurse -Filter "estimates.json" |
     Where-Object {
@@ -158,12 +179,37 @@ foreach ($est in $estimates) {
         Write-Error "Non-finite bench mean in $rel : $meanNs"
         exit 1
     }
-    $ns = if ($meanNs -lt 1000) {
-        "{0:F1} ns" -f $meanNs
-    } else {
-        "{0:F2} us" -f ($meanNs / 1000.0)
+    $rows.Add("| ``$label`` | **$(Format-Ns $meanNs)** | $group bench |")
+
+    # The spread: the median, the p90, the p99 and the worst batch of the
+    # SAME run. Criterion measures N BATCHES (each an average over many
+    # iterations), so this is the distribution OF THE BATCHES -- not of raw
+    # single iterations. The mean can hide a batch that ran on a loaded
+    # core; the median and the worst batch cannot.
+    $samplePath = Join-Path $est.DirectoryName "sample.json"
+    $batches = @()
+    if (Test-Path $samplePath) {
+        try {
+            $sample = Get-Content $samplePath -Raw | ConvertFrom-Json
+            for ($i = 0; $i -lt $sample.times.Count; $i++) {
+                $count = [double]$sample.iters[$i]
+                if ($count -gt 0) {
+                    $batches += ([double]$sample.times[$i] / $count)
+                }
+            }
+        } catch {
+            Write-Error "Cannot parse bench sample $samplePath : $_"
+            exit 1
+        }
     }
-    $rows.Add("| ``$label`` | **$ns** | $group bench |")
+    if ($batches.Count -gt 0) {
+        $sorted = $batches | Sort-Object
+        $median = Get-Percentile $sorted 0.50
+        $p90 = Get-Percentile $sorted 0.90
+        $p99 = Get-Percentile $sorted 0.99
+        $worst = [double]$sorted[$sorted.Count - 1]
+        $spreadRows.Add("| ``$label`` | **$(Format-Ns $median)** | **$(Format-Ns $p90)** | **$(Format-Ns $p99)** | **$(Format-Ns $worst)** | $group bench |")
+    }
 }
 
 if ($rows.Count -le 2) {
@@ -178,20 +224,26 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Forc
 # makes the snapshot differ byte-wise from the .sh flavor (and upsets
 # naive markdown diffs).
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$SnapshotText = ($rows -join "`r`n") + "`r`n"
+$allRows = [System.Collections.Generic.List[string]]::new()
+$allRows.AddRange($rows)
+$allRows.Add("")
+$allRows.Add("| Operation | Median | p90 | p99 | Worst batch | Notes |")
+$allRows.Add("|---|---|---|---|---|---|")
+$allRows.AddRange($spreadRows)
+$SnapshotText = ($allRows -join "`r`n") + "`r`n"
 $OutFilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outFile)
 [System.IO.File]::WriteAllText($OutFilePath, $SnapshotText, $Utf8NoBom)
 
 Write-Host "" -ForegroundColor DarkGray
-Write-Host "=== BENCH SNAPSHOT (ns/op mean point estimate) ===" -ForegroundColor Green
-$rows | ForEach-Object { Write-Host $_ }
+Write-Host "=== BENCH SNAPSHOT (ns/op mean point estimate + spread) ===" -ForegroundColor Green
+$allRows | ForEach-Object { Write-Host $_ }
 Write-Host "Snapshot written: $outFile" -ForegroundColor Cyan
 
 if ($GitHub) {
     # GitHub Actions: emit a compact GHA step summary table.
     $summary = $env:GITHUB_STEP_SUMMARY
     if ($summary) {
-        $rows | Add-Content -Path $summary -Encoding utf8
+        $allRows | Add-Content -Path $summary -Encoding utf8
     } else {
         # Strict parity with bench.sh's in_ci: only "true"/"1" count as CI.
         $CiFlag = if ($env:CI) { $env:CI.ToLowerInvariant() } else { "" }

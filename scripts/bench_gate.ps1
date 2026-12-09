@@ -46,7 +46,13 @@ $Keys = @(
     "layer5_cold_evidence/snapshot_v1_decode:15000",
     "layer5_cold_evidence/snapshot_v1_diff:300",
     "layer5_cold_evidence/write_triage_card:8000",
-    "layer5_cold_evidence/ranked_set_insert:300"
+    "layer5_cold_evidence/ranked_set_insert:300",
+    "layer2_std/node_enter_rate_limited:1500",
+    "layer4_drain_feed/drain_feed_replayed_arm:1500",
+    "layer5_cold_evidence/anomalies_for_node:20000",
+    "layer5_cold_evidence/write_triage_node_card:8000",
+    "layer3_lease/lease_send_recv:2000",
+    "layer3_lease/resource_handoff:2000"
 )
 
 if (-not (Test-Path $Root)) {

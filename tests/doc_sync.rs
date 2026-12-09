@@ -855,7 +855,14 @@ fn artifact_measurements(text: &str) -> Vec<(f64, bool, String)> {
 /// constant, two oracles: BENCHMARKS.md used to carry its own copy of the
 /// path in prose and `doc_sync` carried it twice, so a refreshed snapshot
 /// could be pointed at by one reader and missed by the other.
-const BENCH_ARTIFACT: &str = "docs/evidence/2026-12-09_bench_snapshot.md";
+const BENCH_ARTIFACT: &str = "docs/evidence/2026-12-09_bench_snapshot_spread_rows.md";
+
+/// The COMPARISON evidence: the same host, the same harness, the other
+/// libraries. It is a SECOND artifact on purpose -- the numbers in it
+/// were measured by a different process than the crate's own bench, so
+/// they cannot live in the bench artifact without two truths in one
+/// file. One constant, one oracle: the comparison table quotes THIS.
+const COMPARISON_ARTIFACT: &str = "docs/evidence/2026-12-09_comparison_same_host.md";
 
 /// Measured latencies have exactly one home in the public docs:
 /// BENCHMARKS.md. Every `~<number>` citation there must round or truncate
@@ -886,6 +893,13 @@ fn test_bench_numbers_match_evidence_artifact() {
          this oracle reads and the one the reader is sent to must be one file"
     );
 
+    // The COMPARISON table quotes the comparison artifact; the bench
+    // table quotes this one. A citation is REAL if a frozen artifact
+    // carries it -- and each table's OWN rows are pinned to their own
+    // artifact by the two pairing oracles below.
+    let comparison = COMPARISON_ARTIFACT;
+    let comparison_rows = artifact_measurements(&read_doc(comparison));
+
     let mut checked = 0usize;
     let citations = tilde_citations(&bench_doc);
     for c in &citations {
@@ -894,14 +908,16 @@ fn test_bench_numbers_match_evidence_artifact() {
         }
         assert!(
             rows.iter()
+                .chain(comparison_rows.iter())
                 .any(|(m, m_micros, _)| citation_matches(c, *m, *m_micros)),
-            "TRIPWIRE FIRED: BENCHMARKS.md cites '{}' but no row of {} \
+            "TRIPWIRE FIRED: BENCHMARKS.md cites '{}' but no row of {} or {} \
              rounds or truncates to it. Re-run `cargo bench`, refresh the \
              artifact from target/bench/snapshot.md, and update every \
              BENCHMARKS.md citation to the artifact value — never the \
              artifact to the docs.",
             c.raw,
-            artifact
+            artifact,
+            comparison
         );
         checked += 1;
     }
@@ -1008,6 +1024,162 @@ fn test_bench_rows_quote_their_own_measurement() {
         paired >= 30,
         "only {paired} citations were paired to their own row — the row parser \
          or the table shape broke and a green result here means nothing"
+    );
+}
+
+/// The mean is the number that HIDES a slow core: one batch that ran on
+/// a loaded core moves the mean and nothing else. The spread table
+/// (median, p90, p99, worst batch) is the distribution of the SAME run,
+/// so it needs its own oracle — the existence check would happily
+/// accept a p99 borrowed from another row's median.
+///
+/// The rule: every spread row quotes its OWN artifact row, one number
+/// per column, in the artifact's column order.
+#[test]
+fn test_the_spread_rows_quote_their_own_measurement() {
+    let artifact_text = read_doc(BENCH_ARTIFACT);
+    let bench_doc = read_doc("BENCHMARKS.md");
+
+    const HEADER: &str = "| Operation | Median | p90 | p99 | Worst batch | Notes |";
+    let Some(start) = artifact_text.find(HEADER) else {
+        panic!(
+            "TRIPWIRE FIRED: the bench artifact carries no spread table -- the \
+             exporter must publish the distribution beside the mean"
+        );
+    };
+    // The tail starts AFTER the header LINE: the header text is only a
+    // prefix of its line, so slicing at the text length would start the
+    // scan on the header's own remainder and break on the first row.
+    let after_header = start + HEADER.len();
+    let tail = match artifact_text[after_header..].find('\n') {
+        Some(offset) => &artifact_text[after_header + offset + 1..],
+        None => "",
+    };
+
+    let mut by_label: Vec<(String, Vec<(f64, bool)>)> = Vec::new();
+    for line in tail.lines() {
+        if line.starts_with("|---") {
+            continue;
+        }
+        if !line.starts_with("| `") {
+            break;
+        }
+        let label = normalize_cell(line.split('|').nth(1).unwrap_or(""));
+        let values: Vec<(f64, bool)> = artifact_measurements(line)
+            .into_iter()
+            .map(|(value, micros, _)| (value, micros))
+            .collect();
+        by_label.push((label, values));
+    }
+    assert!(
+        by_label.len() >= 40,
+        "the spread table carried only {} rows -- the table shape broke and a \
+         green result here means nothing",
+        by_label.len()
+    );
+
+    const HEADING: &str = "## THE SPREAD";
+    let Some(doc_start) = bench_doc.find(HEADING) else {
+        panic!(
+            "TRIPWIRE FIRED: BENCHMARKS.md has no {HEADING} section -- the \
+             distribution the artifact carries is not published"
+        );
+    };
+    let doc_tail = &bench_doc[doc_start..];
+
+    let mut checked = 0usize;
+    for line in doc_tail.lines() {
+        if !line.starts_with("| Layer") {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('|').collect();
+        let operation = normalize_cell(cells.get(2).copied().unwrap_or(""));
+        let Some((_, values)) = by_label.iter().find(|(label, _)| *label == operation) else {
+            continue;
+        };
+        let citations: Vec<Citation> = tilde_citations(line)
+            .into_iter()
+            .filter(|citation| citation.skip.is_none())
+            .collect();
+        assert_eq!(
+            citations.len(),
+            values.len(),
+            "TRIPWIRE FIRED: the spread row for {operation} quotes {} numbers, \
+             its artifact row carries {} -- one number per column, in order",
+            citations.len(),
+            values.len()
+        );
+        for (citation, (value, micros)) in citations.iter().zip(values.iter()) {
+            assert!(
+                citation_matches(citation, *value, *micros),
+                "TRIPWIRE FIRED: the spread row {operation} quotes {} but its own \
+                 artifact measurement is {value} -- the number came from a \
+                 different column or a different row",
+                citation.raw
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 40,
+        "only {checked} spread citations were paired to their own row -- the \
+         table shape broke and a green result here means nothing"
+    );
+}
+
+/// The COMPARISON table (the same host, the same harness, the other
+/// libraries) carries the same discipline as the bench table: every
+/// number it quotes comes from the COMPARISON artifact. A comparison
+/// table is exactly where a borrowed number hides -- the neighbours are
+/// all in the same ballpark, so nobody would notice a row that quotes
+/// its neighbour's figure.
+#[test]
+fn test_the_comparison_rows_quote_their_own_measurement() {
+    let artifact_text = read_doc(COMPARISON_ARTIFACT);
+    let bench_doc = read_doc("BENCHMARKS.md");
+
+    let mut by_label: Vec<(String, f64, bool)> = Vec::new();
+    for line in artifact_text.lines().filter(|line| line.starts_with("| `")) {
+        let label = normalize_cell(line.split('|').nth(1).unwrap_or(""));
+        if let Some((value, micros, _)) = artifact_measurements(line).into_iter().next() {
+            by_label.push((label, value, micros));
+        }
+    }
+    assert!(
+        by_label.len() >= 8,
+        "the comparison artifact carried only {} rows -- the table shape broke \
+         and a green result here means nothing",
+        by_label.len()
+    );
+
+    let mut checked = 0usize;
+    for line in bench_doc.lines().filter(|line| line.starts_with("| `")) {
+        let cell = normalize_cell(line.split('|').nth(1).unwrap_or(""));
+        // Only the COMPARISON rows: a bench row is not named by a
+        // comparison label (the comparison names snubber's rows
+        // differently on purpose), so it is skipped here and owned by
+        // the bench oracle.
+        let Some((_, value, micros)) = by_label.iter().find(|(label, _, _)| *label == cell) else {
+            continue;
+        };
+        for citation in tilde_citations(line) {
+            if citation.skip.is_some() {
+                continue;
+            }
+            assert!(
+                citation_matches(&citation, *value, *micros),
+                "TRIPWIRE FIRED: the comparison row {cell:?} quotes {} but its own \
+                 artifact measurement is {value} -- the number came from a \
+                 different row",
+                citation.raw
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 8,
+        "only {checked} comparison citations were paired to their own row -- \
+         the table shape broke and a green result here means nothing"
     );
 }
 /// above matches VALUES only, so a renamed API leaves a stale label that no

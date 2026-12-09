@@ -15,7 +15,9 @@ stays as the record of the tree that produced it.
 | `2026-10-30_pool_stress_report.json` | `cargo test --release --test supervisor_pool_stress -- --ignored --nocapture` | `reaped`/`ambush` 32/32, `tokens_seen`, `final_generation`, `wall_ms` |
 | `2026-10-30_pool_lease_stress_report.json` | `cargo test --release --test supervisor_pool_stress_lease -- --ignored --nocapture` | `stillborn` 24/24, `lease_kills` 24, `monitor_checks` 102,471 |
 | `2026-10-30_pool_mixed_stress_report.json` | `cargo test --release --test supervisor_pool_stress_mixed -- --ignored --nocapture` | `ambush`/`escape`/`stillborn`/`deadlocks` = 8/8/8/8, `deadlock: true` |
-| `2026-12-09_bench_snapshot.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on 2026-12-09), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | every `**<num> ns/us**` row cited by BENCHMARKS.md; the RELEASED 0.10.0 crate code (tag `v0.10.0`) with the HARNESS unchanged since the 0.8.5 line, so every row was measured by the same code that measured the December artifact -- the deltas are the host's, not the crate's |
+| `2026-12-09_comparison_same_host.md` | `cargo bench --locked --manifest-path scripts/bench_compare/Cargo.toml` (all groups, one full run on 2026-12-09) | every `**<num> ns/us**` row of the COMPARISON table in BENCHMARKS.md: snubber's admission and gateway next to `std::sync::Mutex`, `parking_lot::Mutex`, `tokio::sync::Semaphore`, `AtomicUsize`, `crossbeam-channel`, `flume` and `std::sync::mpsc` -- same host, same criterion profile, one process. The numbers were measured by ANOTHER process, so they live in their OWN artifact and their own oracle (`test_the_comparison_rows_quote_their_own_measurement`) |
+| `2026-12-09_bench_snapshot_spread_rows.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on 2026-12-09), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | every `**<num> ns/us**` row cited by BENCHMARKS.md, PLUS the spread of the same run (median, p90, p99, worst batch) over the 50 criterion batches; the RELEASED 0.10.0 crate code (tag `v0.10.0`) with six NEW harness rows for the contracts 0.9.0 and 0.10.0 shipped without a measurement |
+| `2026-12-09_bench_snapshot.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on 2026-12-09), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | superseded by `2026-12-09_bench_snapshot_spread_rows.md`; kept as the record of the tree whose HARNESS had neither the spread table nor the lease-law rows; the RELEASED 0.10.0 crate code (tag `v0.10.0`) with the HARNESS unchanged since the 0.8.5 line, so every row was measured by the same code that measured the December artifact -- the deltas are the host's, not the crate's |
 | `2026-12-05_bench_snapshot_observer_rows.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | every `**<num> ns/us**` row cited by BENCHMARKS.md; superseded by `2026-12-09_bench_snapshot.md`; the RELEASED 0.8.0 crate code (tag `v0.8.0`) with four new rows for the paths 0.8 introduced and left unmeasured: `SnubberNode::in_flight`, `NodeLabel::new`, `NodeSet::snapshots`, `diagnostic_line` |
 | `2026-12-05_bench_snapshot_barge_transfer.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | superseded by `2026-12-05_bench_snapshot_observer_rows.md`; kept as the record of the tree that carries the lock-free settle (F39) with the ORDERED books (F42) AND the ANTI-BARGE TRANSFER (F44 -- the waiter count rides inside the packed admission word, so the release and the "is somebody queued?" decision are one atomic step) |
 | `2026-12-04_bench_snapshot_settle_order.md` | `cargo bench --locked --bench admission_bench` (all groups, one full run on an idle host), table assembled by `powershell -ExecutionPolicy Bypass -File scripts/bench.ps1` | superseded by the 2026-12-05 set; kept as the record of the tree that carries the lock-free settle (F39) with the ORDERED books (F42 -- the streak reset precedes the slot release) |
@@ -120,8 +122,15 @@ with lane 0's number and never says so.
   column out of it.
 - `test_bench_numbers_match_evidence_artifact` and
   `test_bench_rows_quote_their_own_measurement` — the bench rows against
-  `2026-12-09_bench_snapshot.md`. The snapshot path is one constant,
+  `2026-12-09_bench_snapshot_spread_rows.md`. The snapshot path is one constant,
   `BENCH_ARTIFACT`, and BENCHMARKS.md must link the file that constant names.
+- `test_the_spread_rows_quote_their_own_measurement` — the DISTRIBUTION rows
+  (median, p90, p99, worst batch) against the same artifact's spread table, one
+  number per column: the mean and the spread live in DIFFERENT tables precisely
+  so that a p99 can never be checked against a mean.
+- `test_the_comparison_rows_quote_their_own_measurement` — the cross-library
+  rows against `2026-12-09_comparison_same_host.md`, whose labels are spelled
+  differently on purpose: a comparison row is not a bench row.
 
 Both directions matter: refresh the artifact by re-running the storm, then
 regenerate the doc from it. Never edit a report to match a sentence.

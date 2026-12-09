@@ -1,0 +1,30 @@
+[package]
+name = "bench-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The COMPARISON harness. It is NOT part of the `snubber` package: the
+# library stays zero-dependency, and this crate lives under `scripts/`
+# (the package `exclude` list keeps it out of the published .crate).
+# It exists so the numbers in BENCHMARKS.md's comparison table can be
+# REPRODUCED on the same host, in the same process, with the same
+# methodology -- instead of quoted from someone else's blog post.
+
+[dependencies]
+snubber = { path = "../.." }
+tokio = { version = "1", features = ["rt", "sync"] }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+flume = "0.11"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "compare"
+harness = false
+
+[profile.release]
+lto = true
+codegen-units = 1

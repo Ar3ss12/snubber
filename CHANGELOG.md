@@ -49,12 +49,55 @@ list is a CLAIM, not a proof.
     through. The 0.10.0 release did ship the break -- the declaration is
     corrected here, not rewritten.
 
+- THE BENCH HARNESS grew six rows for the contracts nobody had measured:
+  the 0.9.0 lease law and the 0.10.0 replay FACT shipped without a single
+  latency figure. The new rows are the DEATH NOTICE (`LeaseChannel::send +
+  try_recv`), the resource hand-off (`AsyncResource drop -> mailbox
+  hand-off`), the NODE-level anomaly gate (`find_anomalies_for_node`), the
+  LIVE triage card (`write_triage_node`), the ARMED rate limiter
+  (`rate limiter ARMED (node.enter_auto + commit)`) and the price of the
+  replay fact (`PipeDrain::feed (replayed arm, fact stated)`).
+  Two of them caught the harness, not the crate: the replay row was
+  measured against a HEARTBEAT frame (not an arm), so it priced the wrong
+  path -- the bench now arms a settled id, asserts that the re-arm is
+  COUNTED and that the frame is still parsed, and the row reads 211 ns
+  against the plain 194 ns feed. The armed rate limiter reads 148 ns
+  against the fast path's 93 ns: an armed reflex leaves the lock-free
+  path and pays the rate check on top of the slot claim -- the price of
+  the reflex that is OFF by default.
+
+- THE SPREAD: both exporters (`scripts/bench.sh`, `scripts/bench.ps1`)
+  now publish the DISTRIBUTION of every run beside its mean -- the median,
+  the p90, the p99 and the worst batch -- and BENCHMARKS.md carries it as
+  its own section (`## THE SPREAD`). The mean is the number that HIDES a
+  slow core: one batch that ran on a loaded core moves the mean and
+  nothing else. The percentiles are over the 50 criterion BATCHES (each
+  an average over many iterations), not over raw single iterations, and
+  the artifact says so. The two tables live apart on purpose: a mean row
+  and a spread row must never be checked against each other.
+
+- `scripts/bench_compare/` -- the SAME-HOST comparison harness: snubber's
+  admission and gateway next to the primitives an application would
+  otherwise reach for (`std::sync::Mutex`, `parking_lot::Mutex`,
+  `tokio::sync::Semaphore`, `AtomicUsize`, `crossbeam-channel`, `flume`,
+  `std::sync::mpsc`). It is a SEPARATE crate because the library stays
+  zero-dependency and the published .crate must not carry those
+  dependencies. Its numbers land in
+  `docs/evidence/2026-12-09_comparison_same_host.md` -- a SECOND artifact
+  on purpose: they were measured by another process, so two truths cannot
+  live in one file.
+  The honest reading: the atomic counter (9.2 ns) is the floor -- no
+  guard, no policy, no rollback -- and snubber's lock-free fast path
+  costs 91 ns, about 10x that. The gap IS the contract. Under six threads
+  the mutex degrades 4.4x because it SERIALIZES, while snubber degrades
+  1.74x because it ADMITS.
+
 ### Changed
 
-- The committed bench snapshot is refreshed: `docs/evidence/2026-12-09_bench_snapshot.md`
+- The committed bench snapshot is refreshed: `docs/evidence/2026-12-09_bench_snapshot_spread_rows.md`
   is now the artifact BENCHMARKS.md quotes (the `BENCH_ARTIFACT` constant in
   `tests/doc_sync.rs`), and every `~<number>` in BENCHMARKS.md comes from it
-  again. The run measured the RELEASED tree with the HARNESS unchanged, so
+  again. The run measured the RELEASED tree -- the crate code did not change, so
   the deltas are the HOST's, not the crate's -- and one of them is the
   lesson of the batch: the cold verdict line (`diagnostic_line`, the FNV-1a
   hash a user pastes into a bug report) read 2.24 us in the December
@@ -64,9 +107,16 @@ list is a CLAIM, not a proof.
   nobody re-measured is a CLAIM, not a measurement. The December artifact
   stays committed as the record of that tree.
 
+- The exporter label of the armed rate limiter changed from
+  `node.enter_auto + commit (rate limiter ARMED)` to `rate limiter ARMED
+  (node.enter_auto + commit)`. The row-pairing oracle binds a doc row to
+  the FIRST artifact label that is a prefix of it, and the old spelling was
+  a superstring of `node.enter_auto + commit` -- the armed row would have
+  been checked against the UNARMED measurement.
+
 ### Test count
 
-The suite is now **853 passed / 0 failed / 7 ignored** (83 unit + 722
+The suite is now **855 passed / 0 failed / 7 ignored** (83 unit + 724
 integration in 98 files + 48 doc-tests).
 
 ## 0.10.0 — 2026-12-09

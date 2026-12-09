@@ -1,9 +1,11 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use snubber::pool::{namespace_task, task_lane, task_local, PoolConfig, WorkerPool};
 use snubber::{
-    classify_stall_ceiling, gateway, ConflateSender, EpochGate, ExecutionEnvelope, IsrBridge,
-    IsrSignal, PipeDrain, Priority, ProcessToken, PulseWatch, SnubberGuard, SnubberNode,
-    StateDigest, TaskConduit, TransactionHeader, WorkerPulse, OP_HEARTBEAT, OP_PULSE,
+    classify_stall_ceiling, find_anomalies_for_node, gateway, write_triage_node, AnomalyPolicy,
+    AsyncResource, ConflateSender, EpochGate, ExecutionEnvelope, FaultKind, IsrBridge, IsrSignal,
+    LeaseChannel, LeaseEvent, PipeDrain, Priority, ProcessToken, PulseWatch, ResourceChannel,
+    SnubberGuard, SnubberNode, StateDigest, TaskConduit, TransactionHeader, WorkerPulse,
+    OP_HEARTBEAT, OP_PULSE,
 };
 use std::time::Duration;
 
@@ -114,6 +116,24 @@ fn bench_layer2(c: &mut Criterion) {
     g.bench_function("node_enter_auto_commit", |b| {
         let node = SnubberNode::builder("bench_auto")
             .max_in_flight(1024)
+            .build();
+        b.iter(|| {
+            let guard = node.enter_auto(|| {}).expect("a");
+            black_box(guard.commit());
+        });
+    });
+
+    // The ARMED token bucket: the rate limiter is a clock read plus a
+    // token arithmetic on every entry. The default (unarmed) row above
+    // pays NEITHER -- so this row is the price of the knob, measured
+    // against the same fast path with the bucket switched on.
+    // The ceiling is `u32::MAX` admissions per second, so the bucket is
+    // ARMED but never empty: a shed entry would measure the refusal
+    // path, not the armed admission path.
+    g.bench_function("node_enter_rate_limited", |b| {
+        let node = SnubberNode::builder("bench_rate")
+            .max_in_flight(1024)
+            .rate_per_sec(u32::MAX)
             .build();
         b.iter(|| {
             let guard = node.enter_auto(|| {}).expect("a");
@@ -441,6 +461,43 @@ fn bench_drain_feed(c: &mut Criterion) {
             let parsed = single.feed(black_box(&frame));
             // Kept inside the measured call on purpose: bench hygiene treats
             // an unasserted `feed` as a silent no-op scanner.
+            assert_eq!(parsed, 1, "scanner must parse exactly one frame per feed");
+            black_box(parsed)
+        });
+    });
+
+    // The replay FACT: an arm whose task id the drain already SETTLED.
+    // The detector is one bounded-ring lookup on the arm path -- this
+    // row is the price of STATING the fact, measured against the same
+    // KIND of frame above (an arm the drain never settled).
+    //
+    // OP_ARMED is the ARM opcode of the supervisor protocol: every
+    // opcode outside commit/heartbeat/snapshot/state arms a rescue.
+    const OP_ARMED: u32 = 9;
+    let replay_arm = ProcessToken::simple(7, OP_ARMED, 1).to_bytes();
+    let replay_commit = ProcessToken::commit(7).to_bytes();
+    // The FACT is proved OUTSIDE the timed closure: a re-armed settled
+    // id is COUNTED and the frame is still parsed.
+    let probe = PipeDrain::manual();
+    let armed = probe.feed(&replay_arm);
+    let settled = probe.feed(&replay_commit);
+    let replayed = probe.feed(&replay_arm);
+    assert_eq!(armed, 1, "the arm frame must parse exactly one frame");
+    assert_eq!(settled, 1, "the commit frame must parse exactly one frame");
+    assert_eq!(replayed, 1, "the re-armed frame is still parsed");
+    assert_eq!(probe.replayed_arms(), 1, "the re-arm must be COUNTED");
+    // The measured drain carries the same state: armed, then SETTLED.
+    let replaying = PipeDrain::manual();
+    let live_arm = replaying.feed(&replay_arm);
+    let live_commit = replaying.feed(&replay_commit);
+    assert_eq!(live_arm, 1, "the arm frame must parse exactly one frame");
+    assert_eq!(
+        live_commit, 1,
+        "the commit frame must parse exactly one frame"
+    );
+    g.bench_function("drain_feed_replayed_arm", |b| {
+        b.iter(|| {
+            let parsed = replaying.feed(black_box(&replay_arm));
             assert_eq!(parsed, 1, "scanner must parse exactly one frame per feed");
             black_box(parsed)
         });
@@ -1232,6 +1289,38 @@ fn bench_cold_evidence(c: &mut Criterion) {
         });
     });
 
+    // The NODE-level gate: the snapshot verdict PLUS the live columns
+    // the fixed 512 B frame cannot carry (an unproven compensation, an
+    // unfinished teardown). This is the check a CI gate runs on a live
+    // node -- and the reason the snapshot alone is not enough.
+    g.bench_function("anomalies_for_node", |b| {
+        let node = SnubberNode::builder("bench/anom").build();
+        let policy = AnomalyPolicy::default();
+        b.iter(|| {
+            black_box(find_anomalies_for_node(
+                black_box(&node),
+                black_box(&policy),
+            ));
+        });
+    });
+
+    // The LIVE triage card: the snapshot card plus the live columns.
+    // Same buffer discipline as the snapshot card above -- one buffer,
+    // many cards -- so the number is the card, not the allocator.
+    g.bench_function("write_triage_node_card", |b| {
+        let node = SnubberNode::builder("bench/triage_node").build();
+        for _ in 0..100 {
+            if let Ok(guard) = node.enter_auto(|| {}) {
+                guard.commit();
+            }
+        }
+        let mut card = String::with_capacity(snubber::SNAPSHOT_LEN * 4);
+        b.iter(|| {
+            card.clear();
+            black_box(write_triage_node(&mut card, black_box(&node))).is_ok()
+        });
+    });
+
     // Teardown ordering: one ranked insert into a fresh set. Criterion calls
     // the batched setup outside the timed window, so only the insert and the
     // set's drop land in the number.
@@ -1289,9 +1378,49 @@ fn bench_cold_evidence(c: &mut Criterion) {
     g.finish();
 }
 
+/// The lease law (the 0.9.0 line): the death notice and the resource
+/// hand-off. Both are cold paths -- a transaction died -- but they are
+/// the paths a SHUTDOWN pays, and nobody had measured either of them.
+fn bench_lease_resource(c: &mut Criterion) {
+    let mut g = c.benchmark_group("layer3_lease");
+
+    // The death notice: one bounded-channel send plus the two counters,
+    // then the cold poll that takes it back. The event carries the
+    // stage and the business key -- the compensation order itself.
+    g.bench_function("lease_send_recv", |b| {
+        let (tx, rx) = LeaseChannel::pair(1024);
+        let event = LeaseEvent::new(7, 2, Some(FaultKind::ImplicitDrop), 42);
+        b.iter(|| {
+            // The verdict is USED, not dropped: a `Full` mailbox would
+            // measure the loss path instead of the send path.
+            let sent = tx.send(black_box(event));
+            assert_eq!(
+                sent,
+                snubber::LeaseSend::Sent,
+                "the mailbox must accept the notice"
+            );
+            black_box(rx.try_recv());
+        });
+    });
+
+    // The resource hand-off at the dead stack: the resource moves into
+    // a bounded typed mailbox on Drop, and the reaper takes it from
+    // there. The hand-off never blocks -- it COUNTS a loss instead.
+    g.bench_function("resource_handoff", |b| {
+        let (tx, rx) = ResourceChannel::pair::<u64>(1024);
+        b.iter(|| {
+            let resource = AsyncResource::new(black_box(7u64), tx.clone());
+            drop(resource);
+            black_box(rx.try_recv());
+        });
+    });
+
+    g.finish();
+}
+
 criterion_group!(
     name = benches;
     config = fast();
-    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_contended
+    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_lease_resource, bench_contended
 );
 criterion_main!(benches);
