@@ -82,10 +82,12 @@ list is a CLAIM, not a proof.
   `tokio::sync::Semaphore`, `AtomicUsize`, `crossbeam-channel`, `flume`,
   `std::sync::mpsc`). It is a SEPARATE crate because the library stays
   zero-dependency and the published .crate must not carry those
-  dependencies. Its numbers land in
-  `docs/evidence/2026-12-09_comparison_same_host.md` -- a SECOND artifact
-  on purpose: they were measured by another process, so two truths cannot
-  live in one file.
+  dependencies. Its numbers land in a SECOND, LOCAL-ONLY artifact
+  (`2026-12-09_comparison_same_host.md`, in the owner's evidence folder) --
+  a second artifact on purpose: they were measured by another process, so
+  two truths cannot live in one file. The evidence folder is NOT published
+(see "Removed" below), so the published doc carries the FIGURES and the
+COMMAND that reproduces them, never a link to a file no reader can fetch.
   The honest reading: the atomic counter (9.2 ns) is the floor -- no
   guard, no policy, no rollback -- and snubber's lock-free fast path
   costs 91 ns, about 10x that. The gap IS the contract. Under six threads
@@ -94,10 +96,10 @@ list is a CLAIM, not a proof.
 
 ### Changed
 
-- The committed bench snapshot is refreshed: `docs/evidence/2026-12-09_bench_snapshot_spread_rows.md`
-  is now the artifact BENCHMARKS.md quotes (the `BENCH_ARTIFACT` constant in
-  `tests/doc_sync.rs`), and every `~<number>` in BENCHMARKS.md comes from it
-  again. The run measured the RELEASED tree -- the crate code did not change, so
+- The bench snapshot is refreshed: `2026-12-09_bench_snapshot_spread_rows.md`
+  (the owner's LOCAL evidence folder) is now the artifact BENCHMARKS.md
+  quotes (the `BENCH_ARTIFACT` constant in `tests/doc_sync.rs`), and every
+  `~<number>` in BENCHMARKS.md comes from it again. The run measured the RELEASED tree -- the crate code did not change, so
   the deltas are the HOST's, not the crate's -- and one of them is the
   lesson of the batch: the cold verdict line (`diagnostic_line`, the FNV-1a
   hash a user pastes into a bug report) read 2.24 us in the December
@@ -114,9 +116,34 @@ list is a CLAIM, not a proof.
   a superstring of `node.enter_auto + commit` -- the armed row would have
   been checked against the UNARMED measurement.
 
+### Removed
+
+- `docs/RISK_AUDIT.md` and the whole `docs/evidence/` tree are no longer
+  published. They leave the git index (`git rm -r --cached`), leave the
+  crates.io package (`Cargo.toml`'s `exclude`), and are ignored on disk --
+  the owner's working copy keeps them; a fresh checkout and a reader do
+  not. The reason is the LINK: a published doc that cites a file the reader
+  cannot fetch is a citation to nothing, and the figures those artifacts
+  carry are already published as NUMBERS plus the COMMANDS that reproduce
+  them.
+  - The oracles that pin the published numbers to those artifacts now SKIP
+    LOUDLY where the artifact is absent (`SKIP: ... is not published (the
+    evidence is local-only)`) instead of failing or passing vacuously: a
+    gate that cannot see its evidence must not pretend to have checked it.
+    On the owner's tree, where the evidence lives, every one of them runs
+    in full.
+  - The POLICY gets its own gate that ALWAYS runs:
+    `test_the_published_docs_link_no_unpublished_artifact` -- no published
+    doc may link an unpublished artifact, the reader-facing docs may not
+    NAME one either, `Cargo.toml` must exclude both paths, and the git
+    tree must not track them. It is the check that fires hardest exactly
+    where the artifact is missing: a fresh CI checkout. The CHANGELOG and
+    the INVARIANTS catalogue are exempt from the NAME rule -- they are the
+    history and the gate register, and they say so where they mention it.
+
 ### Test count
 
-The suite is now **855 passed / 0 failed / 7 ignored** (83 unit + 724
+The suite is now **856 passed / 0 failed / 7 ignored** (83 unit + 725
 integration in 98 files + 48 doc-tests).
 
 ## 0.10.0 — 2026-12-09
@@ -420,6 +447,31 @@ The PowerShell release driver named its lane-argument parameter `$args` -- the A
 - `tests/doc_sync.rs::test_the_release_lanes_must_name_their_targets` -- the tripwire pins the rule in BOTH flavors and names the same three lanes.
 
 Found while cutting the 0.10.0 release, by reading the lane LOG instead of its exit code.
+
+### Removed
+
+- `docs/RISK_AUDIT.md` and the whole `docs/evidence/` tree are no longer
+  published. They leave the git index (`git rm -r --cached`), leave the
+  crates.io package (`Cargo.toml`'s `exclude`), and are ignored on disk --
+  the owner's working copy keeps them; a fresh checkout and a reader do
+  not. The reason is the LINK: a published doc that cites a file the reader
+  cannot fetch is a citation to nothing, and the figures those artifacts
+  carry are already published as NUMBERS plus the COMMANDS that reproduce
+  them.
+  - The oracles that pin the published numbers to those artifacts now SKIP
+    LOUDLY where the artifact is absent (`SKIP: ... is not published (the
+    evidence is local-only)`) instead of failing or passing vacuously: a
+    gate that cannot see its evidence must not pretend to have checked it.
+    On the owner's tree, where the evidence lives, every one of them runs
+    in full.
+  - The POLICY gets its own gate that ALWAYS runs:
+    `test_the_published_docs_link_no_unpublished_artifact` -- no published
+    doc may link an unpublished artifact, the reader-facing docs may not
+    NAME one either, `Cargo.toml` must exclude both paths, and the git
+    tree must not track them. It is the check that fires hardest exactly
+    where the artifact is missing: a fresh CI checkout. The CHANGELOG and
+    the INVARIANTS catalogue are exempt from the NAME rule -- they are the
+    history and the gate register, and they say so where they mention it.
 
 ### Test count
 

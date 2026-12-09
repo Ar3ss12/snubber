@@ -1999,7 +1999,7 @@ For capacity, scale by lineage rather than by threads: `scripts/stress_multi_lin
 
 `scripts/stress_multi_lineage.py` is the Linux/macOS equivalent (Python 3 standard library only). It sends `SIGKILL` instead of `TerminateProcess` and verifies `(starttime, image basename)` before every kill: `/proc/<pid>/stat` field 22 plus `/proc/<pid>/exe` on Linux, `ps -o lstart=,comm=` on macOS. A recycled pid, a stale pid file or a foreign image therefore cannot redirect a kill, supervisors are excluded from the target set, and failed identity reads are never cached. Per-lane RSS growth is gated on both platforms; handle growth is sampled from `/proc/<pid>/fd` on Linux and from `lsof -nP -p <pid> -F f` on macOS, so the handle gate applies on both runners. `.github/workflows/stress.yml` runs three shapes — 4 x 250 armed-hold (70% ambush gate), 8 x 125 saturation and 4 x 500 free-running — on `ubuntu-latest` for every non-doc push and pull request, and on `macos-latest` (alongside `single-process-harness` and `multi-lineage-windows`) on schedule and manual dispatch, each preceded by the Python compile and unbound-name gates.
 
-Measured storm figures live in [BENCHMARKS.md](BENCHMARKS.md#multi-lineage-termination-storm-out-of-process-rescue): the repository rows are quoted from the committed reports in `docs/evidence/`, and the CI rows from one named workflow run, because a runner's report is not a repository artifact.
+Measured storm figures live in [BENCHMARKS.md](BENCHMARKS.md#multi-lineage-termination-storm-out-of-process-rescue): the repository rows are quoted from the storm runs of the commands above — the raw reports are NOT published, the evidence folder is local to the repository owner — and the CI rows from one named workflow run, because a runner's report is not a repository artifact.
 
 ```powershell
 # 10,000-kill Rust integration target:
@@ -2420,8 +2420,9 @@ locks only its own state, so per-reap figures scale with lanes, not with
 the pool (per-operation numbers: [BENCHMARKS.md](../BENCHMARKS.md)).
 The three pool storms run in the release profile
 (`cargo test --release --test supervisor_pool_stress -- --ignored`, plus
-`_mixed` and `_lease`) and are committed as
-`docs/evidence/2026-10-30_pool_*_stress_report.json`: 4 lanes × 8 armed
+`_mixed` and `_lease`); their raw reports are NOT published — the evidence
+folder is local to the repository owner — so the figures live in
+BENCHMARKS.md: 4 lanes × 8 armed
 kills reap 32/32 into the ambush bucket with `[9, 9, 9, 9]` generations;
 the mixed storm produces an equal four-way split (A/E/S/D = 8/8/8/8, 8
 rescued) with `deadlock=true` — the orphan mode keeps its pipe open past

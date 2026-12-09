@@ -18,6 +18,8 @@ exclude = [
     "AGENTS.md",
     "tech.md",
     "docs/DECISION_MATRIX.md",
+    "docs/RISK_AUDIT.md",
+    "docs/evidence/",
     "assets/",
     "experiments/",
 ]

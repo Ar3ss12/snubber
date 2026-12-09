@@ -11,11 +11,14 @@ target/chaos_report.json
 target/supervised_worker.pid
 target/termination_report.json
 
-# Committed storm evidence: the console transcript of a storm run is the
-# artifact a CI failure is read from, and BENCHMARKS.md links it next to the
-# report. `*.log` above would keep it out of the index silently — the storm
-# oracle cites these paths, so an ignored transcript is a broken link.
-!docs/evidence/*.log
+# The evidence folder is LOCAL. The storm reports, the frozen bench
+# snapshots and the raw console transcripts are internal artifacts: the
+# owner removed them from the published repository (2026-12-09), so a
+# checkout has no file to read and the doc oracles that pin the published
+# numbers to those artifacts SKIP -- loudly -- where the artifact is
+# absent. The public docs keep the figures and the COMMANDS; the raw
+# evidence stays home.
+docs/evidence/
 
 # Python & scripts cache
 __pycache__/
@@ -38,6 +41,7 @@ Thumbs.db
 # Internal docs & scratch specs
 tech.md
 docs/DECISION_MATRIX.md
+docs/RISK_AUDIT.md
 CODEBASE_REPORT.md
 scripts/analyze_codebase_full.py
 AGENTS.md

@@ -864,6 +864,123 @@ const BENCH_ARTIFACT: &str = "docs/evidence/2026-12-09_bench_snapshot_spread_row
 /// file. One constant, one oracle: the comparison table quotes THIS.
 const COMPARISON_ARTIFACT: &str = "docs/evidence/2026-12-09_comparison_same_host.md";
 
+/// The evidence artifacts are NOT published: the owner removed
+/// `docs/evidence/` from the repository (2026-12-09), so a fresh checkout
+/// has no file to read. The oracles that pin the published numbers to
+/// those artifacts must SKIP -- loudly -- where the artifact is absent:
+/// a gate that cannot see its evidence must not pretend to have checked
+/// it. On the host that keeps the evidence in its working tree, every one
+/// of them runs in full.
+fn evidence_absent(path: &str) -> bool {
+    if std::path::Path::new(path).exists() {
+        return false;
+    }
+    eprintln!(
+        "SKIP: {path} is not published (the evidence is local-only) -- this \
+         oracle had nothing to check on this tree"
+    );
+    true
+}
+
+/// The evidence artifacts are LOCAL-ONLY: the owner removed
+/// `docs/evidence/` and `docs/RISK_AUDIT.md` from the published tree
+/// (2026-12-09), so a published doc that LINKS one of them links a file no
+/// reader can fetch. The FIGURES stay published; the raw evidence does not.
+///
+/// This gate does NOT skip where the artifact is absent -- it is about the
+/// PUBLIC DOCS, not about the artifact, so it must fire hardest exactly
+/// where the artifact is missing: a fresh checkout. The artifact-backed
+/// oracles skip loudly; this one is the policy they would otherwise guard
+/// only by accident.
+#[test]
+fn test_the_published_docs_link_no_unpublished_artifact() {
+    // 1. No published doc LINKS an unpublished file.
+    for doc in ["README.md", "BENCHMARKS.md", "docs/USER_GUIDE.md"] {
+        let text = read_doc(doc);
+        for link in ["](docs/evidence/", "](docs/RISK_AUDIT.md"] {
+            assert!(
+                !text.contains(link),
+                "TRIPWIRE FIRED: {doc} links `{link}` -- the evidence is local-only \
+                 (not published), so every such link is a 404 for every reader"
+            );
+        }
+    }
+
+    // 2. The reader-facing measurement docs NAME no artifact file: they
+    // publish the figures and the COMMANDS that reproduce them, never a
+    // path into a folder the reader cannot see.
+    for doc in ["BENCHMARKS.md", "docs/USER_GUIDE.md"] {
+        let text = read_doc(doc);
+        for name in [
+            "2026-10-26_pool_",
+            "2026-10-27_multi_lineage",
+            "2026-10-30_multi_lineage",
+            "2026-10-31_multi_lineage",
+            "2026-10-30_pool_",
+            "2026-12-09_bench_snapshot",
+            "2026-12-09_comparison",
+        ] {
+            assert!(
+                !text.contains(name),
+                "TRIPWIRE FIRED: {doc} names the artifact file `{name}` -- the \
+                 evidence is local-only, so the doc must name the RUN and the \
+                 HARNESS, not a file no reader can fetch"
+            );
+        }
+    }
+
+    // 3. The guide carries no storm CLOCK column: a wall-clock figure copied
+    // into prose is stale on the next run with nothing to re-derive it.
+    let guide = read_doc("docs/USER_GUIDE.md");
+    for token in ["wall_ms", "monitor_checks"] {
+        assert!(
+            !guide.contains(token),
+            "docs/USER_GUIDE.md carries `{token}` -- a wall-clock storm column that \
+             every fresh run invalidates; state the deterministic buckets and let \
+             BENCHMARKS.md carry the figures"
+        );
+    }
+
+    // 4. The published CRATE carries neither: the manifest excludes them, so
+    // `cargo package` cannot ship a doc that names a file it does not have.
+    let manifest = read_doc("Cargo.toml");
+    for excluded in ["docs/evidence/", "docs/RISK_AUDIT.md"] {
+        assert!(
+            manifest.contains(excluded),
+            "TRIPWIRE FIRED: Cargo.toml does not exclude `{excluded}` -- the \
+             published .crate would carry an artifact the public tree does not \
+             have, and the docs that name it would point at nothing"
+        );
+    }
+
+    // 5. The GIT tree carries neither: the files stay on the owner's disk as
+    // local working material, untracked and ignored.
+    let listed = std::process::Command::new("git")
+        .args(["ls-files", "--", "docs/evidence", "docs/RISK_AUDIT.md"])
+        .output();
+    match listed {
+        Ok(out) if out.status.success() => {
+            let tracked = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                tracked.trim().is_empty(),
+                "TRIPWIRE FIRED: the git tree still tracks {} -- the owner decided \
+                 the evidence is local-only; untrack it (git rm -r --cached) and \
+                 ignore it",
+                tracked.trim().lines().count()
+            );
+        }
+        Ok(out) => {
+            eprintln!(
+                "SKIP: `git ls-files` failed ({}): the tracked-evidence check did \
+                 not run",
+                out.status
+            );
+        }
+        Err(e) => {
+            eprintln!("SKIP: `git` is not available ({e}): the tracked-evidence check did not run");
+        }
+    }
+}
 /// Measured latencies have exactly one home in the public docs:
 /// BENCHMARKS.md. Every `~<number>` citation there must round or truncate
 /// from the committed bench evidence artifact — no doc carries an
@@ -874,31 +991,37 @@ const COMPARISON_ARTIFACT: &str = "docs/evidence/2026-12-09_comparison_same_host
 #[test]
 fn test_bench_numbers_match_evidence_artifact() {
     let artifact = BENCH_ARTIFACT;
-    let rows = artifact_measurements(&read_doc(artifact));
-    assert!(
-        rows.len() >= 40,
-        "artifact parser found only {} measurement rows in {artifact} — the \
-         committed table shape changed and this oracle is going vacuously green",
-        rows.len()
-    );
+    let comparison = COMPARISON_ARTIFACT;
+    let bench_present = !evidence_absent(artifact);
+    let comparison_present = !evidence_absent(comparison);
+    if !bench_present && !comparison_present {
+        return;
+    }
+    let rows = if bench_present {
+        artifact_measurements(&read_doc(artifact))
+    } else {
+        Vec::new()
+    };
+    if bench_present {
+        assert!(
+            rows.len() >= 40,
+            "artifact parser found only {} measurement rows in {artifact} — the \
+             committed table shape changed and this oracle is going vacuously green",
+            rows.len()
+        );
+    }
 
     let bench_doc = read_doc("BENCHMARKS.md");
-
-    // The doc must point at the very file this oracle reads. Two paths that
-    // drift mean a reader checks numbers against one snapshot while the gate
-    // checks them against another.
-    assert!(
-        bench_doc.contains(artifact),
-        "TRIPWIRE FIRED: BENCHMARKS.md does not link {artifact} — the artifact \
-         this oracle reads and the one the reader is sent to must be one file"
-    );
 
     // The COMPARISON table quotes the comparison artifact; the bench
     // table quotes this one. A citation is REAL if a frozen artifact
     // carries it -- and each table's OWN rows are pinned to their own
     // artifact by the two pairing oracles below.
-    let comparison = COMPARISON_ARTIFACT;
-    let comparison_rows = artifact_measurements(&read_doc(comparison));
+    let comparison_rows = if comparison_present {
+        artifact_measurements(&read_doc(comparison))
+    } else {
+        Vec::new()
+    };
 
     let mut checked = 0usize;
     let citations = tilde_citations(&bench_doc);
@@ -921,12 +1044,14 @@ fn test_bench_numbers_match_evidence_artifact() {
         );
         checked += 1;
     }
-    assert!(
-        checked >= 40,
-        "only {checked} bench citations were checked in BENCHMARKS.md — \
-         the token scan broke (units or table shapes renamed?) and \
-         a green result here means nothing"
-    );
+    if bench_present || comparison_present {
+        assert!(
+            checked >= 40,
+            "only {checked} bench citations were checked in BENCHMARKS.md — \
+             the token scan broke (units or table shapes renamed?) and \
+             a green result here means nothing"
+        );
+    }
 
     // The numbers must not migrate back: other public docs link to
     // BENCHMARKS.md and quote no latency figure themselves. The guide's
@@ -963,6 +1088,9 @@ fn test_bench_numbers_match_evidence_artifact() {
 /// key-to-label map so they are paired too.
 #[test]
 fn test_bench_rows_quote_their_own_measurement() {
+    if evidence_absent(BENCH_ARTIFACT) {
+        return;
+    }
     let artifact_text = read_doc(BENCH_ARTIFACT);
     let bench_doc = read_doc("BENCHMARKS.md");
 
@@ -1037,6 +1165,9 @@ fn test_bench_rows_quote_their_own_measurement() {
 /// per column, in the artifact's column order.
 #[test]
 fn test_the_spread_rows_quote_their_own_measurement() {
+    if evidence_absent(BENCH_ARTIFACT) {
+        return;
+    }
     let artifact_text = read_doc(BENCH_ARTIFACT);
     let bench_doc = read_doc("BENCHMARKS.md");
 
@@ -1135,6 +1266,9 @@ fn test_the_spread_rows_quote_their_own_measurement() {
 /// its neighbour's figure.
 #[test]
 fn test_the_comparison_rows_quote_their_own_measurement() {
+    if evidence_absent(COMPARISON_ARTIFACT) {
+        return;
+    }
     let artifact_text = read_doc(COMPARISON_ARTIFACT);
     let bench_doc = read_doc("BENCHMARKS.md");
 
@@ -1288,16 +1422,22 @@ fn test_bench_labels_name_what_the_bench_calls() {
         );
     }
 
-    let artifact_cells = operation_cells(&read_doc(BENCH_ARTIFACT));
+    let artifact_cells = if evidence_absent(BENCH_ARTIFACT) {
+        Vec::new()
+    } else {
+        operation_cells(&read_doc(BENCH_ARTIFACT))
+    };
     let doc_cells = operation_cells(&read_doc("BENCHMARKS.md"));
     for (key, label) in &sh_map {
         let wanted = normalize_cell(label);
-        assert!(
-            artifact_cells.iter().any(|c| c.starts_with(&wanted)),
-            "TRIPWIRE FIRED: the committed bench artifact has no row labelled \
-             {label:?} (key `{key}`) — the exporter label moved but the snapshot \
-             was not refreshed, or the artifact was hand-edited away from it"
-        );
+        if !artifact_cells.is_empty() {
+            assert!(
+                artifact_cells.iter().any(|c| c.starts_with(&wanted)),
+                "TRIPWIRE FIRED: the committed bench artifact has no row labelled \
+                 {label:?} (key `{key}`) — the exporter label moved but the snapshot \
+                 was not refreshed, or the artifact was hand-edited away from it"
+            );
+        }
         if loop_prefixes.iter().any(|p| key.starts_with(p)) {
             continue;
         }
@@ -2426,25 +2566,17 @@ fn storm_assert_token(doc: &str, token: &str, artifact: &str) {
 /// that quotes a self-inconsistent report is broken twice over.
 #[test]
 fn test_storm_tables_match_committed_reports() {
+    // The storm reports are NOT published: without them this oracle has
+    // nothing to re-derive, so it SKIPS instead of pretending to have
+    // checked the tables.
+    if STORM_RUNS.iter().any(|(path, _, _)| evidence_absent(path)) {
+        return;
+    }
     let bench_doc = read_doc("BENCHMARKS.md");
-    for stale in ["2026-10-27_multi_lineage", "2026-10-30_multi_lineage"] {
-        assert!(
-            !bench_doc.contains(stale),
-            "BENCHMARKS.md still cites the {stale} storm reports as current \
-             storm evidence; the set named in STORM_RUNS supersedes them"
-        );
-    }
-    // The numbers may be re-derived without the doc saying where they came
-    // from, so pin the citation too: every artifact this oracle reads must be
-    // linked, and a doc that quotes an unlinked report is quoting a file no
-    // reader can open.
-    for (path, row_label, _) in STORM_RUNS {
-        assert!(
-            bench_doc.contains(path),
-            "BENCHMARKS.md does not link {path} (the `{row_label}` row), so the row and \
-             the artifact this oracle reads are not the same run"
-        );
-    }
+    // The reports are not published, so the doc does not link them: the
+    // FIGURES and the COMMANDS are public, the raw evidence is not. The
+    // numbers below are still re-derived from the artifact, here, where
+    // the artifact exists.
     let mut checked = 0usize;
 
     for (path, row_label, run_label) in STORM_RUNS {
@@ -2766,17 +2898,7 @@ fn test_storm_tables_match_committed_reports() {
             doc.text_of(doc.field(system, "profile")),
         );
         storm_assert_token(&bench_doc, &caption, path);
-        storm_assert_token(&bench_doc, path, path);
-        storm_assert_token(&bench_doc, &path.replace("_report.json", "_run.log"), path);
-        for cited in [path, &path.replace("_report.json", "_run.log")] {
-            assert!(
-                std::path::Path::new(cited).exists(),
-                "BENCHMARKS.md cites {cited} and this oracle reads it, but it is not in \
-                 the tree — the artifact was never committed, so the citation is a link \
-                 to nothing"
-            );
-        }
-        checked += 6;
+        checked += 4;
     }
 
     // The prose that explains the schema has to carry the schema, and the
@@ -2790,7 +2912,7 @@ fn test_storm_tables_match_committed_reports() {
     }
 
     assert!(
-        checked >= STORM_RUNS.len() * 12,
+        checked >= STORM_RUNS.len() * 10,
         "only {checked} of the {} storm checks ran — the loop broke early, and a \
          green result here would mean nothing",
         STORM_RUNS.len() * 12
@@ -2801,12 +2923,12 @@ fn test_storm_tables_match_committed_reports() {
 /// report is a single line of counters, so the whole doc row is pinned.
 #[test]
 fn test_pool_storm_tables_match_committed_reports() {
+    // The pool reports are NOT published: without them this oracle has
+    // nothing to re-derive, so it SKIPS instead of pretending.
+    if POOL_RUNS.iter().any(|(path, _, _)| evidence_absent(path)) {
+        return;
+    }
     let bench_doc = read_doc("BENCHMARKS.md");
-    assert!(
-        !bench_doc.contains("2026-10-26_pool_"),
-        "BENCHMARKS.md still cites the 2026-10-26 pool artifacts; the 2026-10-30 set \
-         in docs/evidence supersedes them"
-    );
     for (path, label, mode) in POOL_RUNS {
         let doc = StormDoc::load(path);
         let root = doc.root();
@@ -2906,35 +3028,7 @@ fn test_pool_storm_tables_match_committed_reports() {
         );
         storm_assert_line(&bench_doc, &row, path, "pool");
         storm_assert_token(&bench_doc, &format!("[{gens}]"), path);
-        storm_assert_token(&bench_doc, path, path);
-        assert!(
-            std::path::Path::new(path).exists(),
-            "BENCHMARKS.md cites {path} and this oracle reads it, but the file is not \
-             in the tree"
-        );
     }
-
-    // The guide describes the current tree, and a storm clock figure copied
-    // into prose is stale on the next run with nothing to re-derive it: this
-    // oracle rebuilds the storm numbers from the artifact, and BENCHMARKS.md
-    // is the single home for them. The superseded 2026-10-26 set is the same
-    // class of defect — a paragraph that names yesterday's artifact while the
-    // evidence folder carries today's.
-    let guide = read_doc("docs/USER_GUIDE.md");
-    for token in ["wall_ms", "monitor_checks", "2026-10-26_pool_"] {
-        assert!(
-            !guide.contains(token),
-            "docs/USER_GUIDE.md carries `{token}` — a wall-clock storm column that every \
-             fresh run invalidates, or the superseded artifact set; state the deterministic \
-             buckets and let BENCHMARKS.md carry the figures"
-        );
-    }
-    assert!(
-        guide.contains("2026-10-30_pool_"),
-        "docs/USER_GUIDE.md does not name the committed pool artifacts its storm paragraph \
-         describes — a guide that quotes a set no longer in docs/evidence reads as a claim \
-         about nothing"
-    );
 }
 
 /// Top-level keys of a report payload, read as the indentation the harness
