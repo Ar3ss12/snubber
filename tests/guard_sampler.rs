@@ -102,7 +102,7 @@ fn the_documented_guard_size_matches_the_measured_size() {
         std::fs::read_to_string("docs/USER_GUIDE.md").expect("failed to read docs/USER_GUIDE.md");
 
     // The sampler section names the size next to the type.
-    let stated = format!("`TrackedGuard<fn()>` stays {measured} B");
+    let stated = format!("`TrackedGuard<fn()>` is {measured} B");
     assert!(
         guide.contains(&stated),
         "docs/USER_GUIDE.md must state the MEASURED guard size ({measured} B) \

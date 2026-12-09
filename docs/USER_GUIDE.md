@@ -300,9 +300,7 @@ let guard = node.enter(1, 1, || laser_off())?.with_cpu_sampler_shared(Arc::new(s
 
 `with_cpu_sampler_shared` is the only sampler path that allocates (the
 `Arc` you pass is the allocation); the guard stores one fat pointer and
-`TrackedGuard<fn()>` stays 336 B (320 B plus the 8-byte business context
-the lease event carries and the 8 bytes the fault record spends on the
-same key, so a fault names the transaction it is about). The closure is typed
+`TrackedGuard<fn()>` is 336 B. The closure is typed
 `dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe`, so the
 guard keeps its auto traits (a bare `dyn Fn` would
 strip them). When both samplers are attached, the shared one wins.

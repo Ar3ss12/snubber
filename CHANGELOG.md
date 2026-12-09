@@ -197,6 +197,20 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     and the `NodeLedger` field): LEDGER, not node -- and the queued notices
     HOLD it.
 
+- **THE GUARD'S SIZE IS STATED ONCE, WITHOUT A SECOND STORY.** The sampler
+  section said "`TrackedGuard<fn()>` stays 336 B (320 B plus the 8-byte
+  business context ... and the 8 bytes the fault record spends on the
+  same key)" while the quick-reference table said "+16 B inside the 336 B
+  guard (the `Arc<dyn Fn>` fat pointer)". Both said 336 -- but they told
+  DIFFERENT stories about the same 16 bytes, and NEITHER decomposition is
+  the code's: the guard always carries BOTH sampler fields (the plain `fn`
+  pointer AND the 16 B `Arc<dyn Fn>` fat pointer), so attaching the shared
+  sampler costs no extra bytes at all. The section now states the fact and
+  nothing else: `TrackedGuard<fn()>` is 336 B.
+  - The tripwire follows the wording:
+    `tests/guard_sampler.rs::the_documented_guard_size_matches_the_measured_size`
+    now pins "is {measured} B" next to the type.
+
 - THE BENCH MEASURED NOTHING in two rows, and the document contradicted
   itself because of it. `process_token.to_bytes()` published 7.6 ns and
   `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
