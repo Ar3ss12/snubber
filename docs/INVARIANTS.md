@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following thirty-six invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–36 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about):
+The state machine of `snubber` guarantees that the following forty-two invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1268,6 +1268,30 @@ time; the scanner finds the crate's public items; the scanner ignores
 parameter names). PROOF: `SNUBBER_API_BASELINE=v0.9.0 cargo test --test
 api_surface` runs the gate against the tag BEFORE the release that
 introduced the breaks and names all fifteen.
+### Invariant 42: the reaper mailbox holds every death notice
+
+A death notice that the mailbox cannot take is LOST FOREVER: the
+compensation never runs, the node books `uncompensated_deliveries()` and
+the node-level gate says CRIT (Invariant 39). The builder therefore
+REFUSES a mailbox that cannot hold every notice the node can produce:
+
+$$\text{cap} \ge \text{required} = \begin{cases} \text{max\_in\_flight} & \text{under RejectNew} \\ \text{max\_in\_flight} + 1 & \text{under EvictOldest} \end{cases}$$
+
+The proof is structural, not statistical: every queued delivery RIDES a
+`SlotPermit`, so the pending notices never outnumber the occupied slots
+(`pending <= in_flight <= required`). A send is refused only when
+`queue.len() >= cap`, which would need `in_flight >= cap + 1 > required` --
+impossible. The mailbox cannot overflow, whatever the reaper does.
+
+The promises are COUNTED: two nodes on ONE channel cannot overcommit it
+(the second `build()` panics with `already promised`), and a promise is
+released when the node dies, so a channel can be reused.
+
+The one exception is EXPLICIT: a slot-less event (a standalone
+`AsyncLease`, or a bare `LeaseEvent` fired into the same channel) holds no
+slot, so nothing bounds it -- it is the only way to still overflow a
+node-bound mailbox. The loss is booked, never silent (Invariant 39).
+
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:

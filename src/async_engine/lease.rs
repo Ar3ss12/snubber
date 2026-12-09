@@ -258,6 +258,26 @@ impl LeaseSender {
         self.inner.capacity()
     }
 
+    /// PROMISE `slots` of the capacity to a node-bound sender.
+    ///
+    /// The crate uses this to hold the capacity contract: the mailbox
+    /// must be able to hold EVERY death notice the node can produce.
+    /// See
+    /// [`SnubberNodeBuilder::lease_sink`](crate::node::SnubberNodeBuilder::lease_sink).
+    pub(crate) fn try_reserve(&self, slots: usize) -> bool {
+        self.inner.try_reserve(slots)
+    }
+
+    /// Give the promised slots back (the node died).
+    pub(crate) fn release_reservation(&self, slots: usize) {
+        self.inner.release_reservation(slots);
+    }
+
+    /// The slots promised to the node-bound senders right now.
+    pub(crate) fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
     /// Death notices still QUEUED in the mailbox.
     ///
     /// The sender-side view of the backlog: the node can see how many
@@ -384,6 +404,19 @@ pub struct LeaseChannel {
 
 impl LeaseChannel {
     /// Build with `cap` slots (1024 recommended for a storm fence).
+    ///
+    /// The capacity is a CONTRACT when the channel is bound to a node
+    /// with
+    /// [`SnubberNodeBuilder::lease_sink`](crate::node::SnubberNodeBuilder::lease_sink):
+    /// the mailbox must hold EVERY death notice that node can produce --
+    /// `max_in_flight` slots, or `max_in_flight + 1` under
+    /// [`OverflowPolicy::EvictOldest`](crate::node::OverflowPolicy). A
+    /// notice that does not fit is LOST FOREVER (nobody compensates that
+    /// transaction and the node stays CRIT), so the builder REFUSES a
+    /// channel that is too small.
+    ///
+    /// A standalone [`AsyncLease`] owns no bulkhead, so it needs no such
+    /// promise: the capacity is a memory fence there.
     #[must_use]
     pub fn pair(cap: usize) -> (LeaseSender, LeaseReceiver) {
         let inner = Mailbox::<LeaseDelivery>::new(cap);

@@ -164,7 +164,7 @@ fn main() {
     // The reaper dropped the delivery WITHOUT the acknowledgement: the
     // crate cannot prove the compensation ran, so it books the delivery
     // as UNCOMPENSATED instead of assuming the best.
-    let (tx2, rx2) = LeaseChannel::pair(8);
+    let (tx2, rx2) = LeaseChannel::pair(16);
     let node2 = SnubberNode::builder("payments").lease_sink(tx2).build();
     {
         let mut guard = node2.enter_auto(|| {}).expect("admitted");

@@ -32,7 +32,7 @@ use snubber::{
 
 fn main() {
     // ---- 1. A node whose protection BROKE ---------------------------
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("payments").lease_sink(tx).build();
 
     {

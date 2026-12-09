@@ -1113,6 +1113,31 @@ impl SnubberNodeBuilder {
     /// A FULL mailbox is not swallowed: the node books `BufferOverflow`, so
     /// a lost lease event is visible in the node's telemetry.
     ///
+    /// # THE CAPACITY CONTRACT
+    ///
+    /// The mailbox must be able to hold EVERY death notice this node can
+    /// produce, because a notice that does not fit is LOST FOREVER: the
+    /// compensation never runs, the node books `uncompensated_deliveries`
+    /// and stays CRIT. The required capacity is:
+    ///
+    /// | overflow policy | required capacity |
+    /// |---|---|
+    /// | `OverflowPolicy::RejectNew` (the default) | `max_in_flight` |
+    /// | `OverflowPolicy::EvictOldest` | `max_in_flight + 1` |
+    ///
+    /// `EvictOldest` allows ONE extra slot, so it needs one more.
+    ///
+    /// [`build`](Self::build) REFUSES a mailbox that cannot hold that
+    /// many notices, and it counts the promises: two nodes on ONE channel
+    /// cannot overcommit it (the second `build()` panics with the
+    /// numbers). The promise is released when the node dies, so a channel
+    /// can be reused by the next node.
+    ///
+    /// A slot-less event (a standalone [`AsyncLease`](crate::AsyncLease),
+    /// or a bare [`LeaseEvent`](crate::LeaseEvent) fired into the same
+    /// channel) holds NO slot, so nothing bounds it: it is the one way to
+    /// still overflow a node-bound mailbox. Give it its own channel.
+    ///
     /// ```rust
     /// use snubber::{LeaseChannel, SnubberNode};
     ///
@@ -1126,9 +1151,60 @@ impl SnubberNodeBuilder {
         self
     }
 
+    /// The number of death notices this node can produce AT ONCE.
+    ///
+    /// `RejectNew` bounds the occupancy by `max_in_flight`;
+    /// `EvictOldest` allows ONE extra slot (`max_in_flight + 1`), so
+    /// the mailbox needs one more.
+    fn lease_required_capacity(&self) -> usize {
+        match self.overflow {
+            OverflowPolicy::EvictOldest => self.max_in_flight.saturating_add(1),
+            OverflowPolicy::RejectNew => self.max_in_flight,
+        }
+    }
+
+    /// PROMISE the reaper mailbox the slots this node may fill.
+    ///
+    /// The mailbox is bounded, and a death notice that does not fit is
+    /// LOST FOREVER: the compensation never runs, the node books
+    /// `uncompensated_deliveries` and stays CRIT. So the builder
+    /// REFUSES a mailbox that cannot hold every notice this node can
+    /// produce -- and it refuses a channel that is already promised to
+    /// other nodes (the promises are counted).
+    ///
+    /// The promise is released when the node dies, so a channel that is
+    /// free again can be promised to another node.
+    fn reserve_lease_capacity(&self) -> usize {
+        let Some(sink) = self.lease_sink.as_ref() else {
+            // No reaper bound: no notice, no promise.
+            return 0;
+        };
+        let required = self.lease_required_capacity();
+        assert!(
+            sink.try_reserve(required),
+            "snubber: the reaper mailbox cannot hold every death notice: \
+             capacity {}, already promised {}, required {} \
+             (max_in_flight {}, overflow policy {:?}). \
+             Build the channel with LeaseChannel::pair(cap) where cap >= required \
+             -- one mailbox per node, or a capacity that covers the SUM of the \
+             nodes' requirements.",
+            sink.capacity(),
+            sink.reserved(),
+            required,
+            self.max_in_flight,
+            self.overflow,
+        );
+        required
+    }
+
     /// Build the node.
     #[must_use]
     pub fn build(self) -> SnubberNode {
+        // THE LEASE CAPACITY CONTRACT: the reaper mailbox must be able
+        // to hold EVERY death notice this node can produce. The promise
+        // is taken BEFORE the node exists and comes back when the node
+        // dies, so two nodes cannot overcommit one mailbox.
+        let lease_reservation = self.reserve_lease_capacity();
         // Pressure flag: read lock-free on every admission, written ONLY
         // by `note_memory_kb` (one owner per knob).
         let memory_pressure = Arc::new(AtomicBool::new(false));
@@ -1165,6 +1241,7 @@ impl SnubberNodeBuilder {
                 // the book WITHOUT the mutex (a lock-free settle).
                 admission: Arc::clone(&admission),
                 lease_sink: self.lease_sink,
+                lease_reservation,
                 books: Mutex::new(NodeInner {
                     name: self.name,
                     max_in_flight: self.max_in_flight,
@@ -2784,6 +2861,26 @@ pub(crate) struct NodeLedger {
     /// already carries this `Arc`, so it reaches the sink without a lock
     /// and without growing the guard by a pointer.
     lease_sink: Option<crate::async_engine::LeaseSender>,
+    /// The slots this node PROMISED to the reaper mailbox (`0` = no
+    /// sink, no promise).
+    ///
+    /// The promise is the capacity contract: the mailbox may not hold
+    /// more notices than it has room for, and a notice that does not fit
+    /// is LOST FOREVER. The promise goes back when the ledger dies, so a
+    /// channel that is free again can be promised to another node.
+    lease_reservation: usize,
+}
+
+impl Drop for NodeLedger {
+    fn drop(&mut self) {
+        // The promise goes home with the node. No node lock is taken
+        // here: the ledger's Drop owns nothing but the mailbox gauge.
+        if self.lease_reservation > 0 {
+            if let Some(sink) = self.lease_sink.as_ref() {
+                sink.release_reservation(self.lease_reservation);
+            }
+        }
+    }
 }
 
 impl NodeLedger {

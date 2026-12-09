@@ -15,6 +15,34 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE LEASE CAPACITY CONTRACT: the reaper mailbox must hold every death
+  notice.** A notice that does not fit is LOST FOREVER -- the compensation
+  never runs, the node books `uncompensated_deliveries()` and stays CRIT --
+  and `SnubberNodeBuilder::build()` accepted a mailbox that was too small.
+  The law, now enforced AND documented: `cap >= max_in_flight` under
+  `OverflowPolicy::RejectNew`, and `cap >= max_in_flight + 1` under
+  `OverflowPolicy::EvictOldest` (the overbooking policy lets one newcomer in
+  over the ceiling, so it needs one more slot). The builder REFUSES a
+  mailbox that cannot hold that many notices, and it NAMES the numbers in
+  the refusal (`capacity 64, already promised 0, required 16`).
+  - The promises are COUNTED: two nodes on ONE channel cannot overcommit
+    it (the second `build()` panics with `already promised`), and a promise
+    is released when the node dies, so a channel can be reused by the next
+    node. The reservation lives INSIDE the mailbox, so NO public signature
+    changed.
+  - The proof is structural: every queued delivery RIDES a `SlotPermit`, so
+    `pending <= in_flight <= required` -- a mailbox sized to the requirement
+    cannot overflow, whatever the reaper does.
+  - The one exception is EXPLICIT: a slot-less event (a standalone
+    `AsyncLease`, or a bare `LeaseEvent` fired into the same channel) holds
+    no slot, so nothing bounds it. It is the only way to still overflow a
+    node-bound mailbox, and the loss is booked, never silent.
+  - `tests/lease_capacity.rs` (10 tests) pins the contract: the refusal
+    fires one slot short and names the numbers; `cap == required` never
+    overflows (the whole bulkhead dies at once, no reaper draining); the
+    `EvictOldest` policy needs (and gets) its extra slot; two nodes cannot
+    overcommit one mailbox; the promise goes home with the node.
+
 - `tests/api_surface.rs` (4) -- the public SURFACE gate: the class
   `cargo-semver-checks` cannot see. The scanner reads the crate's public
   surface -- a function's PARAMETER and RETURN types, a where-clause BOUND,
@@ -131,6 +159,15 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Changed
 
+- **`SnubberNodeBuilder::build()` now REFUSES a reaper mailbox that cannot
+  hold every death notice the node can produce.** The panic names the
+  numbers (`capacity 7, already promised 0, required 8`), so the fix is one
+  number. This is a BEHAVIOUR change: a configuration that used to accept a
+  guaranteed loss of compensations (at most `M - cap` per burst of `M`
+  simultaneous deaths) is now refused at build time. No public signature
+  changed -- the check lives in the builder and in the mailbox's internal
+  reservation budget.
+
 - The bench snapshot is refreshed: `2026-12-09_bench_snapshot_spread_rows.md`
   (the owner's LOCAL evidence folder) is now the artifact BENCHMARKS.md
   quotes (the `BENCH_ARTIFACT` constant in `tests/doc_sync.rs`), and every
@@ -209,8 +246,8 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **862 passed / 0 failed / 7 ignored** (83 unit + 731
-integration in 98 files + 48 doc-tests).
+The suite is now **872 passed / 0 failed / 7 ignored** (83 unit + 747
+integration in 99 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

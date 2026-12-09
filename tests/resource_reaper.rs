@@ -191,7 +191,7 @@ fn a_cancelled_wait_does_not_strand_the_resource() {
 fn a_cancelled_scope_hands_the_resource_over_and_tells_the_reaper() {
     let died = Arc::new(AtomicBool::new(false));
     let (rtx, rrx) = ResourceChannel::pair::<DropSpy>(4);
-    let (ltx, lrx) = LeaseChannel::pair(4);
+    let (ltx, lrx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("resource/cancel")
         .lease_sink(ltx)
         .build();

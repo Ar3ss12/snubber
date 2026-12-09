@@ -16,7 +16,7 @@
 //! Every ordering here is an EVENT (a channel handshake, a drop), never a
 //! duration: the suite is Miri-safe.
 
-use snubber::{EnterError, FaultKind, LeaseChannel, SnubberError, SnubberNode};
+use snubber::{EnterError, FaultKind, LeaseChannel, LeaseEvent, SnubberError, SnubberNode};
 use std::future::Future;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -134,19 +134,23 @@ fn the_node_looks_busy_until_the_reaper_drains_its_tail() {
 fn the_overflow_names_the_transaction_it_lost() {
     let (tx, _rx) = LeaseChannel::pair(1);
     let node = SnubberNode::builder("lease/overflow-names")
-        .max_in_flight(4)
-        .lease_sink(tx)
+        .max_in_flight(1)
+        .lease_sink(tx.clone())
         .build();
+
+    // The mailbox is full BEFORE the node's first death: a slot-less
+    // event took the only slot (it holds no slot, so nothing bounds it
+    // -- a node-bound sink cannot overflow on its own, the builder
+    // refuses a mailbox that is too small).
+    assert!(LeaseChannel::fire(
+        &tx,
+        LeaseEvent::new(9, 0, Some(FaultKind::ImplicitDrop), 0)
+    ));
 
     {
         let mut guard = node.enter_auto(|| {}).expect("admit");
-        guard.set_context(111);
-        // The first death fills the mailbox.
-    }
-    {
-        let mut guard = node.enter_auto(|| {}).expect("admit");
         guard.set_context(222);
-        // The second death overflows it.
+        // The death notice does not fit: it is LOST.
     }
 
     assert_eq!(
@@ -162,9 +166,9 @@ fn the_overflow_names_the_transaction_it_lost() {
     );
     assert_eq!(
         node.in_flight(),
-        1,
-        "the undelivered delivery dropped its permit: only the DELIVERED \
-         death still holds a slot"
+        0,
+        "the undelivered delivery dropped its permit: the LOST transaction \
+         holds no slot -- and nobody will ever compensate it"
     );
 }
 
@@ -278,7 +282,7 @@ fn a_cancelled_compensation_tells_the_reaper_it_may_be_half_applied() {
 /// is disarmed, nothing flies, and the counter stays at zero.
 #[test]
 fn a_finished_compensation_is_not_an_interruption() {
-    let (tx, rx) = LeaseChannel::pair(4);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease/finished")
         .lease_sink(tx)
         .build();
@@ -310,7 +314,7 @@ fn a_finished_compensation_is_not_an_interruption() {
 /// the flag says "the compensation was cut short", not "there was one".
 #[test]
 fn a_plain_death_is_not_an_interruption() {
-    let (tx, rx) = LeaseChannel::pair(4);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease/plain-death")
         .lease_sink(tx)
         .build();

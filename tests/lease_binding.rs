@@ -6,7 +6,7 @@ use snubber::{FaultKind, LeaseChannel, LeaseEvent, SnubberNode, TimeoutCheck};
 
 #[test]
 fn an_implicit_drop_fires_the_lease_with_stage_and_context() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     {
@@ -26,7 +26,7 @@ fn an_implicit_drop_fires_the_lease_with_stage_and_context() {
 
 #[test]
 fn a_commit_is_silent() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     let mut guard = node.enter_auto(|| {}).expect("admit");
@@ -41,7 +41,7 @@ fn a_commit_is_silent() {
 
 #[test]
 fn a_planned_abort_fires_the_lease_without_a_fault_kind() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     let mut guard = node.enter_auto(|| {}).expect("admit");
@@ -58,7 +58,7 @@ fn a_planned_abort_fires_the_lease_without_a_fault_kind() {
 
 #[test]
 fn a_watchdog_timeout_fires_the_lease_with_the_timeout_kind() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease")
         .lease_sink(tx)
         .timeout_ms(1)
@@ -83,7 +83,7 @@ fn a_watchdog_timeout_fires_the_lease_with_the_timeout_kind() {
 
 #[test]
 fn a_panicking_body_still_reaches_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -105,18 +105,32 @@ fn a_panicking_body_still_reaches_the_reaper() {
     );
 }
 
+/// A FULL mailbox is a lost compensation -- and the loss is BOOKED.
+///
+/// A node-bound sink cannot overflow on its own: the builder refuses a
+/// mailbox that is too small, and every notice the node produces rides a
+/// slot it occupies. The ONE way left is a slot-less event (a bare
+/// `LeaseEvent` fired into the same channel): it holds no slot, so
+/// nothing bounds it.
 #[test]
 fn a_full_mailbox_is_booked_in_the_node() {
     let (tx, rx) = LeaseChannel::pair(1);
-    let node = SnubberNode::builder("lease").lease_sink(tx.clone()).build();
+    let node = SnubberNode::builder("lease")
+        .max_in_flight(1)
+        .lease_sink(tx.clone())
+        .build();
+
+    // The slot-less event takes the only slot: it holds no slot, so the
+    // capacity contract cannot bound it.
+    assert!(
+        LeaseChannel::fire(&tx, LeaseEvent::new(9, 0, Some(FaultKind::ImplicitDrop), 0)),
+        "the slot-less event took the only slot"
+    );
 
     {
         let mut guard = node.enter_auto(|| {}).expect("admit");
         guard.checkpoint(1, "first");
-    }
-    {
-        let mut guard = node.enter_auto(|| {}).expect("admit");
-        guard.checkpoint(2, "second");
+        // The death notice does not fit: it is LOST.
     }
 
     let reported = node.reported();
@@ -127,13 +141,13 @@ fn a_full_mailbox_is_booked_in_the_node() {
     );
     assert_eq!(tx.dropped_full(), 1, "the sender counts the overflow too");
 
-    let ev = rx.try_recv().expect("the first event survived").event;
-    assert_eq!(ev.stage, 1);
+    let ev = rx.try_recv().expect("the slot-less event survived").event;
+    assert_eq!(ev.stage, 0, "the survivor is the slot-less event");
 }
 
 #[test]
 fn a_context_may_be_set_after_the_admission() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     {
@@ -150,7 +164,7 @@ fn a_context_may_be_set_after_the_admission() {
 
 #[test]
 fn a_checkpoint_carries_the_stage_the_label_and_the_context() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("lease").lease_sink(tx).build();
 
     {

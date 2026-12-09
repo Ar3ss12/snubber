@@ -1145,6 +1145,34 @@ guard.set_context(order_id);   // the business key, set AFTER the admission
 // ... step 3 fails -> guard.abort("db_error") ...
 ```
 
+**THE CAPACITY CONTRACT: the mailbox must hold EVERY death notice.**
+A notice that does not fit is LOST FOREVER -- the compensation never runs,
+the node books `uncompensated_deliveries()` and stays CRIT. So the capacity
+is not a performance knob, it is a contract with the builder:
+
+| overflow policy | required capacity |
+|---|---|
+| `OverflowPolicy::RejectNew` (the default) | `max_in_flight` |
+| `OverflowPolicy::EvictOldest` | `max_in_flight + 1` |
+
+`EvictOldest` lets one newcomer in over the ceiling (`max_in_flight + 1`),
+so it needs one more slot. `SnubberNodeBuilder::build()` REFUSES a mailbox
+that cannot hold that many notices, and the refusal NAMES the numbers
+(`capacity 64, already promised 0, required 16`), so the fix is one number.
+
+The promises are COUNTED: two nodes on ONE channel cannot overcommit it
+(the second `build()` panics with `already promised`), and a promise goes
+back when the node dies -- so a channel can be reused by the next node.
+
+Why the contract holds for a node-bound sink: every queued delivery RIDES a
+`SlotPermit`, so the pending notices never outnumber the occupied slots
+(`pending <= in_flight <= required`). A mailbox sized to the requirement
+cannot overflow, whatever the reaper does.
+
+The ONE way to still overflow a node-bound mailbox is a slot-less event (a
+standalone `AsyncLease`, or a bare `LeaseEvent` fired into the same
+channel): it holds no slot, so nothing bounds it. Give it its own channel.
+
 **ONE owner per failure.** The sync body is the EMERGENCY cleanup: it must
 be idempotent and it must not need an `.await` (the crate's rollback
 contract says so -- `send-money-twice` is NOT idempotent, so a refund does
@@ -1418,6 +1446,14 @@ has no TTL: its `Drop` releases the slot EXACTLY once -- the reaper
 finished the compensation, the reaper died mid-flight, or the mailbox was
 too full to take the delivery. The slot can neither leak nor come back
 early.
+
+The mailbox is bounded, and a delivery the mailbox cannot take is LOST: the
+permit drops, the slot comes home, and the node books the outcome as
+`uncompensated_deliveries()` -- forever, with no re-delivery. That is why
+the builder refuses a mailbox that is too small (see 7: `cap >=
+max_in_flight`, `+ 1` under `EvictOldest`): with the contract in place a
+node-bound sink cannot overflow, and the "too full to take the delivery"
+branch above is reachable only by a slot-less event on the same channel.
 
 Two consequences worth knowing:
 

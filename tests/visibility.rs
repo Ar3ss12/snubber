@@ -12,14 +12,16 @@
 
 use snubber::{
     find_anomalies_for_node, find_anomalies_for_snapshot, write_triage_node, AnomalyKind,
-    AnomalyPolicy, AsyncResource, FaultKind, LeaseChannel, NodeSet, ResourceChannel, ResourceSend,
-    SnubberNode,
+    AnomalyPolicy, AsyncResource, FaultKind, LeaseChannel, LeaseEvent, NodeSet, ResourceChannel,
+    ResourceSend, SnubberNode,
 };
 
 /// A node with a bounded reaper mailbox.
 ///
 /// The mailbox capacity and the bulkhead are SEPARATE ceilings: the
 /// mailbox holds the notices, the bulkhead holds the slots they carry.
+/// The builder REFUSES a mailbox that cannot hold every notice the node
+/// can produce (`cap >= slots`), so the pair below is always legal.
 fn node_with_lease(
     mailbox_cap: usize,
     slots: usize,
@@ -91,8 +93,16 @@ fn a_dropped_delivery_is_booked_as_uncompensated() {
 
 #[test]
 fn a_delivery_lost_to_a_full_mailbox_is_uncompensated() {
-    let (node, tx, _rx) = node_with_lease(1, 8);
-    for _ in 0..2 {
+    let (node, tx, _rx) = node_with_lease(1, 1);
+    // The mailbox is full BEFORE the node's first death: a slot-less
+    // event took the only slot. It holds no slot, so nothing bounds it
+    // -- a node-bound sink cannot overflow on its own (the builder
+    // refuses a mailbox that is too small).
+    assert!(LeaseChannel::fire(
+        &tx,
+        LeaseEvent::new(9, 0, Some(FaultKind::ImplicitDrop), 0)
+    ));
+    {
         let guard = node.enter_auto(|| {}).expect("admit");
         drop(guard);
     }

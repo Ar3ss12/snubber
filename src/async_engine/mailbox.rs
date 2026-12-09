@@ -19,7 +19,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// The verdict of one non-blocking send.
@@ -57,6 +57,16 @@ pub(crate) struct Mailbox<T> {
     /// waker list instead.
     cond: Condvar,
     cap: usize,
+    /// The slots PROMISED to the node-bound senders.
+    ///
+    /// Every node that binds this mailbox promises the number of slots
+    /// its bulkhead can occupy (`max_in_flight`, `+ 1` under
+    /// `EvictOldest`): the mailbox may not hold more than `cap` death
+    /// notices, and a notice that does not fit is LOST FOREVER. The
+    /// promises may never add up to more than the capacity -- two nodes
+    /// on one channel cannot overcommit it -- and a promise goes back
+    /// when the node that took it dies.
+    reserved: AtomicUsize,
     /// Live senders: the count decides when the channel closes.
     senders: AtomicU64,
     dropped_full: AtomicU64,
@@ -87,6 +97,7 @@ impl<T> Mailbox<T> {
             }),
             cond: Condvar::new(),
             cap: cap.max(1),
+            reserved: AtomicUsize::new(0),
             senders: AtomicU64::new(1),
             dropped_full: AtomicU64::new(0),
             dropped_gone: AtomicU64::new(0),
@@ -195,6 +206,64 @@ impl<T> Mailbox<T> {
     pub(crate) fn capacity(&self) -> usize {
         self.cap
     }
+
+    /// PROMISE `slots` of the capacity to a node-bound sender.
+    ///
+    /// The promise IS the capacity contract: the mailbox cannot hold
+    /// more than `cap` death notices, and a notice that does not fit is
+    /// LOST FOREVER (nobody compensates that transaction, the node
+    /// books `uncompensated_deliveries` and stays CRIT). A node-bound
+    /// sender therefore takes the number of slots its bulkhead can
+    /// occupy, and the promises together may never exceed the capacity.
+    ///
+    /// Returns `false` when the promise cannot be kept: the caller
+    /// refuses the configuration instead of accepting a mailbox that
+    /// cannot hold what it will produce.
+    pub(crate) fn try_reserve(&self, slots: usize) -> bool {
+        let mut current = self.reserved.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(slots);
+            if next > self.cap {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Give the promised slots BACK (the node died).
+    ///
+    /// Saturating: the gauge never goes below zero. The promise was
+    /// taken before it can be returned, so the subtraction cannot
+    /// underflow in practice -- and the law says every counter moves
+    /// without wrapping.
+    pub(crate) fn release_reservation(&self, slots: usize) {
+        let mut current = self.reserved.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(slots);
+            match self.reserved.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// The slots promised to the node-bound senders right now.
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Acquire)
+    }
 }
 
 /// The sending half: a cheap, cloneable handle.
@@ -234,6 +303,21 @@ impl<T> MailboxSender<T> {
     /// The mailbox capacity (the hard ceiling).
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity()
+    }
+
+    /// PROMISE `slots` of the capacity to a node-bound sender.
+    pub(crate) fn try_reserve(&self, slots: usize) -> bool {
+        self.inner.try_reserve(slots)
+    }
+
+    /// Give the promised slots back (the node died).
+    pub(crate) fn release_reservation(&self, slots: usize) {
+        self.inner.release_reservation(slots);
+    }
+
+    /// The slots promised to the node-bound senders right now.
+    pub(crate) fn reserved(&self) -> usize {
+        self.inner.reserved()
     }
 
     /// Values waiting in the mailbox right now.

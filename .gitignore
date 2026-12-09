@@ -46,6 +46,7 @@ CODEBASE_REPORT.md
 scripts/analyze_codebase_full.py
 AGENTS.md
 FUTURE_node_split.md
+FUTURE_lease_mailbox_capacity.md
 RESEARCH_ECOSYSTEM_BINDINGS.md
 PLAN*.md
 .qoder/

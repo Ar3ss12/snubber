@@ -4272,3 +4272,45 @@ fn test_the_published_docs_carry_no_lone_carriage_return() {
         );
     }
 }
+
+/// The LEASE CAPACITY CONTRACT must be stated where a reader meets it:
+/// the guide (section 7), the rustdoc of the binding, and the invariant
+/// catalogue. A reader who hits the refusal has to find the NUMBER that
+/// closes it -- and the code has to name the same relation.
+#[test]
+fn test_the_lease_capacity_contract_is_stated_where_it_is_read() {
+    let guide = std::fs::read_to_string("docs/USER_GUIDE.md")
+        .expect("Failed to read docs/USER_GUIDE.md for the lease capacity contract");
+    let at = guide
+        .find("### 7. Bounded Reaper Channel")
+        .expect("section 7 missing from docs/USER_GUIDE.md");
+    let window = &guide[at..guide.len().min(at + 8000)];
+    assert!(
+        window.contains("max_in_flight"),
+        "TRIPWIRE FIRED: section 7 lost the relation between the mailbox capacity and \
+         the bulkhead ceiling -- the builder refuses a mailbox that is too small, and \
+         the reader must find the number that closes it."
+    );
+    assert!(
+        window.contains("EvictOldest"),
+        "TRIPWIRE FIRED: section 7 lost the EvictOldest extra slot: the overbooking \
+         policy needs one more slot than RejectNew."
+    );
+
+    let source = std::fs::read_to_string("src/node.rs").expect("Failed to read src/node.rs");
+    let rustdoc = source
+        .find("THE CAPACITY CONTRACT")
+        .expect("the lease_sink rustdoc lost its capacity contract");
+    let window = &source[rustdoc..source.len().min(rustdoc + 2000)];
+    assert!(
+        window.contains("max_in_flight"),
+        "TRIPWIRE FIRED: the lease_sink rustdoc lost the required capacity."
+    );
+
+    let invariants = std::fs::read_to_string("docs/INVARIANTS.md")
+        .expect("Failed to read docs/INVARIANTS.md for the lease capacity contract");
+    assert!(
+        invariants.contains("### Invariant 42:"),
+        "TRIPWIRE FIRED: the invariant catalogue lost the lease capacity invariant."
+    );
+}

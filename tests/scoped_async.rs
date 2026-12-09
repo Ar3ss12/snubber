@@ -132,7 +132,7 @@ fn a_resource_taken_back_on_the_error_path_never_reaches_the_reaper() {
 
 #[test]
 fn ok_commits_and_the_reaper_hears_nothing() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/ok")
         .lease_sink(tx)
         .build();
@@ -165,7 +165,7 @@ fn ok_commits_and_the_reaper_hears_nothing() {
 
 #[test]
 fn err_compensates_in_place_and_the_reaper_hears_nothing() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/err")
         .lease_sink(tx)
         .build();
@@ -265,7 +265,7 @@ fn a_failed_compensation_carries_both_errors() {
 
 #[test]
 fn a_cancelled_scope_is_the_only_path_that_fires_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/cancel")
         .lease_sink(tx)
         .build();
@@ -315,7 +315,7 @@ fn a_cancelled_scope_is_the_only_path_that_fires_the_reaper() {
 
 #[test]
 fn settle_compensated_disarms_the_body_and_silences_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/disarm")
         .lease_sink(tx)
         .build();
@@ -347,7 +347,7 @@ fn settle_compensated_disarms_the_body_and_silences_the_reaper() {
 /// disarmed AFTER it -- so "disarm before the compensation" has no door.
 #[test]
 fn a_manual_compensation_disarms_the_body_and_silences_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/manual")
         .lease_sink(tx)
         .build();
@@ -385,7 +385,7 @@ fn a_manual_compensation_disarms_the_body_and_silences_the_reaper() {
 /// attempt may have landed HALFWAY.
 #[test]
 fn a_cancelled_manual_compensation_reaches_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/manual-cancel")
         .lease_sink(tx)
         .build();
@@ -428,7 +428,7 @@ fn a_cancelled_manual_compensation_reaches_the_reaper() {
 
 #[test]
 fn a_planned_abort_still_runs_the_body_and_fires_the_reaper() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/abort")
         .lease_sink(tx)
         .build();
@@ -484,7 +484,7 @@ fn an_admission_refusal_never_compensates() {
 
 #[test]
 fn the_books_conserve_across_a_mixed_run() {
-    let (tx, rx) = LeaseChannel::pair(8);
+    let (tx, rx) = LeaseChannel::pair(16);
     let node = SnubberNode::builder("scoped_async/mixed")
         .lease_sink(tx)
         .build();
