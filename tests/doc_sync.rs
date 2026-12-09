@@ -3648,3 +3648,95 @@ fn test_the_guard_must_use_names_the_let_underscore_footgun() {
         );
     }
 }
+
+/// The `task_ttl` SCOPE must be stated the SAME WAY in the API doc and in
+/// the guide.
+///
+/// The builder's rustdoc used to say the opposite of the code: "a re-park
+/// starts a fresh clock ... `task_ttl` bounds ONE queue wait". The code
+/// stamps the origin at the FIRST park and NEVER re-stamps it (a
+/// re-stamp would let a spinning executor starve the check), so the lease
+/// bounds the TOTAL queue residence. The guide already said so -- the API
+/// doc was the odd one out, and a reader who trusted it would expect a
+/// per-wait budget and get a total one.
+#[test]
+fn test_the_task_ttl_scope_is_stated_the_same_way_everywhere() {
+    let src = read_doc("src/node.rs");
+    let start = src
+        .find("/// Task TTL: maximum allowed wait duration")
+        .expect("TRIPWIRE FIRED: src/node.rs lost the task_ttl doc block");
+    let end = src[start..]
+        .find("pub fn task_ttl(mut self")
+        .map(|n| start + n)
+        .expect("TRIPWIRE FIRED: src/node.rs lost `pub fn task_ttl`");
+    let block = &src[start..end];
+
+    assert!(
+        !block.contains("fresh clock"),
+        "TRIPWIRE FIRED: the task_ttl doc claims a FRESH clock on every re-park -- \
+         the code never re-stamps the origin, so the lease bounds the TOTAL \
+         queue residence. {block}"
+    );
+    assert!(
+        block.contains("TOTAL queue residence"),
+        "TRIPWIRE FIRED: the task_ttl doc must name the scope it implements -- \
+         the TOTAL queue residence of one admission. {block}"
+    );
+
+    let guide = read_doc("docs/USER_GUIDE.md");
+    assert!(
+        guide.contains("never re-stamped") && guide.contains("total queue residence"),
+        "TRIPWIRE FIRED: the guide must keep the task_ttl scope: the lease clock \
+         starts at the first park, is never re-stamped, and bounds the TOTAL \
+         queue residence."
+    );
+}
+
+/// The threat model must NAME the limit of the keyed wire: AUTHENTICITY,
+/// not FRESHNESS.
+///
+/// The keyed tag covers the body (task + opcode + payload) and carries no
+/// nonce and no sequence, so a CAPTURED frame verifies again when it is
+/// replayed. The guide's table said what the keyed wire catches and what it
+/// does not -- but the replay was in neither column, so a reader concluded
+/// the keyed wire closed the forgery hole completely.
+#[test]
+fn test_the_threat_model_names_the_replay_limit() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+    assert!(
+        guide.contains("a REPLAY"),
+        "TRIPWIRE FIRED: the guide's threat table must name the replay limit of \
+         the keyed wire -- the tag carries no nonce, so a captured frame \
+         verifies again."
+    );
+    assert!(
+        guide.contains("no nonce and no sequence"),
+        "TRIPWIRE FIRED: the guide's threat table must say WHY a replay verifies: \
+         the tag carries no nonce and no sequence."
+    );
+}
+
+/// The two contours must classify the QUEUE TTL expiry, and must say that
+/// a REFUSAL never feeds the failure streak.
+///
+/// The guide's table lists the catastrophic kinds and the shedding kinds;
+/// `QueueTtlExpired` was in NEITHER, while the code books it as a
+/// `FaultKind::Timeout` record -- so a slow queue lands in the
+/// catastrophic contour. The reader has to know two things: the expiry is
+/// visible as a timeout record, and it is NOT a settled failure (no
+/// streak, no breaker trip).
+#[test]
+fn test_the_contours_classify_the_queue_ttl_expiry() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+    assert!(
+        guide.contains("A SETTLED failure feeds the streak"),
+        "TRIPWIRE FIRED: the guide must keep the rule that a REFUSAL never feeds \
+         the failure streak -- only a settled failure does."
+    );
+    assert!(
+        guide.contains("QUEUE TTL expiry"),
+        "TRIPWIRE FIRED: the guide's contours must name the QUEUE TTL expiry -- \
+         it is booked as a Timeout record, so it lands in the catastrophic \
+         contour even though it never trips the breaker."
+    );
+}

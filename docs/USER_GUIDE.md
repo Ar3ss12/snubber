@@ -975,7 +975,7 @@ let node = SnubberNode::builder("task_pipeline")
     .build();
 ```
 
-* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle no longer *loses* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks.
+* **`task_ttl`**: Tasks waiting longer than their lease fail fast with `Err(EnterError::QueueTtlExpired)`. The lease clock starts at the **first park** and is never re-stamped: a spurious re-poll, or a re-park after the node was still full, keeps the original stamp. TTL therefore bounds total queue residence, not the time since the last park. A settle no longer *loses* the slot to a newer admission (the slot is RESERVED for the woken waiter), so a woken task is not re-parked by a scoop and does not burn its lease on re-parks. The expiry books a `FaultKind::Timeout` record (the `watchdog_timeouts_total` metric) and refuses the caller with `Err(EnterError::QueueTtlExpired)` — `Refusal::Ignore`, so the request is DISCARDED, not retried. A refusal is not a settled failure: it never feeds the failure streak and never trips the breaker.
 * **`queue_capacity` & `shed_policy`**: At capacity, `RejectNew` returns `Err(EnterError::QueueFull)`, while `EvictOldest` discards the oldest waiter. EvictOldest overbooking is capped at exactly one transient slot (`max + 1`): a caller arriving beyond it is refused with `BulkheadFull` like any other shed, and the +1 is an admission already counted in `total_started`, never a double booking. `queue_capacity(0)` DISABLES the queue: nobody may park, so a caller that finds the bulkhead full is refused immediately (`QueueFull`).
 * **`queue_depth()` / `queue_capacity()`**: Live waiter-queue gauge (`waiters.len()`) and its ceiling. Synchronous nodes have no waiter queue; their pre-admission wait is reported by `TrackedGuard::queue_wait_ms()`.
 * **Sync queue horizon (telemetry-only)**: the admission horizon is its OWN knob — `admission_horizon(n)` (`0` disables it; the default follows the queue capacity, so an unchanged builder behaves exactly as before). When live admissions (`queued` — an admissions counter, not a buffer) reach the horizon, the node records one `BufferOverflow` telemetry event (`buffer_overflow_total`) — the admission itself still proceeds and no policy action (`TripBreaker`, `RollbackAndAlert`, custom) runs on its behalf. The horizon is a backpressure gauge, not a refusal; only the async `RejectNew` queue-full refusal above is a genuine rejection and books `bulkhead_rejections`. The two ceilings are separate numbers on purpose: `queue_capacity` governs the ASYNC waiter queue, `admission_horizon` the SYNC gauge. One number, one law.
@@ -1713,7 +1713,7 @@ the parent's rules can help.
 | Mechanism | Catches | Does NOT catch |
 |---|---|---|
 | CRC32 seal (`StateDigest`, `SnapshotV1`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is PUBLIC, so anyone recomputes it |
-| keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a COMPROMISED producer (it knows the key); a key stored next to the data it protects |
+| keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a COMPROMISED producer (it knows the key); a key stored next to the data it protects; a REPLAY — the tag carries no nonce and no sequence, so a CAPTURED frame verifies again when it is re-sent (freshness is the app's channel discipline: private pipe, monotonic task ids per lineage) |
 | private channel (stdout = frames, stderr = logs) | an injection through your own logs | a reader of the pipe; a compromised child (it owns the write end) |
 | lane namespace (a token names its lane) | a child that rolls back ANOTHER lineage's hardware | a child that names its OWN lane with a foreign opcode |
 | lane opcode allowlist | a child that arms an opcode the lane was never authorized to run | a child that arms an authorized opcode on its own resource |
@@ -2625,6 +2625,22 @@ to see operational backpressure **before** it becomes an unrecoverable failure.
 | **Catastrophic Fault** (Unrecoverable) | The task died anomalously — algorithmic defect | `Panic`, `Timeout`, `ProcessDied`, `ImplicitDrop` | Feeds the streak, trips breaker |
 | **Capacity Shedding** (Operational Backpressure) | The healthy node holds the perimeter — tune capacity | `BulkheadFull`, `BufferOverflow`, `EvictedOldest`, `StaleEpoch`, `BreakerOpen`, `RateLimited`, `ChannelDisconnected`, `PoisonedPayload` | Counted, never trips breaker |
 
+Two rules the table alone does not say:
+
+* **A SETTLED failure feeds the streak; a REFUSAL never does.** The streak is
+  fed by a guard that ended badly (a panic, a watchdog timeout, an implicit
+  drop). An admission that was REFUSED — `BulkheadFull`, `QueueFull`,
+  `RateLimited`, `MemoryPressure`, `QueueTtlExpired` — never touches it and
+  never trips the breaker. Backpressure sheds load; it does not isolate the
+  node.
+* **The one hybrid is the QUEUE TTL expiry.** `task_ttl` books a
+  `FaultKind::Timeout` record — the `watchdog_timeouts_total` metric — so a
+  node whose ASYNC QUEUE was merely slow reads `CRIT` on the card and trips
+  the `Catastrophic` anomaly scan. Nothing was armed, nothing was rolled
+  back, and the refusal is not a settled failure: the streak stays clean and
+  the breaker stays closed. Read the card's `timeouts=` line as "watchdog +
+  expired queue waits"; `tests/misuse_slow_queue.rs` pins both halves.
+
 Single source of truth: `FaultKind::is_catastrophic()`. Diagnostic counters on
 every snapshot: `stats().catastrophic_faults()`, `shed_bulkhead()`,
 `shed_rate()` (own column forever — slow worker vs outer spam),
@@ -2719,6 +2735,7 @@ write_triage(&mut card, &snubber::NodeLabel::new("worker"), &snap)?;
 //   pulse    stalls=0 lag=0ms
 //   memory   used=4096kb peak=8192kb soft=65536kb hard=98304kb pressure=ok rejects=0
 //   queue    depth=0 cap=64 (0%)
+//   live     unavailable (snapshot-only card -- use write_triage_node)
 //   tape     events=6 last=4/77@12
 ```
 

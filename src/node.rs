@@ -674,14 +674,22 @@ impl SnubberNodeBuilder {
     /// Task TTL: maximum allowed wait duration in the queue before admission.
     /// Tasks waiting longer than this fail fast with [`EnterError::QueueTtlExpired`].
     ///
-    /// SCOPE: the clock runs from the park the waiter is currently sitting in.
-    /// A waiter that is popped as the winner by a settle and then re-parks —
-    /// because its slot was taken in the gap between the wake and the poll —
-    /// starts a fresh clock, because it is queueing for a different slot.
-    /// `task_ttl` therefore bounds one queue wait, not the total wall time an
-    /// unlucky task spends across several losing attempts; the ceiling on
-    /// repeated attempts is the re-park itself, which only happens when a
-    /// real slot was released.
+    /// SCOPE: the clock is stamped when the future first PARKS (its first
+    /// queue entry) and is NEVER re-stamped: a spurious re-poll, a re-park
+    /// after the node was still full, or an eviction round-trip keeps the
+    /// ORIGINAL stamp. `task_ttl` therefore bounds the TOTAL queue residence
+    /// of ONE admission, not the length of a single wait: a task that parks,
+    /// loses the slot and parks again has spent ONE lease, not two.
+    /// Re-stamping on every re-park would let a spinning executor starve the
+    /// check forever.
+    ///
+    /// WHAT THE EXPIRY BOOKS: a [`FaultKind::Timeout`] record (the
+    /// `watchdog_timeouts_total` metric), so the triage card reads `CRIT`
+    /// for a node whose queue was merely slow. The refusal itself is
+    /// `EnterError::QueueTtlExpired` -- `Refusal::Ignore`: the request is
+    /// DISCARDED, not retried. A refusal is NOT a settled failure: it never
+    /// feeds the failure streak and never trips the breaker, so a slow queue
+    /// sheds load instead of isolating the node.
     #[must_use]
     pub fn task_ttl(mut self, ttl: core::time::Duration) -> Self {
         self.task_ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);

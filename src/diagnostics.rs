@@ -1344,15 +1344,28 @@ fn write_triage_core(
         snap.queue_capacity,
         percent_of(snap.queue_depth, snap.queue_capacity)
     )?;
-    if let Some(live) = live {
-        writeln!(
-            w,
-            "  live     uncompensated={} unfinished_teardowns={} pending_teardowns={} handovers_lost={}",
-            live.uncompensated_deliveries,
-            live.unfinished_teardowns,
-            live.pending_teardowns,
-            live.resource_handovers_lost
-        )?;
+    match live {
+        Some(live) => {
+            writeln!(
+                w,
+                "  live     uncompensated={} unfinished_teardowns={} pending_teardowns={} handovers_lost={}",
+                live.uncompensated_deliveries,
+                live.unfinished_teardowns,
+                live.pending_teardowns,
+                live.resource_handovers_lost
+            )?;
+        }
+        None => {
+            // The snapshot is a FIXED wire frame: the live columns cannot
+            // ride in it. Say so ON the card -- a card that reads `OK`
+            // while it never looked at an uncompensated delivery is a card
+            // that lies by omission. The node-level card
+            // (`write_triage_node`) is the one that carries them.
+            writeln!(
+                w,
+                "  live     unavailable (snapshot-only card -- use write_triage_node)"
+            )?;
+        }
     }
     match snap.tape.newest() {
         Some(last) => writeln!(

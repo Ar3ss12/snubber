@@ -149,10 +149,83 @@ carelessness a caller makes ONCE, and the reaction that follows it:
   guide has a program that proves it.
 - `README.md` — the example table carries the three new rows.
 
+### Risk audit: the User Guide, read against the source
+
+The whole `docs/USER_GUIDE.md` (3 139 lines) was read and checked against
+`src/` in five classes: crashes, careless use, the adversary (app side and
+local side), undefined behaviour, and the diagnostic blind spots. The full
+findings live in `docs/RISK_AUDIT.md`; this is what the batch changed.
+
+#### Fixed
+
+- **`task_ttl` said the OPPOSITE of the code.** The builder's rustdoc
+  claimed the lease restarts on every re-park ("bounds ONE queue wait").
+  The code stamps the origin at the FIRST park and NEVER re-stamps it (a
+  re-stamp would let a spinning executor starve the check), so the lease
+  bounds the TOTAL queue residence. The guide already said the truth; the
+  API doc was the odd one out. A developer who trusts the rustdoc expects
+  a per-wait budget and gets a total one -- and the refusal is
+  `Refusal::Ignore`: the request is DISCARDED, not retried.
+- **The snapshot triage card lied by omission.** The 512 B frame cannot
+  carry the node's live columns (an unacknowledged compensation, an
+  unfinished teardown), so `write_triage` read `OK` on a node whose
+  compensation broke. The card now PRINTS that it never looked:
+  `live     unavailable (snapshot-only card -- use write_triage_node)`.
+
+#### Named (a limit that cannot be closed in-crate)
+
+- **The keyed wire gives AUTHENTICITY, not FRESHNESS.** The tag covers the
+  body and carries no nonce and no sequence, so a CAPTURED frame verifies
+  again when it is replayed -- and the drain re-arms it. The guide's
+  threat table did not name it, so a reader concluded the keyed wire
+  closed the forgery hole completely. The crate cannot add freshness
+  without a nonce the 44/48 B wire does not carry (and a "settled task
+  id" memory would break the legitimate task-id reuse), so the limit is
+  NAMED: the threat table, the `to_bytes_authenticated` rustdoc and the
+  guide now say it, and the mitigation is the app's (private pipe,
+  monotonic task ids per lineage).
+- **The queue TTL expiry is booked as a CATASTROPHIC kind.** It is
+  recorded as `FaultKind::Timeout`, so it lands in the catastrophic
+  contour (the card reads `CRIT`, the CI gate reads a `Catastrophic`
+  anomaly) and it inflates `watchdog_timeouts_total` with a queue event.
+  The SAFETY property holds and is now pinned: a refusal is not a settled
+  failure, so an expired wait never feeds the failure streak and never
+  trips the breaker. The guide's contour table now classifies the expiry
+  and states the rule: a SETTLED failure feeds the streak, a REFUSAL never
+  does.
+
+### Tests (the audit batch)
+
+- `tests/misuse_slow_queue.rs` (2) — a slow queue SHEDS the caller and
+  never isolates the node: four expired waits leave the breaker CLOSED
+  (the default `trip_after_failures` is 3, so a fed streak would have
+  tripped it), and the refusal classifies as `Refusal::Ignore` -- the
+  request is discarded, not retried. The recipe keeps ONE holder and
+  COMMITS it: a dropped holder books an implicit drop and would feed the
+  streak by itself.
+- `tests/misuse_diagnostics_blindspot.rs` (4) — the snapshot blind spot,
+  pinned from BOTH sides: the snapshot card reads `OK` and SAYS it never
+  looked at the live columns, the pulse console reads `CRITICAL: 0
+  breaches`, and the node-level card reads `CRIT` / `uncompensated=1`.
+  The CI gate's input (`find_anomalies_for_node`) carries the
+  `Uncompensated` verdict.
+- `tests/doc_sync.rs` — three new tripwires: the `task_ttl` scope is
+  stated the same way in the API doc and in the guide; the threat model
+  names the replay limit; the contours classify the queue TTL expiry.
+
+### Documentation
+
+- `docs/RISK_AUDIT.md` — the audit itself: five classes, every finding with
+  its evidence and its verdict (COVERED / DOCUMENTED / FIXED / NAMED).
+- `docs/USER_GUIDE.md` — the contour table names the queue TTL expiry and
+  the streak rule, the `task_ttl` bullet says what the expiry books, the
+  Layer 4 threat table names the replay limit, and the triage card example
+  carries the `live` line.
+
 ### Test count
 
-The suite is now **831 passed / 0 failed / 7 ignored** (83 unit + 700
-integration in 94 files + 48 doc-tests).
+The suite is now **840 passed / 0 failed / 7 ignored** (83 unit + 709
+integration in 96 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 
 The 0.8.5 line was never tagged and never published, so the whole line

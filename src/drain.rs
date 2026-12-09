@@ -340,6 +340,14 @@ impl ProcessToken {
     ///
     /// The tag covers the body (task + opcode + payload data) — the magic
     /// is a constant and adds nothing.
+    ///
+    /// AUTHENTICITY, NOT FRESHNESS: the tag carries no nonce and no sequence,
+    /// so a CAPTURED frame verifies again when it is replayed verbatim. The
+    /// keyed wire stops a writer who does not hold the key; it cannot stop a
+    /// reader of the pipe from re-sending a frame it captured. Freshness is
+    /// the APP's channel discipline: keep the pipe private, and make the task
+    /// id monotonic per lineage so a replayed frame names a settled
+    /// transaction the app can recognise.
     #[inline]
     #[must_use]
     pub fn to_bytes_authenticated(self, key: &AuthKey) -> [u8; TOKEN_FRAME_AUTH_LEN] {
