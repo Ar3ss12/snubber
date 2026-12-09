@@ -250,6 +250,34 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **A HEALTHY NODE WITHOUT A REAPER WAS SITTING AT CRIT.** The delivery
+  columns count DELIVERIES -- a death notice a reaper was supposed to
+  acknowledge. A node with no reaper has no deliveries: it compensates
+  IN PLACE (the sync rollback body runs at the drop, or the caller
+  compensates by hand), the slot comes home at the settle, and nobody
+  was ever going to hear about the death.
+  - The permit that carries the slot home was nevertheless booked as an
+    UNCOMPENSATED delivery, so every non-commit exit on such a node --
+    an early `?`, a planned abort, a watchdog timeout -- pushed the
+    node's own counter up and fired the `Uncompensated` verdict. The
+    triage card said `verdict=CRIT` for a transaction the node had
+    compensated itself, with a `live uncompensated=1` line that named
+    a hole nobody owed. A phantom incident, on the crate's own
+    diagnostics, for the most ordinary exit there is.
+  - The permit is now a delivery ticket only when a reaper is bound. On
+    the no-reaper path it exists solely to bring the slot home, and
+    NEITHER column moves: there was no delivery, so there is nothing to
+    acknowledge and nothing unproven.
+  - The fault is still booked where it belongs: an uncommitted exit is
+    a bug in the caller's code and the crate says so
+    (`implicit_drops`, the catastrophic kind). What it must not say is
+    that a compensation nobody owed went unproven.
+  - Three oracles in `tests/visibility.rs`: a planned abort on a
+    reaper-less node books no delivery and the card says OK; the SAME
+    exit WITH a reaper is booked (the teeth -- the difference is the
+    reaper, not the exit); an implicit drop books the fault and not a
+    delivery.
+
 - **THE GATEWAY HAD A MUTEX IT DID NOT NEED, an EMA THAT COULD NOT COME
   DOWN, and a latch that could lie.** The `gateway` module was audited
   line by line; four independent defects, all real, all in the
@@ -679,7 +707,7 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **916 passed / 0 failed / 7 ignored** (85 unit + 788
+The suite is now **919 passed / 0 failed / 7 ignored** (85 unit + 791
 integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09

@@ -1917,6 +1917,12 @@ visible too: `LeaseSender::pending()` is the number of death notices
 still queued -- a number that only grows is a stuck reaper (and the slots
 those deliveries hold stay held, so the barrier never opens).
 
+Both columns count DELIVERIES. A node with no reaper has none: it
+compensates in place (the rollback body runs at the drop, or you
+compensate by hand), the slot comes home at the settle, and neither
+column moves. A node without a reaper cannot report an uncompensated
+compensation, because there was never a delivery to acknowledge.
+
 **The resource side.** The hand-off loss is counted in both places: the
 sender's counter and the node's own column. A resource whose teardown is still
 running is visible to the node too: `in_flight() == 0` is not enough, because

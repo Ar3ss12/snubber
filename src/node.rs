@@ -9129,6 +9129,16 @@ pub struct LeasePermit {
     /// books must NOT look the same, so the flag rides the permit and is
     /// booked when the permit dies.
     compensated: bool,
+    /// The permit is a DELIVERY ticket only when a reaper is bound.
+    ///
+    /// On a node WITHOUT a reaper there is no delivery: nobody was ever
+    /// going to compensate, and the compensation happened IN PLACE (the
+    /// sync body ran, or the caller compensated by hand). The permit
+    /// exists there only to bring the slot home -- so NEITHER delivery
+    /// column may move. Booking an uncompensated delivery on a node that
+    /// never had a reaper would be a false alarm: the node would sit at
+    /// CRIT for a transaction it compensated itself.
+    counted: bool,
 }
 
 impl LeasePermit {
@@ -9144,6 +9154,15 @@ impl LeasePermit {
     /// before the permit drops.
     pub(crate) fn mark_compensated(&mut self) {
         self.compensated = true;
+    }
+
+    /// The permit is not a DELIVERY: no reaper is bound, so there is
+    /// nothing to acknowledge and no delivery column may move.
+    ///
+    /// Crate-internal: `emit_lease` calls it on the no-reaper path, where
+    /// the permit's only job is to bring the slot home.
+    pub(crate) fn unbook(&mut self) {
+        self.counted = false;
     }
 }
 
@@ -9164,7 +9183,12 @@ impl Drop for LeasePermit {
         // The delivery's OUTCOME is booked BEFORE the slot moves: a
         // reaper that compensated and a reaper that gave up must NOT look
         // the same in the node's books.
-        node.lease.book(self.compensated);
+        //
+        // A permit that never became a DELIVERY (no reaper was bound) books
+        // nothing: there was no acknowledgement to miss.
+        if self.counted {
+            node.lease.book(self.compensated);
+        }
         // F44: the release and the question "is somebody waiting?" are ONE
         // atomic step -- a queued waiter inherits the slot, so a fresh
         // arrival cannot barge in front of it.
@@ -9862,6 +9886,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
+            counted: true,
         });
         self.emit_lease(
             Some(FaultKind::Timeout),
@@ -9950,6 +9975,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
+            counted: true,
         });
         self.emit_lease(None, permit, self.compensation_in_flight);
         event
@@ -10183,6 +10209,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
+            counted: true,
         });
         self.emit_lease(
             Some(FaultKind::ImplicitDrop),
@@ -10206,12 +10233,21 @@ impl<F: FnOnce()> TrackedGuard<F> {
     fn emit_lease(
         &self,
         kind: Option<FaultKind>,
-        permit: Option<LeasePermit>,
+        mut permit: Option<LeasePermit>,
         compensation_interrupted: bool,
     ) {
         let Some(sink) = self.node.lease_sink.as_ref() else {
-            // No reaper is bound: nobody will compensate, so the slot
-            // comes home NOW (the permit drops right here).
+            // No reaper is bound: there was NO delivery, so no delivery
+            // column may move -- the compensation happened IN PLACE (the
+            // sync body ran, or the caller compensated by hand) and the
+            // slot comes home NOW (the permit drops right here).
+            //
+            // Booking an uncompensated delivery here would be a FALSE
+            // alarm: a node that never had a reaper would sit at CRIT for
+            // a transaction it compensated itself.
+            if let Some(p) = permit.as_mut() {
+                p.unbook();
+            }
             drop(permit);
             return;
         };

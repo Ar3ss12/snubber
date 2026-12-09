@@ -1156,11 +1156,18 @@ not tell them apart, so it assumed the best.
   deliveries hold stay held, so the shutdown barrier never opens.
 - The counters are the node's OWN columns: they are NOT in the
   `stats()` snapshot (a fixed wire frame).
+- A node WITHOUT a reaper books NEITHER column: there was no delivery
+  to acknowledge, and the compensation happened IN PLACE (the sync body
+  ran at the drop, or the caller compensated by hand). The permit that
+  brings the slot home is not a delivery ticket -- booking it as an
+  uncompensated delivery would cry wolf on a healthy node.
 
 Verification: `tests/visibility.rs` (the sender sees the backlog, an
 acknowledged delivery is booked as compensated, a dropped delivery is
 booked as uncompensated, a delivery lost to a full mailbox is
-uncompensated and booked as `BufferOverflow`).
+uncompensated and booked as `BufferOverflow`, a node without a reaper
+books no delivery at all -- and the SAME exit with a reaper IS
+booked).
 
 ### Invariant 38: a resource is not closed until its teardown ENDED
 

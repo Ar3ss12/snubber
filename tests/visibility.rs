@@ -119,6 +119,101 @@ fn a_delivery_lost_to_a_full_mailbox_is_uncompensated() {
     );
 }
 
+/// THE NO-REAPER NODE: the columns count DELIVERIES, and there was none.
+///
+/// A node without a reaper compensates IN PLACE: the sync body runs at
+/// the drop, the slot comes home, nobody was ever going to hear about
+/// the death. There is no delivery, so NEITHER column may move.
+///
+/// The bug this pins: the permit that carries the slot home used to be
+/// booked as an UNCOMPENSATED delivery, so an ordinary planned abort on
+/// a perfectly healthy node produced the `Uncompensated` verdict and a
+/// triage card that said CRIT -- a phantom incident for a transaction
+/// the node compensated itself.
+#[test]
+fn a_node_without_a_reaper_books_no_delivery() {
+    let node = SnubberNode::builder("visibility/no-reaper").build();
+    {
+        let guard = node.enter_auto(|| {}).expect("admit");
+        // A PLANNED abort: no fault kind at all, only the explicit_aborts
+        // column -- the cleanest possible exit.
+        let _ = guard.abort("planned");
+    }
+    assert_eq!(
+        node.uncompensated_deliveries(),
+        0,
+        "there was no delivery, so nothing can be uncompensated"
+    );
+    assert_eq!(
+        node.compensated_deliveries(),
+        0,
+        "and nothing was a delivery either"
+    );
+    assert_eq!(node.in_flight(), 0, "the slot came home with the permit");
+    let anomalies = find_anomalies_for_node(&node, &AnomalyPolicy::default());
+    assert!(
+        anomalies
+            .iter()
+            .all(|a| a.kind != AnomalyKind::Uncompensated),
+        "a healthy node must not raise the uncompensated verdict: {anomalies:?}"
+    );
+    let mut card = String::new();
+    write_triage_node(&mut card, &node).expect("card");
+    assert!(
+        !card.contains("verdict=CRIT"),
+        "the card must not cry wolf on a node that compensated itself:\n{card}"
+    );
+}
+
+/// THE TEETH: the SAME exit on a node WITH a reaper is booked.
+///
+/// The difference is the reaper, not the exit: with a reaper bound the
+/// notice is a delivery, and a delivery nobody acknowledged is exactly
+/// what the column is for.
+#[test]
+fn the_same_exit_with_a_reaper_is_booked() {
+    let (node, _tx, rx) = node_with_lease(8, 8);
+    {
+        let guard = node.enter_auto(|| {}).expect("admit");
+        let _ = guard.abort("planned");
+    }
+    let delivery = rx.try_recv().expect("the reaper took the notice");
+    drop(delivery); // the reaper gave up: nobody proved the compensation
+    assert_eq!(
+        node.uncompensated_deliveries(),
+        1,
+        "with a reaper bound the delivery is real, and the loss is booked"
+    );
+    assert_eq!(node.in_flight(), 0, "the slot still comes home");
+}
+
+/// THE IMPLICIT DROP on a reaper-less node: the fault is booked, the
+/// delivery is not.
+///
+/// The uncommitted exit is a bug in the caller's code and the crate says
+/// so (the catastrophic fault). What it must NOT say is that a
+/// compensation nobody owed went unproven.
+#[test]
+fn an_implicit_drop_without_a_reaper_books_the_fault_not_a_delivery() {
+    let node = SnubberNode::builder("visibility/no-reaper-drop").build();
+    {
+        let guard = node.enter_auto(|| {}).expect("admit");
+        drop(guard);
+    }
+    assert_eq!(
+        node.uncompensated_deliveries(),
+        0,
+        "no reaper, no delivery, no phantom loss"
+    );
+    assert_eq!(node.compensated_deliveries(), 0);
+    assert_eq!(node.in_flight(), 0, "the slot came home");
+    assert_eq!(
+        node.reported()[FaultKind::ImplicitDrop.index()],
+        1,
+        "the uncommitted exit is still booked as the bug it is"
+    );
+}
+
 #[test]
 fn a_bound_channel_counts_the_pending_teardown() {
     let node = SnubberNode::builder("visibility/teardown")
