@@ -94,6 +94,41 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   the mutex degrades 4.4x because it SERIALIZES, while snubber degrades
   1.74x because it ADMITS.
 
+### Fixed
+
+- THE BENCH MEASURED NOTHING in two rows, and the document contradicted
+  itself because of it. `process_token.to_bytes()` published 7.6 ns and
+  `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
+  seal costs ~52 ns: the measured expression was a PURE function of a
+  loop-invariant input, so rustc 1.100 hoisted the whole frame out of the
+  timed window -- and `black_box` on the OUTPUT is not a barrier. The
+  2026-12-04 artifact shows the same defect in the other row
+  (`ProcessToken::from_bytes` read 7.7 ns for a seal that costs ~52 ns).
+  The harness now varies the task id per iteration; the three rows read
+  53.0 ns, 52.4 ns and 52.6 ns -- one band, because all three pay the same
+  seal -- and BENCHMARKS.md now carries those numbers.
+  - The table carried the HOISTED numbers while BENCHMARKS.md's own
+    Provenance carried the honest ones (56.8 ns and 57.3 ns, measured on
+    2026-12-04): the document disagreed with itself, and no oracle could
+    see it, because the artifact faithfully recorded a broken measurement.
+    A gate that pins a number to an artifact only proves the ARTIFACT
+    says it.
+  - The gate was blind by construction too: `bench_gate` carries
+    CEILINGS, and a hoisted reading is FASTER than the truth -- no
+    ceiling can catch that. Three tripwires now close the class:
+    `tests/bench_hygiene.rs::VARYING_INPUT` (source level: a bench that
+    measures a pure function must vary its input), the bench_gate FLOORS
+    (a CRC frame row below 30 ns means the work was hoisted; both flavors
+    must carry the same keys and floors), and
+    `tests/doc_sync.rs::test_the_crc_frame_rows_cannot_be_below_the_algorithm_floor`
+    (doc level: a published frame row cannot read below the algorithm's
+    floor -- the seal is a bitwise CRC-32 over 36 bytes at 8 iterations per
+    byte).
+  - Every published number was re-measured in one full 74-row run and the
+    evidence artifact was refreshed; the deltas against the first
+    2026-12-09 artifact are the HOST's, except for the three rows the
+    harness fix repaired.
+
 ### Changed
 
 - The bench snapshot is refreshed: `2026-12-09_bench_snapshot_spread_rows.md`
@@ -143,7 +178,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **856 passed / 0 failed / 7 ignored** (83 unit + 725
+The suite is now **858 passed / 0 failed / 7 ignored** (83 unit + 727
 integration in 98 files + 48 doc-tests).
 
 ## 0.10.0 — 2026-12-09

@@ -372,17 +372,37 @@ fn bench_layer4_layer5(c: &mut Criterion) {
     let mut g = c.benchmark_group("layer4_layer5_diagnostics");
 
     // 1. ProcessToken wire framing (44-byte framed serialization)
+    //
+    // The task id VARIES per iteration. A constant token makes the whole
+    // frame -- the CRC32 seal included -- a loop-invariant PURE expression,
+    // and the optimizer hoists it out of the timed window: the row then
+    // publishes the cost of black_boxing the RESULT (7.6 ns on rustc
+    // 1.100) instead of the cost of the wire (~57 ns). A bench that
+    // measures a pure function must vary its input.
     g.bench_function("process_token_to_bytes", |b| {
-        let token = ProcessToken::new(black_box(42), black_box(7), [0xAA; 28]);
-        b.iter(|| black_box(token.to_bytes()));
+        let mut token = ProcessToken::new(black_box(42), black_box(7), [0xAA; 28]);
+        b.iter(|| {
+            token.task = token.task.wrapping_add(1);
+            black_box(token.to_bytes())
+        });
     });
 
     // 2. ProcessToken body parse (40 bytes, LE fields, no alloc)
+    //
+    // The body VARIES per iteration: from_bytes recomputes the seal, so a
+    // constant body is a loop-invariant pure expression the optimizer can
+    // hoist out of the timed window (it did: 7.7 ns in the 2026-12-04
+    // artifact against the real ~52 ns).
     g.bench_function("process_token_parse", |b| {
         let wire = ProcessToken::new(42, 7, [0xAA; 28]).to_bytes();
         let mut body = [0u8; 40];
         body.copy_from_slice(&wire[4..]);
-        b.iter(|| black_box(ProcessToken::from_bytes(black_box(&body))));
+        let mut task = 42u64;
+        b.iter(|| {
+            task = task.wrapping_add(1);
+            body[0..8].copy_from_slice(&task.to_le_bytes());
+            black_box(ProcessToken::from_bytes(black_box(&body)))
+        });
     });
 
     // 3. StateDigest creation & CRC computation (64 bytes, cache line)
@@ -527,12 +547,18 @@ fn bench_drain_feed(c: &mut Criterion) {
     // keeps the timed window allocation-free — a discarding writer skips
     // the copy entirely and understated the cost.
     let mut g = c.benchmark_group("layer4_token_sink");
-    let token = ProcessToken::simple(1, 9, 7);
+    let mut token = ProcessToken::simple(1, 9, 7);
     let digest = StateDigest::new([7u8; 64]);
     let mut buf: Vec<u8> = Vec::with_capacity(256);
+    // The token VARIES per iteration. write_to frames the token -- CRC32
+    // seal included -- before the copy, and a constant token lets the
+    // optimizer hoist the FRAMING out of the timed window: the row then
+    // publishes the cost of the 44-byte copy (2.0 ns on rustc 1.100)
+    // instead of the cost of the wire (~57 ns).
     g.bench_function("token_write_to", |b| {
         b.iter(|| {
             buf.clear();
+            token.task = token.task.wrapping_add(1);
             black_box(token.write_to(&mut buf))
         });
     });

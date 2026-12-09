@@ -981,6 +981,113 @@ fn test_the_published_docs_link_no_unpublished_artifact() {
         }
     }
 }
+/// The CRC32 frame rows cannot be FAST, and the floor is the ALGORITHM,
+/// not a measurement: the frame seal is a BITWISE CRC-32 over 36 bytes
+/// (task 8 + opcode 4 + payload data 24) at 8 iterations per byte, so a
+/// real frame costs ~52 ns. The 2026-12-09 artifact published 7.6 ns and
+/// 2.0 ns for two of those rows because rustc hoisted the loop-invariant
+/// frame out of the timed window -- a broken reading is FASTER than the
+/// truth, so no ceiling can catch it.
+///
+/// This test needs no artifact: it reads the DOC and asks whether the
+/// published number could be true. Always on, for the same reason as the
+/// publication-policy gate above.
+#[test]
+fn test_the_crc_frame_rows_cannot_be_below_the_algorithm_floor() {
+    const FLOOR_NS: f64 = 20.0;
+    let doc = read_doc("BENCHMARKS.md");
+    for label in [
+        "`process_token.to_bytes()`",
+        "`ProcessToken::from_bytes()`",
+        "`ProcessToken::write_to(&mut sink)`",
+    ] {
+        let row = doc
+            .lines()
+            .find(|l| l.starts_with(&format!("| {label} |")))
+            .unwrap_or_else(|| panic!("BENCHMARKS.md has no row for {label}"));
+        let cell = row
+            .split('|')
+            .map(str::trim)
+            .find(|c| c.contains('~'))
+            .unwrap_or_else(|| panic!("{label} row carries no cost cell: {row}"));
+        let after = cell
+            .split_once('~')
+            .unwrap_or_else(|| panic!("{label} cost cell has no ~: {cell}"))
+            .1;
+        let mut parts = after.split_whitespace();
+        let value: f64 = parts
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{label} cost cell is not a number: {cell}"));
+        let unit = parts.next().unwrap_or("ns");
+        let ns = match unit {
+            "us" => value * 1000.0,
+            "ms" => value * 1_000_000.0,
+            _ => value,
+        };
+        assert!(
+            ns >= FLOOR_NS,
+            "TRIPWIRE FIRED: {label} publishes ~{value} {unit} ({ns} ns), below the \
+             {FLOOR_NS} ns floor of the bitwise CRC32 seal (36 bytes x 8 bit \
+             iterations). A frame cannot be framed and sealed that fast: the work \
+             was hoisted out of the timed window, or the row quotes a pre-seal \
+             number that never existed on this wire."
+        );
+    }
+}
+
+/// The two bench-gate flavors must carry the SAME ceilings and the SAME
+/// floors: one platform running a gate the other never checks is a lane
+/// that ships ungated.
+#[test]
+fn test_the_bench_gate_flavors_agree_on_keys_and_floors() {
+    fn keys(path: &str) -> Vec<String> {
+        let src = read_doc(path);
+        let mut out: Vec<String> = Vec::new();
+        for line in src.lines() {
+            let trimmed = line.trim().trim_end_matches(',').trim_matches('"');
+            if trimmed.contains('/') && trimmed.contains(':') {
+                let head = trimmed.split(':').next().unwrap_or("");
+                let tail = trimmed.split(':').nth(1).unwrap_or("");
+                if !head.contains(' ')
+                    && !head.is_empty()
+                    && tail.chars().all(|c| c.is_ascii_digit())
+                    && !tail.is_empty()
+                {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    let sh = keys("scripts/bench_gate.sh");
+    let ps = keys("scripts/bench_gate.ps1");
+    assert!(
+        !sh.is_empty() && !ps.is_empty(),
+        "TRIPWIRE FIRED: no gate keys found in the bench_gate flavors -- the parity \
+         check would pass vacuously"
+    );
+    assert_eq!(
+        sh, ps,
+        "TRIPWIRE FIRED: the bench_gate flavors disagree on their keys or floors -- \
+         one platform would gate what the other does not. .sh: {sh:?} .ps1: {ps:?}"
+    );
+    // The floors that catch a hoisted measurement must be in BOTH flavors.
+    for floor in [
+        "layer4_layer5_diagnostics/process_token_to_bytes:30",
+        "layer4_layer5_diagnostics/process_token_parse:30",
+        "layer4_token_sink/token_write_to:30",
+    ] {
+        assert!(
+            sh.iter().any(|k| k == floor) && ps.iter().any(|k| k == floor),
+            "TRIPWIRE FIRED: the floor '{floor}' is missing from a bench_gate flavor -- \
+             the gate that catches a hoisted (too FAST) measurement must run on both \
+             platforms"
+        );
+    }
+}
+
 /// Measured latencies have exactly one home in the public docs:
 /// BENCHMARKS.md. Every `~<number>` citation there must round or truncate
 /// from the committed bench evidence artifact — no doc carries an

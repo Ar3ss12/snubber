@@ -50,6 +50,18 @@ KEYS=(
   layer3_lease/resource_handoff:2000
 )
 
+# group/bench:floor_ns (mean point estimate, nanoseconds)
+# A row BELOW its floor means the WORK WAS NOT MEASURED: the optimizer
+# hoisted a loop-invariant pure call out of the timed window. Measured
+# 2026-12-09: the CRC32 frame row published 7.6 ns and the token sink row
+# 2.0 ns for a 44-byte frame whose bitwise CRC32 seal costs ~52 ns. A
+# CEILING cannot catch that: the broken reading is FASTER than the truth.
+FLOORS=(
+  layer4_layer5_diagnostics/process_token_to_bytes:30
+  layer4_layer5_diagnostics/process_token_parse:30
+  layer4_token_sink/token_write_to:30
+)
+
 if [ ! -d "$ROOT" ]; then
   echo "FAIL: criterion root '$ROOT' does not exist (run cargo bench first)"
   exit 1
@@ -79,9 +91,32 @@ PY
   fi
 done
 
+for key in "${FLOORS[@]}"; do
+  path="${key%%:*}"
+  floor="${key##*:}"
+  est="$ROOT/$path/new/estimates.json"
+  if [ ! -f "$est" ]; then
+    echo "FAIL: missing $est (bench did not run)"
+    fail=1
+    continue
+  fi
+  mean=$(python3 - "$est" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["mean"]["point_estimate"])
+PY
+)
+  ok=$(awk -v m="$mean" -v f="$floor" 'BEGIN{print (m>=f)?1:0}')
+  if [ "$ok" != 1 ]; then
+    printf 'FAIL: %s mean %.0f ns is BELOW floor %s ns -- the work was hoisted out of the timed window\n' "$path" "$mean" "$floor"
+    fail=1
+  else
+    printf 'OK: %s mean %.0f ns >= %s ns\n' "$path" "$mean" "$floor"
+  fi
+done
+
 if [ "$fail" != 0 ]; then
   echo "bench_gate: FAIL"
 else
-  echo "bench_gate: all ${#KEYS[@]} ceilings hold"
+  echo "bench_gate: all ${#KEYS[@]} ceilings and ${#FLOORS[@]} floors hold"
 fi
 exit "$fail"

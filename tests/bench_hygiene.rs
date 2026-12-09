@@ -81,6 +81,21 @@ const HEAVY: &[&str] = &[
 /// declared here; any undeclared constructor is still a bug.
 const PER_SAMPLE: &[(&str, &str)] = &[("drain_sync_256_frames", "PipeDrain::drain_sync(")];
 
+/// Benches whose measured function is PURE over a loop-invariant input.
+///
+/// The optimizer is free to hoist such a call out of the timed window, and
+/// the row then publishes the cost of `black_box`ing the RESULT instead of
+/// the cost of the work. Measured 2026-12-09: `process_token.to_bytes()`
+/// published 7.6 ns and `ProcessToken::write_to` 2.0 ns for a 44-byte frame
+/// whose bitwise CRC32 seal costs ~52 ns -- rustc 1.100 hoisted the whole
+/// frame out of the loop. The input MUST vary per iteration; the marker is
+/// the `wrapping_add` that varies it.
+const VARYING_INPUT: &[&str] = &[
+    "process_token_to_bytes",
+    "process_token_parse",
+    "token_write_to",
+];
+
 /// Benches whose measured API allocates by contract. `pool.report()`
 /// snapshots every lane into a fresh `Vec`, and `expired_lanes()` builds
 /// its result vector; hoisting either would time a different function.
@@ -377,6 +392,22 @@ fn bench_setup_outside_hot_loop() {
                 "bench '{name}' builds '{ctor}' inside timer"
             );
         }
+    }
+    // A bench that measures a PURE function of a loop-invariant input
+    // measures nothing: the optimizer hoists the call out of the timed
+    // window and the row publishes the cost of black_boxing the result.
+    // Every such bench must vary its input per iteration.
+    for name in VARYING_INPUT {
+        let body = bench_body(&source, &format!("\"{name}\""))
+            .unwrap_or_else(|| panic!("bench '{name}' missing"));
+        let (_setup, timed) = split_at_timer(&body);
+        assert!(
+            timed.contains("wrapping_add"),
+            "bench '{name}' measures a pure function of a loop-invariant input: the \
+             optimizer can hoist it out of the timed window (2026-12-09: the CRC32 \
+             frame published 7.6 ns against a real ~52 ns). Vary the input per \
+             iteration -- the marker is the wrapping_add that varies it."
+        );
     }
     // A discarding writer skips the copy the API is being measured on:
     // `sink()` understates every `write_to` bench. Reject the exact call

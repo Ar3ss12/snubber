@@ -140,6 +140,29 @@ while the two control rows it cannot touch -- the gateway channel (-5.2 %) and
 the ISR bridge (-8.1 %) -- moved by as much, and the pure data structure
 `RankedSet::insert` moved -25.3 %. Read the group, never a single row.
 
+The 2026-12-09 SECOND pass re-measured the same tree with ONE HARNESS FIX,
+and the fix is the lesson: three rows measured a PURE function of a
+loop-invariant input, and rustc 1.100 hoisted the whole call out of the
+timed window. `process_token.to_bytes()` read 7.6 ns and
+`ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
+seal costs ~52 ns -- and `ProcessToken::from_bytes` read 7.7 ns in the
+2026-12-04 artifact for the same reason: a constant input makes the frame a
+loop-invariant expression, and `black_box` on the OUTPUT is not a barrier.
+The harness now varies the task id per iteration, and the three rows read
+53.0 ns, 52.4 ns and 52.6 ns -- the same band, because all three pay the
+same seal. The published table carried the HOISTED numbers while this
+Provenance carried the honest ones (56.8 ns and 57.3 ns, measured on
+2026-12-04): the document contradicted itself and no oracle could see it,
+because the artifact faithfully recorded a broken measurement. The gate was
+blind by construction too: `bench_gate` carries CEILINGS, and a hoisted
+reading is FASTER than the truth. Three tripwires now close that class --
+the harness rule (a bench that measures a pure function must vary its
+input), the gate FLOORS (a CRC frame row below 30 ns means the work was
+hoisted), and a DOC floor (a published frame row cannot read below the
+algorithm's floor). Every number in this file was re-measured in this pass;
+the deltas against the first 2026-12-09 artifact are the HOST's, except for
+the three rows the harness fix repaired.
+
 `cargo bench` regenerates the whole table into
 `target/criterion/*/new/estimates.json`. The scheduled `bench-full` CI
 lane runs `cargo bench --locked --bench admission_bench`, then
@@ -158,84 +181,84 @@ reads as an operation rather than a Criterion key. Differences below
 | Operation | Architecture Layer | Average Latency | Notes |
 |---|---|---|---|
 | `SnubberGuard::new` + `commit` | Layer 1 (`core`) | **~5.4 ns** | Stack move + owned-field drop, zero heap allocation |
-| `EpochGate::observe` | Layer 1 (`core`) | **~2.5 ns** | 2-D generation + monotonic epoch filter |
-| `classify_stall_ceiling` (bench; `classify_stall` is the 4-arg wrapper that delegates here) | Layer 1 (`core`) | **~1.8 ns** (const math) | `CpuSpin` / `SleepBlocked` / `DeadlockStall` from one sample pair (the settle verdicts `SpinDetected` / `DeadlockSuspected` come from `guard.check_timeout`) |
-| `WorkerPulse::kick` + `PulseWatch::observe` | Layer 1.5 (`core`) | **~5.7 ns** | One-word heartbeat store + observe fold; no lock, no allocation |
+| `EpochGate::observe` | Layer 1 (`core`) | **~2.6 ns** | 2-D generation + monotonic epoch filter |
+| `classify_stall_ceiling` (bench; `classify_stall` is the 4-arg wrapper that delegates here) | Layer 1 (`core`) | **~2.0 ns** (const math) | `CpuSpin` / `SleepBlocked` / `DeadlockStall` from one sample pair (the settle verdicts `SpinDetected` / `DeadlockSuspected` come from `guard.check_timeout`) |
+| `WorkerPulse::kick` + `PulseWatch::observe` | Layer 1.5 (`core`) | **~5.8 ns** | One-word heartbeat store + observe fold; no lock, no allocation |
 | `IsrBridge::try_push` + `try_pop` | Layer 1.5 (`core`) | **~7.1 ns** | 80 B SPSC ring, lock-free; malformed cells drained on pop |
-| `IsrBridge::trip` + `take_trips` | Layer 1.5 (`core`) | **~9.4 ns** | 32-bit latch swap; trip bypasses a full ring |
-| `node.enter + commit` | Layer 2 (`std`) | **~98 ns** | Full bulkhead, circuit breaker, auto-commit; no clock read when neither the token bucket nor a deadline is armed (unstamped guard). Explicit-epoch entry — a wire epoch must pass the epoch gate — so the ENTRY stays on the LOCKED path and pays one compare-exchange for the slot on top of the ledger lock; the SUCCESS settle is lock-free |
-| `node.enter_auto + commit` | Layer 2 (`std`) | **~93 ns** | + atomic sequence minting; the LOCK-FREE fast path (minted coordinates, no rate limiter, `RejectNew`) claims the slot with one compare-exchange and never takes the node mutex — and neither does the SUCCESS settle |
-| `rate limiter ARMED (node.enter_auto + commit)` | Layer 2 (`std`) | **~148 ns** | The ARMED token bucket: the minting fast path falls through to PHASE A, so the admission pays the rate check ON TOP of the slot claim -- the price of the reflex that is OFF by default (a disarmed bucket takes no clock read at all) |
-| `node.scoped (work + auto-commit)` | Layer 2 (`std`) | **~90 ns** | Canonical closure entry: admission + work + auto-commit in one call |
-| `node.enter_with_priority(Critical)` | Layer 2 (`std`) | **~100 ns** | Priority lane; same band as plain enter (0.2 ns apart, inside noise) |
-| `node.transition` | Layer 2 (`std`) | **~89 ns** | ONE-enum state machine, zero flag drift |
+| `IsrBridge::trip` + `take_trips` | Layer 1.5 (`core`) | **~9.3 ns** | 32-bit latch swap; trip bypasses a full ring |
+| `node.enter + commit` | Layer 2 (`std`) | **~102 ns** | Full bulkhead, circuit breaker, auto-commit; no clock read when neither the token bucket nor a deadline is armed (unstamped guard). Explicit-epoch entry — a wire epoch must pass the epoch gate — so the ENTRY stays on the LOCKED path and pays one compare-exchange for the slot on top of the ledger lock; the SUCCESS settle is lock-free |
+| `node.enter_auto + commit` | Layer 2 (`std`) | **~92 ns** | + atomic sequence minting; the LOCK-FREE fast path (minted coordinates, no rate limiter, `RejectNew`) claims the slot with one compare-exchange and never takes the node mutex — and neither does the SUCCESS settle |
+| `rate limiter ARMED (node.enter_auto + commit)` | Layer 2 (`std`) | **~157 ns** | The ARMED token bucket: the minting fast path falls through to PHASE A, so the admission pays the rate check ON TOP of the slot claim -- the price of the reflex that is OFF by default (a disarmed bucket takes no clock read at all) |
+| `node.scoped (work + auto-commit)` | Layer 2 (`std`) | **~88 ns** | Canonical closure entry: admission + work + auto-commit in one call |
+| `node.enter_with_priority(Critical)` | Layer 2 (`std`) | **~104 ns** | Priority lane; same band as plain enter (0.2 ns apart, inside noise) |
+| `node.transition` | Layer 2 (`std`) | **~90 ns** | ONE-enum state machine, zero flag drift |
 | `node.transition_checked` + `LegalMove` | Layer 2 (`std`) | same path, no extra work | Compile-time only: the `LegalMove` proof erases to the same `transition` call; illegal moves fail at compile (E0277) |
-| `arm_probe_auto` + `commit` | Layer 2 (`alloc`) | **~199 ns** | ONE boxed transaction (rollback + commit hook + node clone in a single allocation; 0.6.8 moved the breaker outcome onto the guard's real `commit`). The admission kind is in the guard's type since `79c396e`, so the probe path no longer branches on it: 301.6 ns (0.6.8) → 205.4 ns (2026-10-26 artifact) → 168.2 ns (2026-10-30 artifact) → 231.8 ns (2026-12-04 admission artifact) → 213.3 ns (2026-12-04 settle artifact) → 216.7 ns (2026-12-05 transfer artifact) → 201.6 ns (2026-12-09 artifact; no single commit is claimed for it) |
-| `node_passthrough.enter + commit` | Layer 2 (`std` canary) | **~42 ns** | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
+| `arm_probe_auto` + `commit` | Layer 2 (`alloc`) | **~198 ns** | ONE boxed transaction (rollback + commit hook + node clone in a single allocation; 0.6.8 moved the breaker outcome onto the guard's real `commit`). The admission kind is in the guard's type since `79c396e`, so the probe path no longer branches on it: 301.6 ns (0.6.8) → 205.4 ns (2026-10-26 artifact) → 168.2 ns (2026-10-30 artifact) → 231.8 ns (2026-12-04 admission artifact) → 213.3 ns (2026-12-04 settle artifact) → 216.7 ns (2026-12-05 transfer artifact) → 201.6 ns (2026-12-09 artifact; no single commit is claimed for it) |
+| `node_passthrough.enter + commit` | Layer 2 (`std` canary) | **~43 ns** | Open-doors transit: lock-free count + unstamped dummy guard, no slots/breaker/`EpochGate`/clock |
 | `node_passthrough.scoped + commit` | Layer 2 (`std` canary) | **~44 ns** | Same transit through `scoped()` — work runs, books stay clean |
 | `ConflateSender::publish + take_latest` | Layer 2 (`std`) | **~21.5 ns** | One-slot latest wins, no allocation, no `Clone` bound |
-| `ConflateSender::publish` (occupied slot) | Layer 2 (`std`) | **~15.7 ns** | Replaced value counted, never queued |
-| `guard.commit_enveloped(64 B)` | Layer 2 (`std`) | **~112 ns** | Payload corridor exact; wall corridor only for profiled guards |
-| `TaskConduit::check_directive` | Layer 2 (`std`) | **~1.5 ns** | One atomic load per poll, no lock |
+| `ConflateSender::publish` (occupied slot) | Layer 2 (`std`) | **~15.6 ns** | Replaced value counted, never queued |
+| `guard.commit_enveloped(64 B)` | Layer 2 (`std`) | **~116 ns** | Payload corridor exact; wall corridor only for profiled guards |
+| `TaskConduit::check_directive` | Layer 2 (`std`) | **~1.3 ns** | One atomic load per poll, no lock |
 | `gateway send -> recv roundtrip` | Layer 2 (`std`) | **~50 ns** | Bounded MPSC send plus receiver wake |
-| `gateway send` (HWM/LWM throttled) | Layer 2 (`std`) | **~16.7 ns** | Latch fast path while inside the high/low horizon |
+| `gateway send` (HWM/LWM throttled) | Layer 2 (`std`) | **~16.9 ns** | Latch fast path while inside the high/low horizon |
 | `node.next_sequence (auto ticket)` | Layer 2 (`std`) | **~4.9 ns** | One atomic `fetch_add` ticket, shared across clones |
 | `SnubberNode::in_flight` (live occupancy read) | Layer 2 (`std`) | **~0.5 ns** | One atomic load on the admission book, no mutex, no allocation: the live occupancy (armed guards plus outstanding reservations) a dashboard reads — and the SAME counter the fast path claims slots in, so the gauge cannot disagree with the bulkhead |
 | `node.stats()` snapshot | Layer 2 (`std`) | **~60 ns** | One short lock, fold into `SnubberStats` |
-| `SnubberStats::shed_total + success_rate_per_mille` | Layer 2 (`std`, cold) | **~30 ns** | One fold over the stats card: shed totals and the success permille |
+| `SnubberStats::shed_total + success_rate_per_mille` | Layer 2 (`std`, cold) | **~31 ns** | One fold over the stats card: shed totals and the success permille |
 | `MemoryTrend<10>::sample` | Layer 2 (`std`, cold) | **~9.7 ns** | One push into the RSS ring per 30 s sample: shift, subtract, overwrite; no lock, no allocation |
-| `MemoryTrend<10>::verdict` | Layer 2 (`std`, cold) | **~14.1 ns** | The full fold: level, gradient over 10 slots, rate — `MemoryReport` answers both halves in one call |
+| `MemoryTrend<10>::verdict` | Layer 2 (`std`, cold) | **~13.9 ns** | The full fold: level, gradient over 10 slots, rate — `MemoryReport` answers both halves in one call |
 | `HandleWatch<10>::sample (probe)` | Layer 2 (`std`, cold) | **~17.8 ns** | Caller's probe runs inside: one `FnMut() -> Option<u64>` call plus the ring push; a `None` probe records nothing and leaves the verdict alone |
 | `jitter_ms (20 % spread)` | Layer 2 (`std`) | **~10.5 ns** | Deterministic ±20 % spread from a caller salt: two multiplies, no RNG, no clock |
 | `AimdLimit::on_success + on_pressure` | Layer 2 (`std`) | **~3.7 ns** | One ceiling pair: additive increase, multiplicative decrease, both clamped; a cycle, not a single call |
 | `enter_async_auto` | Layer 3 (`std`) | **0% CPU** | Pure `core::task::Waker` parking, no runtime deps |
 | `enter_async_auto_profiled` | Layer 3 (`std`, opt-in) | structural: 1 `Box` + 2 clock reads | Same waker parking, profile arms on the admitting poll |
-| `enter_async_auto` (ready poll) | Layer 3 (`std`) | **~144 ns** | Full admission through the future; the ready path allocates nothing |
-| `enter_async_auto` park/wake/admit roundtrip | Layer 3 (`std`) | **~577 ns** | Same-thread park (queue push + identity flag) -> slot release wake -> admitting re-poll; no executor, not a cross-core roundtrip |
+| `enter_async_auto` (ready poll) | Layer 3 (`std`) | **~146 ns** | Full admission through the future; the ready path allocates nothing |
+| `enter_async_auto` park/wake/admit roundtrip | Layer 3 (`std`) | **~575 ns** | Same-thread park (queue push + identity flag) -> slot release wake -> admitting re-poll; no executor, not a cross-core roundtrip |
 | `LeaseChannel::send + try_recv (death notice)` | Layer 3 (`std`) | **~43 ns** | The DEATH NOTICE: the guard fires the event ITSELF on a non-commit exit, after the settle and with no lock held; a full mailbox is booked as `BufferOverflow`, never a silent loss |
 | `AsyncResource drop -> mailbox hand-off` | Layer 3 (`std`) | **~62 ns** | The hand-off a cancelled scope cannot do: the resource MOVES into a bounded typed mailbox on `Drop` and the reaper owns it from there -- the hand-off never blocks, and a full mailbox COUNTS the loss |
-| `static_node.enter + commit` | Layer 2 (`std`) | **~102 ns** | Compile-time capacity assert + bulkhead + auto-commit; the same band as `node.enter`, so the const check costs nothing at run time |
+| `static_node.enter + commit` | Layer 2 (`std`) | **~99 ns** | Compile-time capacity assert + bulkhead + auto-commit; the same band as `node.enter`, so the const check costs nothing at run time |
 | `node.note_pulse_stall(lag_ms)` | Layer 2 (`std`) | structural: 1 atomic max | Missed heartbeat lands in `SnapshotV1` (pulse fields since v3; frame is v5) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used)` | Layer 2 (`std`, cold) | structural: 1 lock + 1 atomic store | External memory sample → soft/hard verdict; admissions refuse lock-free above soft |
-| `process_token.to_bytes()` | Layer 4 (`core`) | **~7.6 ns** | 44-byte framed wire serialization (`to_le_bytes`) |
-| `ProcessToken::from_bytes()` | Layer 4 (`core`) | **~52.6 ns** | 40-byte body parse, no allocation |
+| `process_token.to_bytes()` | Layer 4 (`core`) | **~53.0 ns** | 44-byte framed wire serialization (`to_le_bytes`) |
+| `ProcessToken::from_bytes()` | Layer 4 (`core`) | **~52.4 ns** | 40-byte body parse, no allocation |
 | `state_digest.crc()` | Layer 4 (`core`) | **~112 ns** | 64-byte hardware cache line digest verification |
-| `PipeDrain::drain_sync (256 frames)` | Layer 4 (`std`) | **~143 ns/frame** | 256 frames: 36.51 µs, 7.01M frames/s; the per-sample `PipeDrain` construction is included, so this is a pipeline cost, not a steady-state frame cost (see `feed` below). The 0.8.0 frame seal is verified per frame |
-| `PipeDrain::feed (one frame)` | Layer 4 (`std`) | **~195 ns** | Caller-pushed chunk (one 44 B frame): scanner + lock + dispatch, no reader thread |
-| `PipeDrain::feed (replayed arm, fact stated)` | Layer 4 (`std`) | **~211 ns** | The price of the REPLAY FACT: a re-armed settled task id is COUNTED and MARKED (the rescued token carries the flag) and the drain still admits the frame -- 8.6 % above the plain one-frame feed, and that difference is the settled-ring lookup plus the forensics buffer |
-| `PipeDrain::feed (256 frames)` | Layer 4 (`std`) | **~36.3 µs** (140.2 ns/frame) | Same scanner: one ingest lock per chunk + one short state lock per token (0.6.8 took the clock read outside the lock); the 0.8.0 frame seal is verified per frame |
-| `ProcessToken::write_to(&mut sink)` | Layer 4 (`std`) | **~2.0 ns** | 44 B `write_all` into any real `Write` (copy included): no env, no stdout lock |
-| `StateDigest::write_to(&mut sink)` | Layer 4 (`std`) | **~269 ns** | Three `OP_STATE` frames + CRC32 seals |
+| `PipeDrain::drain_sync (256 frames)` | Layer 4 (`std`) | **~37 µs/frame** | 256 frames: 36.70 µs, 6.98M frames/s; the per-sample `PipeDrain` construction is included, so this is a pipeline cost, not a steady-state frame cost (see `feed` below). The 0.8.0 frame seal is verified per frame |
+| `PipeDrain::feed (one frame)` | Layer 4 (`std`) | **~196 ns** | Caller-pushed chunk (one 44 B frame): scanner + lock + dispatch, no reader thread |
+| `PipeDrain::feed (replayed arm, fact stated)` | Layer 4 (`std`) | **~207 ns** | The price of the REPLAY FACT: a re-armed settled task id is COUNTED and MARKED (the rescued token carries the flag) and the drain still admits the frame -- 8.6 % above the plain one-frame feed, and that difference is the settled-ring lookup plus the forensics buffer |
+| `PipeDrain::feed (256 frames)` | Layer 4 (`std`) | **~36.8 µs** (143.6 ns/frame) | Same scanner: one ingest lock per chunk + one short state lock per token (0.6.8 took the clock read outside the lock); the 0.8.0 frame seal is verified per frame |
+| `ProcessToken::write_to(&mut sink)` | Layer 4 (`std`) | **~52.6 ns** | 44 B `write_all` into any real `Write` (copy included): no env, no stdout lock |
+| `StateDigest::write_to(&mut sink)` | Layer 4 (`std`) | **~270 ns** | Three `OP_STATE` frames + CRC32 seals |
 | `namespace_task::pack` | Layer 4 (`std`) | **~1.0 ns** | `task = lane << 48 \| local`; two shifts + mask, no branch |
 | `namespace_task::unpack (task_lane + task_local)` | Layer 4 (`std`) | **~1.0 ns** | The reverse: two masks, no branch |
-| `lane.attach` + `note_death` (ambush) → `PoolReap` | Layer 4 (`std`) | **~312 ns** | Full rescue path: drain EOF, token take, generation bump, restart math, per-class counters (drain built in setup; the shared idle lane is re-attached each sample) |
-| `lane.attach` + `note_death` (escape) → `PoolReap` | Layer 4 (`std`) | **~289 ns** | Same path when the child settled (commit parsed, no token) |
-| `pool.report()` (4 lanes) | Layer 4 (`std`) | **~112 ns** | Rows (`LaneSnapshot`) + `PoolTotals::of`: four short lane locks, totals fold, one `Vec<LaneSnapshot>` allocation (`lanes.len()` rows) included in the number |
+| `lane.attach` + `note_death` (ambush) → `PoolReap` | Layer 4 (`std`) | **~337 ns** | Full rescue path: drain EOF, token take, generation bump, restart math, per-class counters (drain built in setup; the shared idle lane is re-attached each sample) |
+| `lane.attach` + `note_death` (escape) → `PoolReap` | Layer 4 (`std`) | **~284 ns** | Same path when the child settled (commit parsed, no token) |
+| `pool.report()` (4 lanes) | Layer 4 (`std`) | **~108 ns** | Rows (`LaneSnapshot`) + `PoolTotals::of`: four short lane locks, totals fold, one `Vec<LaneSnapshot>` allocation (`lanes.len()` rows) included in the number |
 | `LaneSnapshot` / `PoolTotals` | Layer 4 (`std`) | `Clone` row / `Copy` totals | `conserved()` = `ambush+escape+stillborn+deadlocks == reaps`; no guessed fifth bucket |
 | `run_supervised_guard_with_grace(..)` | Layer 4 (`std`) | one reaped child process | Supervised guard with a configurable terminal EOF grace for slow-flushing children |
 | `DEFAULT_EOF_GRACE_MS` (250 ms) | Layer 4 (`std`) | published const | Default terminal EOF grace; `run_supervised_guard_with_grace` and the pool builder override it |
 | `lane.note_memory_kb` | Layer 4 (`std`, cold) | **~12 ns** | Per-lane watch: one lock + integer compares |
-| `pool.expired_lanes(lease)` (4 lanes) | Layer 4 (`std`, cold) | **~512 ns** | One sweep over four silent pipes: `expired()` and `idle_ms()` each take the lane state lock, so an expired lane costs two locks and two clock reads, and four pushes grow the result `Vec` through three allocations — 128 ns per lane. No child process is touched. This row read 5.4 ns until 2026-10-30: that was `SnubberGuard::new` + `commit`'s number, borrowed by a doc that only checked the value existed somewhere |
+| `pool.expired_lanes(lease)` (4 lanes) | Layer 4 (`std`, cold) | **~515 ns** | One sweep over four silent pipes: `expired()` and `idle_ms()` each take the lane state lock, so an expired lane costs two locks and two clock reads, and four pushes grow the result `Vec` through three allocations — 128 ns per lane. No child process is touched. This row read 5.4 ns until 2026-10-30: that was `SnubberGuard::new` + `commit`'s number, borrowed by a doc that only checked the value existed somewhere |
 | `run_supervised_guard_with_memory` | Layer 4 (`std`) | structural: 1 sampler call / 10 ms tick | Soft logs `MEMORY_DRAIN`; hard `kill()` without draining (`DeathCause::MemoryLimit`) |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | Layer 2 (`std`, opt-in) | structural: 1 `Box` + 1 clock/stage | Stage wall/CPU breakdown; default `enter*` reads no profile clock |
 | `snapshot_v1.encode()` | Layer 5 (`core`) | **~1.12 µs** | 512-byte zero-allocation snapshot CRC32 codec |
-| `snapshot_v1.decode()` | Layer 5 (`core`) | **~1.11 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both |
-| `snapshot_v1.diff (counter deltas)` | Layer 5 (`core`) | **~23.9 ns** | `before.diff(&after)` over a full snapshot pair: pure `Copy` integer subtract-and-saturate, no allocation |
-| `write_triage(card)` | Layer 5 (`std`, cold) | **~675 ns** | One ASCII verdict card into a `String` (`fmt::Write`), the same call the exit triage file makes |
-| `write_triage_node(card + live columns)` | Layer 5 (`std`, cold) | **~850 ns** | The live triage card: the ASCII verdict card PLUS the node's own columns (compensated / uncompensated deliveries, unfinished teardowns) -- CRIT when the protection broke |
-| `find_anomalies_for_node (the node-level gate)` | Layer 5 (`std`, cold) | **~79 ns** | The NODE-level scan: the snapshot verdict PLUS the node's own live columns -- the gate that can SEE what the fixed 512-byte wire frame cannot carry |
-| `NodeSet::snapshots` (4 registered nodes) | Layer 5 (`std`, cold) | **~381.1 ns** | The multi-node board: one cold `SnapshotV1` per registered node. The board hands out a fresh vector per call, so the allocation IS the measured API |
-| `diagnostic_line` (FNV-1a verdict hash) | Layer 5 (`std`, cold) | **~307 ns** | The one-line verdict a user pastes into a bug report: an FNV-1a hash over the counters plus the anomaly, carrying the node NAME. The line is built per call, so its allocation IS the measured API |
+| `snapshot_v1.decode()` | Layer 5 (`core`) | **~1.10 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both |
+| `snapshot_v1.diff (counter deltas)` | Layer 5 (`core`) | **~23.3 ns** | `before.diff(&after)` over a full snapshot pair: pure `Copy` integer subtract-and-saturate, no allocation |
+| `write_triage(card)` | Layer 5 (`std`, cold) | **~661 ns** | One ASCII verdict card into a `String` (`fmt::Write`), the same call the exit triage file makes |
+| `write_triage_node(card + live columns)` | Layer 5 (`std`, cold) | **~827 ns** | The live triage card: the ASCII verdict card PLUS the node's own columns (compensated / uncompensated deliveries, unfinished teardowns) -- CRIT when the protection broke |
+| `find_anomalies_for_node (the node-level gate)` | Layer 5 (`std`, cold) | **~77 ns** | The NODE-level scan: the snapshot verdict PLUS the node's own live columns -- the gate that can SEE what the fixed 512-byte wire frame cannot carry |
+| `NodeSet::snapshots` (4 registered nodes) | Layer 5 (`std`, cold) | **~373.4 ns** | The multi-node board: one cold `SnapshotV1` per registered node. The board hands out a fresh vector per call, so the allocation IS the measured API |
+| `diagnostic_line` (FNV-1a verdict hash) | Layer 5 (`std`, cold) | **~310 ns** | The one-line verdict a user pastes into a bug report: an FNV-1a hash over the counters plus the anomaly, carrying the node NAME. The line is built per call, so its allocation IS the measured API |
 | `FlightTape<6>::record_code + newest` | Layer 5 (`core`) | **~5.1 ns** | Cold-edge event: one slot write plus the generation stamp, read back with `newest()`; no allocation, no lock |
 | `FlightTape<6>::last_with_code` | Layer 5 (`core`) | **~3.3 ns** | The scan a triage card does per event class: walk the ring backwards looking for one code |
-| `RankedSet::insert (teardown order)` | Layer 5 (`std`) | **~27.3 ns** | `RankedNode<3>` into an 8-slot set: rank compare + shift into place. Criterion calls the batched setup outside the timed window, so the fresh set's construction is not in the number — the insert and the set's drop are |
+| `RankedSet::insert (teardown order)` | Layer 5 (`std`) | **~26.0 ns** | `RankedNode<3>` into an 8-slot set: rank compare + shift into place. Criterion calls the batched setup outside the timed window, so the fresh set's construction is not in the number — the insert and the set's drop are |
 | `friction_fn` handler call (`Arc<dyn Fn>`) | Layer 2 (`std`) | **~1.8 ns** | Capture-capable friction: one dynamic dispatch outside the node lock |
 | `friction_wait_ms` (adaptive, Arc handler) | Layer 2 (`std`) | **~22.4 ns** | Lock + `Arc` clone + handler; the same band as the legacy fn-pointer path below |
 | `friction_wait_ms (adaptive, fn)` | Layer 2 (`std`) | **~22 ns** | Same wait through a plain `fn` pointer: no clone, same band |
-| `NodeName::Static` clone | Layer 2 (`alloc`) | **~1.5 ns** | Fat-pointer copy, no allocation |
+| `NodeName::Static` clone | Layer 2 (`alloc`) | **~1.6 ns** | Fat-pointer copy, no allocation |
 | `NodeName::Owned` clone | Layer 2 (`alloc`) | **~10 ns** | One `Arc<str>` increment |
 | `NodeName::as_str` | Layer 2 (`alloc`) | **~1.0 ns** | Deref to the borrowed str; no copy, no allocation |
-| `NodeLabel::new` (visible prefix + FNV-1a of the full name) | Layer 5 (`core`) | **~33.5 ns** | The 0.8 telemetry name: the visible prefix (23 bytes, cut on a char boundary) plus an FNV-1a of the FULL name, so a long runtime name stays readable AND unique. Fixed size, no allocation |
+| `NodeLabel::new` (visible prefix + FNV-1a of the full name) | Layer 5 (`core`) | **~33.0 ns** | The 0.8 telemetry name: the visible prefix (23 bytes, cut on a char boundary) plus an FNV-1a of the FULL name, so a long runtime name stays readable AND unique. Fixed size, no allocation |
 | `snapshot_v1()` + `find_anomalies()` | Layer 5 (cold) | structural: 512 B, CRC32 | Zero-allocation telemetry; `assert_no_anomalies!()` CI gate. The frame codec itself is the `encode`/`decode` rows above |
 | `memory_limits(soft, hard)` + admission | Layer 2 (`std`) | structural: 1 relaxed load | Over soft → `EnterError::MemoryPressure` without taking the mutex |
 
@@ -269,28 +292,28 @@ noise floor, named.
 
 | Layer | Operation | Median | p90 | p99 | Worst batch |
 |---|---|---|---|---|---|
-| Layer 2 (`std`) | `node.enter_auto + commit` | ~91.7 ns | ~95.6 ns | ~99.7 ns | ~99.7 ns |
-| Layer 2 (`std`) | `node.enter + commit` | ~97.8 ns | ~99.2 ns | ~109.6 ns | ~109.6 ns |
-| Layer 2 (`std`) | `node.scoped (work + auto-commit)` | ~88.8 ns | ~94.8 ns | ~99.8 ns | ~99.8 ns |
-| Layer 2 (`std`) | `rate limiter ARMED (node.enter_auto + commit)` | ~144.1 ns | ~152.7 ns | ~212.0 ns | ~212.0 ns |
-| Layer 2 (`alloc`) | `arm_probe_auto + commit` | ~198.5 ns | ~199.3 ns | ~205.9 ns | ~205.9 ns |
-| Layer 2 (`std`, contended) | `node.enter + commit (6 threads)` | ~192.9 ns | ~207.2 ns | ~309.0 ns | ~309.0 ns |
-| Layer 2 (`std`, contended) | `node.scoped (6 threads)` | ~193.3 ns | ~206.6 ns | ~292.9 ns | ~292.9 ns |
-| Layer 2 (`alloc`, contended) | `enter_erased_auto + commit (6 threads)` | ~251.4 ns | ~272.1 ns | ~357.2 ns | ~357.2 ns |
-| Layer 2 (`std`, contended) | `gateway send (6 threads)` | ~166.2 ns | ~216.7 ns | ~253.1 ns | ~253.1 ns |
-| Layer 1.5 (`core`, contended) | `IsrBridge::try_push + try_pop (2 threads)` | ~33.1 ns | ~51.0 ns | ~56.1 ns | ~56.1 ns |
-| Layer 3 (`std`) | `enter_async_auto (ready poll)` | ~142.1 ns | ~146.9 ns | ~164.0 ns | ~164.0 ns |
-| Layer 3 (`std`) | `enter_async_auto park/wake/admit` | ~572.7 ns | ~587.1 ns | ~623.4 ns | ~623.4 ns |
-| Layer 2 (`std`) | `node.stats() snapshot` | ~59.6 ns | ~61.0 ns | ~64.4 ns | ~64.4 ns |
-| Layer 3 (`std`) | `LeaseChannel::send + try_recv (death notice)` | ~42.3 ns | ~44.1 ns | ~45.9 ns | ~45.9 ns |
-| Layer 3 (`std`) | `AsyncResource drop -> mailbox hand-off` | ~61.4 ns | ~64.6 ns | ~69.2 ns | ~69.2 ns |
-| Layer 4 (`std`) | `PipeDrain::feed (one frame)` | ~192.0 ns | ~201.0 ns | ~216.2 ns | ~216.2 ns |
-| Layer 4 (`std`) | `PipeDrain::feed (replayed arm, fact stated)` | ~207.7 ns | ~221.6 ns | ~265.2 ns | ~265.2 ns |
-| Layer 5 (`std`, cold) | `write_triage(card)` | ~671.7 ns | ~681.8 ns | ~742.0 ns | ~742.0 ns |
-| Layer 5 (`std`, cold) | `write_triage_node(card + live columns)` | ~837.5 ns | ~883.9 ns | ~951.4 ns | ~951.4 ns |
-| Layer 5 (`std`, cold) | `diagnostic_line (FNV-1a verdict hash)` | ~304.6 ns | ~315.4 ns | ~328.1 ns | ~328.1 ns |
-| Layer 5 (`std`, cold) | `find_anomalies_for_node (the node-level gate)` | ~79.0 ns | ~80.5 ns | ~83.6 ns | ~83.6 ns |
-| Layer 5 (`core`) | `snapshot_v1.encode()` | ~1.11 us | ~1.15 us | ~1.19 us | ~1.19 us |
+| Layer 2 (`std`) | `node.enter_auto + commit` |~91.3 ns|~94.6 ns|~102.0 ns|~102.0 ns|
+| Layer 2 (`std`) | `node.enter + commit` |~101.1 ns|~103.7 ns|~108.4 ns|~108.4 ns|
+| Layer 2 (`std`) | `node.scoped (work + auto-commit)` |~88.2 ns|~89.7 ns|~92.6 ns|~92.6 ns|
+| Layer 2 (`std`) | `rate limiter ARMED (node.enter_auto + commit)` |~150.3 ns|~165.3 ns|~304.9 ns|~304.9 ns|
+| Layer 2 (`alloc`) | `arm_probe_auto + commit` |~197.6 ns|~200.7 ns|~210.0 ns|~210.0 ns|
+| Layer 2 (`std`, contended) | `node.enter + commit (6 threads)` |~162.3 ns|~170.2 ns|~185.0 ns|~185.0 ns|
+| Layer 2 (`std`, contended) | `node.scoped (6 threads)` |~158.1 ns|~167.8 ns|~180.3 ns|~180.3 ns|
+| Layer 2 (`alloc`, contended) | `enter_erased_auto + commit (6 threads)` |~252.3 ns|~264.1 ns|~332.2 ns|~332.2 ns|
+| Layer 2 (`std`, contended) | `gateway send (6 threads)` |~172.7 ns|~204.2 ns|~253.0 ns|~253.0 ns|
+| Layer 1.5 (`core`, contended) | `IsrBridge::try_push + try_pop (2 threads)` |~32.0 ns|~40.0 ns|~48.6 ns|~48.6 ns|
+| Layer 3 (`std`) | `enter_async_auto (ready poll)` |~145.5 ns|~147.0 ns|~156.8 ns|~156.8 ns|
+| Layer 3 (`std`) | `enter_async_auto park/wake/admit` |~572.7 ns|~584.4 ns|~597.5 ns|~597.5 ns|
+| Layer 2 (`std`) | `node.stats() snapshot` |~59.7 ns|~61.2 ns|~68.9 ns|~68.9 ns|
+| Layer 3 (`std`) | `LeaseChannel::send + try_recv (death notice)` |~42.5 ns|~45.7 ns|~49.0 ns|~49.0 ns|
+| Layer 3 (`std`) | `AsyncResource drop -> mailbox hand-off` |~61.1 ns|~63.2 ns|~67.0 ns|~67.0 ns|
+| Layer 4 (`std`) | `PipeDrain::feed (one frame)` |~194.0 ns|~205.4 ns|~216.4 ns|~216.4 ns|
+| Layer 4 (`std`) | `PipeDrain::feed (replayed arm, fact stated)` |~204.9 ns|~212.7 ns|~228.1 ns|~228.1 ns|
+| Layer 5 (`std`, cold) | `write_triage(card)` |~658.2 ns|~681.6 ns|~713.9 ns|~713.9 ns|
+| Layer 5 (`std`, cold) | `write_triage_node(card + live columns)` |~818.0 ns|~844.9 ns|~991.5 ns|~991.5 ns|
+| Layer 5 (`std`, cold) | `diagnostic_line (FNV-1a verdict hash)` |~307.9 ns|~315.4 ns|~343.4 ns|~343.4 ns|
+| Layer 5 (`std`, cold) | `find_anomalies_for_node (the node-level gate)` |~76.1 ns|~78.1 ns|~83.1 ns|~83.1 ns|
+| Layer 5 (`core`) | `snapshot_v1.encode()` |~1.12 µs|~1.13 µs|~1.16 µs|~1.16 µs|
 
 Read the group, never a single row: the lock-free fast path's p99 sits
 8.7 % above its median (99.7 ns against 91.7 ns), while the contended
@@ -304,13 +327,13 @@ Measured with 6 concurrent OS threads under contention (no CPU affinity pinning)
 
 | Contended Operation | Concurrency | Measured Latency | Physical Phenomenon |
 |---|---|---|---|
-| `contended_node_enter_threads_6` | 6 threads | **~0.19 µs** | No mutex on the admission: the atomic admission word passes its cache line between the six threads |
-| `contended_node_scoped_threads_6` | 6 threads | **~0.20 µs** | Full transactional cycle under contention (lock-free entry + work + auto-commit; the settle is lock-free too) |
-| `enter_erased_auto + commit (6 threads)` | 6 threads | **~0.25 µs** | Holding erased admission: the slot is claimed through the same atomic book and stays booked until `commit`, so each iteration pays admission + boxed transaction + release; the probe path beside it frees at entry and never shows this cost |
-| `contended_gateway_mpsc_threads_6` | 6 threads | **~179 ns** | Bounded multi-producer channel write under parallel thread load |
-| `cross_thread_isr_bridge_push_pop` | 2 threads | **~37 ns** | Lock-free SPSC ring: cache-line handoff between threads |
+| `contended_node_enter_threads_6` | 6 threads | **~0.16 µs** | No mutex on the admission: the atomic admission word passes its cache line between the six threads |
+| `contended_node_scoped_threads_6` | 6 threads | **~0.16 µs** | Full transactional cycle under contention (lock-free entry + work + auto-commit; the settle is lock-free too) |
+| `enter_erased_auto + commit (6 threads)` | 6 threads | **~249.60 ns** | Holding erased admission: the slot is claimed through the same atomic book and stays booked until `commit`, so each iteration pays admission + boxed transaction + release; the probe path beside it frees at entry and never shows this cost |
+| `contended_gateway_mpsc_threads_6` | 6 threads | **~180 ns** | Bounded multi-producer channel write under parallel thread load |
+| `cross_thread_isr_bridge_push_pop` | 2 threads | **~33 ns** | Lock-free SPSC ring: cache-line handoff between threads |
 
-The 2026-12-09 run reads 195.6 ns, 196.0 ns, 250.6 ns, 178.7 ns and 36.9 ns for the same five rows — the contended group moves between runs by design (the stage-1 tree read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 5.11M admissions/sec under 6-thread contention (one 6-thread cycle per 195.6 ns); the uncontended fast-path admission row above is 2.1 times cheaper, and the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now.
+The 2026-12-09 run reads 160.6 ns, 159.0 ns, 249.6 ns, 180.2 ns and 32.9 ns for the same five rows — the contended group moves between runs by design (the stage-1 tree read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 5.11M admissions/sec under 6-thread contention (one 6-thread cycle per 195.6 ns); the uncontended fast-path admission row above is 2.1 times cheaper, and the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now.
 
 ## COMPARED WITH OTHER LIBRARIES
 

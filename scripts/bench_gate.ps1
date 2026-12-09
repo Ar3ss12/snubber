@@ -55,6 +55,18 @@ $Keys = @(
     "layer3_lease/resource_handoff:2000"
 )
 
+# group/bench : floor_ns (mean point estimate, nanoseconds)
+# A row BELOW its floor means the WORK WAS NOT MEASURED: the optimizer
+# hoisted a loop-invariant pure call out of the timed window. Measured
+# 2026-12-09: the CRC32 frame row published 7.6 ns and the token sink row
+# 2.0 ns for a 44-byte frame whose bitwise CRC32 seal costs ~52 ns. A
+# CEILING cannot catch that: the broken reading is FASTER than the truth.
+$Floors = @(
+    "layer4_layer5_diagnostics/process_token_to_bytes:30",
+    "layer4_layer5_diagnostics/process_token_parse:30",
+    "layer4_token_sink/token_write_to:30"
+)
+
 if (-not (Test-Path $Root)) {
     Write-Host "FAIL: criterion root '$Root' does not exist (run cargo bench first)"
     exit 1
@@ -87,9 +99,35 @@ foreach ($Key in $Keys) {
     }
 }
 
+foreach ($Key in $Floors) {
+    $Path = $Key.Substring(0, $Key.LastIndexOf(':'))
+    $Floor = [double]$Key.Substring($Key.LastIndexOf(':') + 1)
+    $Est = Join-Path (Join-Path $Root $Path) "new\estimates.json"
+    if (-not (Test-Path $Est)) {
+        Write-Host "FAIL: missing $Est (bench did not run)"
+        $Fail = 1
+        continue
+    }
+    $Mean = 0.0
+    try {
+        $Json = Get-Content $Est -Raw | ConvertFrom-Json
+        $Mean = [double]$Json.mean.point_estimate
+    } catch {
+        Write-Host "FAIL: cannot parse $Est ($($_.Exception.Message))"
+        $Fail = 1
+        continue
+    }
+    if ($Mean -ge $Floor) {
+        Write-Host ("OK: {0} mean {1:F0} ns >= floor {2:F0} ns" -f $Path, $Mean, $Floor)
+    } else {
+        Write-Host ("FAIL: {0} mean {1:F0} ns is BELOW floor {2:F0} ns -- the work was hoisted out of the timed window" -f $Path, $Mean, $Floor)
+        $Fail = 1
+    }
+}
+
 if ($Fail -ne 0) {
     Write-Host "bench_gate: FAIL"
 } else {
-    Write-Host "bench_gate: all $($Keys.Count) ceilings hold"
+    Write-Host "bench_gate: all $($Keys.Count) ceilings and $($Floors.Count) floors hold"
 }
 exit $Fail
