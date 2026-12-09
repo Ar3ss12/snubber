@@ -554,6 +554,13 @@ pub struct SnubberNodeBuilder {
     payload_budget_bytes: usize,
     envelope: ExecutionEnvelope,
     rate_per_sec: u32,
+    /// What an UNCOMMITTED slot-ticket exit means on this node.
+    ///
+    /// Fail-closed by default: an uncommitted ticket exit is a bug, exactly
+    /// like a guard's `ImplicitDrop`. A perimeter declares
+    /// `ClientSide` to say the opposite: there the exit is the CLIENT
+    /// leaving, and it is counted in its own lock-free column.
+    benign_exits: BenignExits,
     fallback: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     console_cap: usize,
     console: bool,
@@ -594,6 +601,7 @@ impl SnubberNodeBuilder {
             memory_soft_kb: 0,
             memory_hard_kb: 0,
             rate_per_sec: 0,
+            benign_exits: BenignExits::Strict,
             fallback: None,
             console_cap: 8,
             console: false,
@@ -882,6 +890,26 @@ impl SnubberNodeBuilder {
     #[must_use]
     pub fn rate_per_sec(mut self, n: u32) -> Self {
         self.rate_per_sec = n;
+        self
+    }
+
+    /// Declare what an UNCOMMITTED slot-ticket exit means on this node.
+    ///
+    /// The DEFAULT is fail-closed: an uncommitted ticket exit is a bug,
+    /// exactly like a guard's `ImplicitDrop` -- it books the fault, it feeds
+    /// the failure streak, and the breaker can open. On an HTTP perimeter
+    /// that is wrong: a client that hangs up is ordinary traffic, and three
+    /// CONSECUTIVE disconnects would take the whole node down.
+    ///
+    /// [`BenignExits::ClientSide`] says exactly that: an uncommitted ticket
+    /// exit there is a client-side exit. It is COUNTED (its own lock-free
+    /// column) and it never touches the streak, a `FaultRecord` or the node
+    /// mutex.
+    ///
+    /// The crate does not get more forgiving: it gets a DECLARED exit class.
+    #[must_use]
+    pub fn benign_exits(mut self, mode: BenignExits) -> Self {
+        self.benign_exits = mode;
         self
     }
 
@@ -1243,6 +1271,13 @@ impl SnubberNodeBuilder {
                 // handles. The ledger's handle exists so a guard can reach
                 // the book WITHOUT the mutex (a lock-free settle).
                 admission: Arc::clone(&admission),
+                // The perimeter's exit law, read WITHOUT the mutex: the
+                // benign ticket Drop must be lock-free, so the rule cannot
+                // live under the books' lock.
+                benign_exits: self.benign_exits,
+                // The node name, mirrored outside the lock: the fault
+                // record is built OUTSIDE it (PHASE B).
+                name: self.name.clone(),
                 lease_sink: self.lease_sink,
                 lease_reservation,
                 books: Mutex::new(NodeInner {
@@ -1432,9 +1467,58 @@ fn breaker_from_code(code: u32) -> BreakerState {
 /// inside it share this `Arc`. A SECOND book would be the "1 = 1 + 0 + 0"
 /// trap (F1): two counters that must agree and a settle that updates only
 /// one of them.
+/// The TICKET's own ledger -- four counters, ONE cache line.
+///
+/// The ticket is a different primitive with a different exit taxonomy
+/// (committed / failed / benign), so it keeps its OWN books: the guard's
+/// columns describe guard transactions, and mixing the two would make the
+/// cold frame's derived depth lie. The OCCUPANCY stays shared -- the ticket
+/// claims and releases its slot in the SAME `AdmissionBook` word as the
+/// guard, so `in_flight()` is exact for both and the bulkhead cannot lie.
+///
+/// Its own line on purpose: the ticket's counters move on EVERY ticket
+/// admission, and they must not share a cache line with the guard's hot
+/// counters (false sharing would tax both).
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct SlotBook {
+    /// Tickets admitted.
+    started: AtomicU64,
+    /// Tickets that finished successfully.
+    committed: AtomicU64,
+    /// Tickets that failed (the backend failed, or a fail-closed drop).
+    failed: AtomicU64,
+    /// Tickets that exited as a client-side exit.
+    benign: AtomicU64,
+}
+
+impl SlotBook {
+    /// One ticket admitted.
+    fn admitted(&self) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One ticket settled as a success.
+    fn committed(&self) {
+        self.committed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One ticket settled as a failure.
+    fn failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One ticket settled as a client-side exit.
+    fn benign(&self) {
+        self.benign.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct AdmissionBook {
     /// Packed: `slots | (breaker_code << 32)`.
     word: AtomicU64,
+    /// The TICKET's own ledger (its own cache line).
+    tickets: SlotBook,
     /// Live priority histogram (lane 0 = Background .. 2 = Critical).
     lanes: [AtomicU32; Priority::COUNT],
     /// Guards armed: the conservation column (`total_started`).
@@ -1489,6 +1573,7 @@ impl AdmissionBook {
     fn new(failure_window: u32) -> Self {
         Self {
             word: AtomicU64::new(breaker_code(BreakerState::Closed) as u64),
+            tickets: SlotBook::default(),
             lanes: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             total_started: AtomicU64::new(0),
             committed: AtomicU64::new(0),
@@ -1761,6 +1846,59 @@ impl AdmissionBook {
         let lane = lane.min(Priority::MAX_INDEX);
         self.lanes[lane].fetch_add(1, Ordering::Relaxed);
         self.total_started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Book a reserved slot as a live TICKET admission.
+    ///
+    /// The twin of [`Self::commit`]: the lane histogram moves the same way
+    /// (the ticket occupies a slot in that lane), but the STARTED column is
+    /// the ticket's own -- the guard's `total_started` describes guard
+    /// transactions and must not grow by a ticket.
+    fn commit_ticket(&self, lane: usize) {
+        let lane = lane.min(Priority::MAX_INDEX);
+        self.lanes[lane].fetch_add(1, Ordering::Relaxed);
+        self.tickets.admitted();
+    }
+
+    /// Claim ONE slot for a TICKET, atomically, without the node mutex.
+    ///
+    /// The twin of [`Self::try_claim`]: the SAME compare-exchange refuses an
+    /// open breaker and claims the slot in one step, so an admission can
+    /// never slip in behind a breaker that opened a moment ago.
+    fn try_claim_slot(&self, ceiling: usize, lane: usize) -> bool {
+        let ceiling = ceiling.min(u32::MAX as usize);
+        let mut cur = self.word.load(Ordering::Acquire);
+        loop {
+            if breaker_from_code(((cur & BREAKER_MASK) >> BREAKER_SHIFT) as u32)
+                != BreakerState::Closed
+            {
+                return false;
+            }
+            let slots = (cur & SLOT_MASK) as usize;
+            if slots >= ceiling {
+                return false;
+            }
+            let next = (cur & !SLOT_MASK) | (slots as u64 + 1);
+            match self
+                .word
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.commit_ticket(lane);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Reset the failure streak (a success wipes it, whatever it was).
+    ///
+    /// The same store the guard's success settle uses; the ticket's success
+    /// resets the streak WITHOUT moving the guard's committed column (the
+    /// ticket keeps its own ledger).
+    fn reset_streak(&self) {
+        self.streak.store(0, Ordering::Release);
     }
 
     /// Give a reservation back: the slot never became an admission.
@@ -2857,6 +2995,14 @@ pub(crate) struct NodeLedger {
     /// two books (F1): the ledger's handle and `NodeInner`'s point at
     /// the same allocation.
     admission: Arc<AdmissionBook>,
+    /// The perimeter's exit law (fail-closed by default).
+    ///
+    /// A plain field, NOT under the books' lock: the benign ticket Drop
+    /// must be lock-free, and this is the rule it reads.
+    benign_exits: BenignExits,
+    /// The node name, mirrored outside the lock (PHASE B builds the
+    /// fault record without holding it).
+    name: NodeName,
     /// Optional reaper sink: the node reports every NON-COMMIT settle of a
     /// typed guard as a `LeaseEvent` (stage + business context + fault kind).
     ///
@@ -4303,6 +4449,54 @@ impl SnubberNode {
         self.admission.in_flight()
     }
 
+    /// Tickets admitted on this node (the ticket's own ledger).
+    ///
+    /// The ticket keeps its OWN four columns: the guard's books describe
+    /// guard transactions, and the cold frame derives its depth from
+    /// them. These counters are NODE-level (the way
+    /// [`compensated_deliveries`](Self::compensated_deliveries) lives)
+    /// and do NOT ride in the frozen v8 frame.
+    #[must_use]
+    pub fn slot_started(&self) -> u64 {
+        self.inner.admission.tickets.started.load(Ordering::Relaxed)
+    }
+
+    /// Tickets that finished successfully (`commit`).
+    #[must_use]
+    pub fn slot_committed(&self) -> u64 {
+        self.inner
+            .admission
+            .tickets
+            .committed
+            .load(Ordering::Relaxed)
+    }
+
+    /// Tickets whose exit was booked as a fault (`fail`, or a bare Drop
+    /// on a strict node).
+    #[must_use]
+    pub fn slot_failed(&self) -> u64 {
+        self.inner.admission.tickets.failed.load(Ordering::Relaxed)
+    }
+
+    /// Tickets that exited as a client-side exit (`cancel`, or a bare
+    /// Drop on a [`BenignExits::ClientSide`] node).
+    #[must_use]
+    pub fn slot_benign_releases(&self) -> u64 {
+        self.inner.admission.tickets.benign.load(Ordering::Relaxed)
+    }
+
+    /// Tickets still in flight (admitted, not settled).
+    ///
+    /// The ticket's equation:
+    /// `slot_started == slot_committed + slot_failed + slot_benign_releases + slot_live`.
+    #[must_use]
+    pub fn slot_live(&self) -> u64 {
+        self.slot_started()
+            .saturating_sub(self.slot_committed())
+            .saturating_sub(self.slot_failed())
+            .saturating_sub(self.slot_benign_releases())
+    }
+
     /// The shared ledger (crate-internal).
     ///
     /// The node-bound resource channel's teardown token decrements the
@@ -4561,6 +4755,217 @@ impl SnubberNode {
     pub fn enter_auto<F: FnOnce()>(&self, rollback: F) -> Result<TrackedGuard<F>, EnterError> {
         let seq = self.next_sequence();
         self.enter_inner(seq, seq, CoordSpace::Minted, None, rollback)
+    }
+
+    /// Admit ONE perimeter request: a slot ticket.
+    ///
+    /// The HTTP-perimeter primitive: the cheapest admission the crate has
+    /// (ONE compare-exchange, no mutex, no allocation), with a four-way
+    /// exit contract (commit / fail / cancel / the declared bare Drop).
+    ///
+    /// The rules:
+    /// * AUTO coordinates (minted): no wire epoch, no profiler, no
+    ///   closure, no stages -- a ticket is one request;
+    /// * the LOCK-FREE fast path is taken when the node has no rate
+    ///   limiter, the overbooking policy is `RejectNew`, the horizon is
+    ///   not reached and the breaker is Closed;
+    /// * every refusal is booked EXACTLY ONCE by the locked path (the
+    ///   fast path never books a fault, it only steps aside).
+    ///
+    /// The refusals are the guard's: `BulkheadFull`, `BreakerOpen`,
+    /// `RateLimited`, `MemoryPressure`.
+    #[track_caller]
+    pub fn admit_slot(&self) -> Result<SlotPermit, EnterError> {
+        let loc = core::panic::Location::caller();
+        self.admit_slot_inner(loc)
+    }
+
+    /// The admission core of the ticket (PHASE A/B/C, no duplication).
+    fn admit_slot_inner(
+        &self,
+        loc: &'static core::panic::Location<'static>,
+    ) -> Result<SlotPermit, EnterError> {
+        let seq = self.next_sequence();
+        let header = TransactionHeader::new(seq, seq);
+        let lane = Priority::Normal.code() as usize;
+        // Pass-through transit (canary law, sealed at build): open doors
+        // -- count lock-free, book nothing, hand back a ticket that
+        // settles to no-op.
+        if self.passthrough {
+            self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
+            return Ok(SlotPermit {
+                node: Arc::clone(&self.inner),
+                header,
+                file: loc.file(),
+                line: loc.line(),
+                lane,
+                state: TicketState::Armed,
+                is_probe: false,
+                passthrough: true,
+            });
+        }
+        // Memory pressure refuses BEFORE the mutex (same law as the
+        // guard): one relaxed flag bump, no lock contention with a
+        // watchdog that may be snapshotting.
+        if self.memory_pressure.load(Ordering::Acquire) {
+            self.memory_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(EnterError::MemoryPressure);
+        }
+        // Re-entrancy law: an attempt from inside THIS node's own
+        // rollback body (same thread) is refused -- the body already
+        // holds a slot.
+        if let Some(err) = self.note_reentry() {
+            return Err(err);
+        }
+        // LOCK-FREE FAST PATH: no rate limiter, no overbooking, the
+        // horizon is not reached and the breaker is Closed -> ONE
+        // compare-exchange claims the slot and the node mutex is never
+        // touched.
+        //
+        // The locked path below owns EVERY refusal: the fast path never
+        // books a fault, it only steps aside.
+        if self.rate_per_sec == 0
+            && self.overflow == OverflowPolicy::RejectNew
+            && !(self.admission_horizon > 0 && self.admission.in_flight() >= self.admission_horizon)
+            && self.admission.try_claim_slot(self.max_in_flight, lane)
+        {
+            return Ok(SlotPermit {
+                node: Arc::clone(&self.inner),
+                header,
+                file: loc.file(),
+                line: loc.line(),
+                lane,
+                state: TicketState::Armed,
+                is_probe: false,
+                passthrough: false,
+            });
+        }
+        // The clock is read BEFORE the mutex: the token bucket must not
+        // call it while the node books are locked.
+        let entered_at_ms = if self.rate_per_sec > 0 { now_ms() } else { 0 };
+        let mut inner = self.lock();
+        // 1. Breaker: OPEN fails fast; HALF_OPEN admits exactly one probe.
+        match inner.admission.breaker() {
+            BreakerState::Open => {
+                let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
+                drop(inner);
+                let record = FaultRecord {
+                    kind: FaultKind::BreakerOpen,
+                    ..self.ticket_arming(header, loc)
+                };
+                self.publish_fault(&mut outcome, &record);
+                Self::emit(outcome, record);
+                return Err(EnterError::BreakerOpen);
+            }
+            BreakerState::HalfOpen => {
+                if inner.half_open_probe {
+                    let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
+                    drop(inner);
+                    let record = FaultRecord {
+                        kind: FaultKind::BreakerOpen,
+                        ..self.ticket_arming(header, loc)
+                    };
+                    self.publish_fault(&mut outcome, &record);
+                    Self::emit(outcome, record);
+                    return Err(EnterError::BreakerOpen);
+                }
+                inner.half_open_probe = true;
+            }
+            BreakerState::Closed => {}
+        }
+        // 2. Horizon gauge: telemetry only -- the admission is NOT
+        // refused here (counting a bulkhead rejection would double-book
+        // an admission that goes on to succeed).
+        if inner.admission_horizon > 0 && inner.admission.in_flight() >= inner.admission_horizon {
+            let mut outcome = Self::record_telemetry_locked(&mut inner, FaultKind::BufferOverflow);
+            drop(inner);
+            let record = FaultRecord {
+                kind: FaultKind::BufferOverflow,
+                ..self.ticket_arming(header, loc)
+            };
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            inner = self.lock();
+        }
+        // 3. Token bucket: at most rate_per_sec admissions per second.
+        if inner.rate_per_sec > 0 {
+            let rate = inner.rate_per_sec;
+            let (last_ms, tokens) =
+                refill_tokens(inner.rate_last_ms, inner.rate_tokens, entered_at_ms, rate);
+            inner.rate_last_ms = last_ms;
+            inner.rate_tokens = tokens;
+            if inner.rate_tokens < 1.0 {
+                if inner.admission.breaker() == BreakerState::HalfOpen {
+                    inner.half_open_probe = false;
+                }
+                let mut outcome = Self::record_locked(&mut inner, FaultKind::RateLimited, 6);
+                drop(inner);
+                let record = FaultRecord {
+                    kind: FaultKind::RateLimited,
+                    ..self.ticket_arming(header, loc)
+                };
+                self.publish_fault(&mut outcome, &record);
+                Self::emit(outcome, record);
+                return Err(EnterError::RateLimited);
+            }
+            inner.rate_tokens -= 1.0;
+        }
+        // 4. PHASE C (commit): the slot is RESERVED first -- the
+        // compare-exchange, not the earlier peek, is the authority.
+        let ceiling = match inner.overflow {
+            OverflowPolicy::EvictOldest => inner.max_in_flight.saturating_add(1),
+            OverflowPolicy::RejectNew => inner.max_in_flight,
+        };
+        if !inner.admission.reserve(ceiling) {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
+                inner.half_open_probe = false;
+            }
+            let mut outcome = Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
+            drop(inner);
+            let record = FaultRecord {
+                kind: FaultKind::BulkheadFull,
+                ..self.ticket_arming(header, loc)
+            };
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            return Err(EnterError::BulkheadFull);
+        }
+        inner.admission.commit_ticket(lane);
+        let was_half_open =
+            inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
+        drop(inner);
+        Ok(SlotPermit {
+            node: Arc::clone(&self.inner),
+            header,
+            file: loc.file(),
+            line: loc.line(),
+            lane,
+            state: TicketState::Armed,
+            is_probe: was_half_open,
+            passthrough: false,
+        })
+    }
+
+    /// The arming record of a ticket admission (PHASE B: no lock held).
+    fn ticket_arming(
+        &self,
+        header: TransactionHeader,
+        loc: &'static core::panic::Location<'static>,
+    ) -> FaultRecord {
+        FaultRecord {
+            kind: FaultKind::ImplicitDrop,
+            node: self.name.clone(),
+            file: loc.file(),
+            line: loc.line(),
+            header,
+            detail: None,
+            stage: 0,
+            stage_label: None,
+            queue_wait_ms: 0,
+            elapsed_ms: 0,
+            retry_count: 0,
+            context: 0,
+        }
     }
 
     /// Arm a guard with an execution profile, auto sequence IDs, `std` clock.
@@ -7856,6 +8261,322 @@ pub enum TimeoutCheck {
     DeadlockSuspected,
 }
 
+/// What an UNCOMMITTED slot-ticket exit means on a node.
+///
+/// The crate's default law is fail-closed: a transaction that ends
+/// without a verdict is a BUG, and the node books it exactly like a
+/// forgotten guard (a [`FaultKind::ImplicitDrop`]). On an HTTP perimeter
+/// that law is wrong: a client that hangs up is ordinary traffic, and
+/// three CONSECUTIVE disconnects would take the whole node down.
+///
+/// The crate does not get more forgiving: it gets a DECLARED exit class.
+/// The node declares it, the exit is COUNTED in its own lock-free column,
+/// and it never touches the failure streak, never writes a
+/// [`FaultRecord`], never takes the node mutex.
+///
+/// The policy governs the BARE DROP only -- the exit where NO code runs
+/// (the disconnect). An explicit exit
+/// ([`SlotPermit::cancel`], [`SlotPermit::fail`],
+/// [`SlotPermit::commit`]) is always the caller's declared verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BenignExits {
+    /// Fail-closed (the default): an uncommitted ticket exit is a bug.
+    Strict,
+    /// The exit is the CLIENT leaving: counted, benign, never a fault.
+    ClientSide,
+}
+
+/// The lifecycle state of a ticket. Private: the four exits are the API.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TicketState {
+    /// Admitted, not settled.
+    Armed,
+    /// The work succeeded.
+    Committed,
+    /// The exit was booked as a fault.
+    Failed,
+    /// The client left (a benign exit).
+    Cancelled,
+}
+
+/// The HTTP-perimeter slot ticket: one slot, one request, four exits.
+///
+/// A ticket is the DUMB primitive: it owns a bulkhead slot for the length
+/// of one request, and it has exactly four ways to end:
+///
+/// * [`commit`](Self::commit) -- the work succeeded (the lock-free
+///   settle: the committed column moves, the failure streak resets, the
+///   slot is released or handed to a queued waiter);
+/// * [`fail`](Self::fail) -- the BACKEND failed (the normal fault path:
+///   the mutex, a [`FaultRecord`], the failure streak, the policy
+///   table);
+/// * [`cancel`](Self::cancel) -- the CLIENT left (a known 4xx): benign
+///   -- one lock-free counter, no streak, no record, no mutex;
+/// * a bare Drop -- nobody declared the exit. FAIL-CLOSED by default; on
+///   a node built with [`BenignExits::ClientSide`] it is a client-side
+///   exit instead.
+///
+/// The ticket is NOT `Clone`: a clone would release the slot twice. It
+/// is `#[must_use]` for the same reason the guard is -- bind it to a
+/// NAME, never `let _ = ...`.
+///
+/// The ticket keeps its OWN ledger (four columns, node-level methods):
+/// the guard's columns describe guard transactions, and the cold frame
+/// derives its depth from them -- a ticket's traffic must never grow
+/// that depth. The OCCUPANCY stays shared: the ticket claims and
+/// releases its slot in the same admission book as the guard, so
+/// [`SnubberNode::in_flight`] stays exact for both primitives and the
+/// bulkhead cannot lie.
+#[must_use = "a SlotPermit holds a bulkhead slot -- bind it to a NAME, never let _ = ..."]
+pub struct SlotPermit {
+    /// The node: the ticket reaches the books through it.
+    node: Arc<NodeLedger>,
+    /// The minted admission coordinates (the forensics of the exit).
+    header: TransactionHeader,
+    /// The admission site (the forensics of the exit).
+    file: &'static str,
+    /// The admission line.
+    line: u32,
+    /// The priority lane the slot was counted in.
+    lane: usize,
+    /// The lifecycle state.
+    state: TicketState,
+    /// This ticket IS the half-open probe: its settle closes (or
+    /// re-opens) the breaker.
+    is_probe: bool,
+    /// A pass-through node: the ticket books nothing.
+    passthrough: bool,
+}
+
+impl SlotPermit {
+    /// The admission coordinates of this ticket.
+    #[must_use]
+    pub fn header(&self) -> &TransactionHeader {
+        &self.header
+    }
+
+    /// SUCCESS: the work finished. The lock-free settle.
+    ///
+    /// The committed column moves, the failure streak resets (a success
+    /// wipes the streak, whatever it was) and the slot is released --
+    /// or TRANSFERRED to a queued waiter, so a fresh arrival cannot
+    /// barge in front of the queue.
+    ///
+    /// No mutex, no allocation, no `FaultRecord`.
+    pub fn commit(mut self) {
+        self.state = TicketState::Committed;
+        let node = &self.node;
+        if self.passthrough {
+            return;
+        }
+        node.admission.tickets.committed();
+        let book = &node.admission;
+        let waker = if self.is_probe || book.failure_window() > 0 {
+            // A probe closes the breaker, and an armed window has to
+            // CLOSE a batch: both are locked paths.
+            let mut inner = lock_ledger(node);
+            book.reset_streak();
+            note_outcome(&mut inner, false);
+            if self.is_probe {
+                book.set_breaker(BreakerState::Closed);
+                inner.half_open_probe = false;
+            }
+            let transferred = release_slot_inner(&mut inner, self.lane);
+            let waker = hand_off_slot(&mut inner, transferred);
+            // The node lock is released BEFORE the wake (PHASE B).
+            drop(inner);
+            waker
+        } else {
+            // F42: the streak reset goes FIRST -- the success that freed
+            // the slot happened BEFORE any failure that slips into it.
+            book.reset_streak();
+            let transferred = book.release_or_transfer(self.lane);
+            if book.in_flight() == 0 {
+                // The node drained: the preempt request must not outlive
+                // the occupancy it was raised for.
+                book.set_preempt_requested(false);
+            }
+            if transferred {
+                // The slot is already counted for the waiter: hand it over.
+                let mut inner = lock_ledger(node);
+                let waker = hand_off_slot(&mut inner, true);
+                drop(inner);
+                waker
+            } else {
+                None
+            }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// The BACKEND failed: the normal fault path.
+    ///
+    /// The kind is the caller's NAME for the failure: the crate never
+    /// invents a category it cannot book, so until a dedicated kind
+    /// exists for it the application picks the closest existing one (a
+    /// timeout is a [`FaultKind::Timeout`], a dead backend connection
+    /// is a [`FaultKind::ChannelDisconnected`]).
+    ///
+    /// The fault is booked like any other: the mutex, a
+    /// [`FaultRecord`], the failure streak (so the breaker can open),
+    /// the policy table. The slot is released exactly once.
+    pub fn fail(mut self, kind: FaultKind) {
+        self.state = TicketState::Failed;
+        let node = &self.node;
+        if self.passthrough {
+            return;
+        }
+        node.admission.tickets.failed();
+        let record = self.fault_record(kind);
+        let mut inner = lock_ledger(node);
+        if matches!(kind, FaultKind::ImplicitDrop) {
+            inner.stats.implicit_drops = inner.stats.implicit_drops.saturating_add(1);
+        }
+        note_outcome(&mut inner, true);
+        streak_trip_locked(&mut inner);
+        if self.is_probe {
+            // The probe failed: downstream is still degraded -> back to Open.
+            inner.admission.set_breaker(BreakerState::Open);
+            inner.half_open_probe = false;
+        }
+        let mut outcome = SnubberNode::record_locked(&mut inner, kind, 0);
+        let transferred = release_slot_inner(&mut inner, self.lane);
+        let waker = hand_off_slot(&mut inner, transferred);
+        // The node lock is released BEFORE the wake (PHASE B).
+        drop(inner);
+        publish_fault_arc(node, &mut outcome, &record);
+        SnubberNode::emit(outcome, record);
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// The CLIENT left: a benign exit.
+    ///
+    /// A known 4xx, a cancelled request, a client that hung up BEFORE
+    /// the handler could say anything. It is NOT a failure of the
+    /// service: one lock-free counter, no streak, no `FaultRecord`, no
+    /// mutex.
+    ///
+    /// This is the explicit twin of the bare Drop on a
+    /// [`BenignExits::ClientSide`] node -- the caller knows the exit
+    /// was client-side, so it says so instead of letting the Drop guess.
+    pub fn cancel(mut self) {
+        self.settle_benign();
+    }
+
+    /// Build the fault record for this exit (PHASE B: no lock held).
+    fn fault_record(&self, kind: FaultKind) -> FaultRecord {
+        FaultRecord {
+            kind,
+            node: self.node.name.clone(),
+            file: self.file,
+            line: self.line,
+            header: self.header,
+            detail: None,
+            stage: 0,
+            stage_label: None,
+            queue_wait_ms: 0,
+            elapsed_ms: 0,
+            retry_count: 0,
+            context: 0,
+        }
+    }
+
+    /// The benign settle: ONE lock-free counter and the slot release.
+    ///
+    /// No mutex, no allocation, no `FaultRecord`, no lease event, no
+    /// streak: the exit is counted, nothing else happens.
+    fn settle_benign(&mut self) {
+        self.state = TicketState::Cancelled;
+        let node = &self.node;
+        if self.passthrough {
+            return;
+        }
+        node.admission.tickets.benign();
+        let book = &node.admission;
+        let transferred = book.release_or_transfer(self.lane);
+        if book.in_flight() == 0 {
+            book.set_preempt_requested(false);
+        }
+        if transferred {
+            // The slot is already counted for the waiter: hand it over.
+            let mut inner = lock_ledger(node);
+            let waker = hand_off_slot(&mut inner, true);
+            drop(inner);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    /// The FAIL-CLOSED settle: a bare Drop on a strict node.
+    ///
+    /// The exit nobody declared is a BUG, and it is booked exactly like
+    /// a forgotten guard: a `FaultRecord`, the failure streak, the
+    /// policy table. The slot is released exactly once.
+    fn settle_fail_closed(&mut self) {
+        self.state = TicketState::Failed;
+        let node = &self.node;
+        if self.passthrough {
+            return;
+        }
+        node.admission.tickets.failed();
+        let record = self.fault_record(FaultKind::ImplicitDrop);
+        let mut inner = lock_ledger(node);
+        inner.stats.implicit_drops = inner.stats.implicit_drops.saturating_add(1);
+        note_outcome(&mut inner, true);
+        streak_trip_locked(&mut inner);
+        if self.is_probe {
+            inner.admission.set_breaker(BreakerState::Open);
+            inner.half_open_probe = false;
+        }
+        let mut outcome = SnubberNode::record_locked(&mut inner, FaultKind::ImplicitDrop, 0);
+        let transferred = release_slot_inner(&mut inner, self.lane);
+        let waker = hand_off_slot(&mut inner, transferred);
+        // The node lock is released BEFORE the wake (PHASE B).
+        drop(inner);
+        publish_fault_arc(node, &mut outcome, &record);
+        SnubberNode::emit(outcome, record);
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl core::fmt::Debug for SlotPermit {
+    /// A summary, never the ledger: the ticket is a SLOT, and the node's
+    /// books are read through the node methods.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotPermit")
+            .field("header", &self.header)
+            .field("lane", &self.lane)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl Drop for SlotPermit {
+    /// Nobody declared the exit: the node's POLICY decides what it means.
+    ///
+    /// Fail-closed by default (the exit is a bug, booked as an
+    /// `ImplicitDrop`); on a `BenignExits::ClientSide` node it is a
+    /// client-side exit (one lock-free counter, no mutex).
+    fn drop(&mut self) {
+        if self.state != TicketState::Armed {
+            return;
+        }
+        let policy = self.node.benign_exits;
+        match policy {
+            BenignExits::ClientSide => self.settle_benign(),
+            BenignExits::Strict => self.settle_fail_closed(),
+        }
+    }
+}
+
 /// The admission slot, DETACHED from its guard.
 ///
 /// A guard owns its slot until it settles -- but a settlement is not the
@@ -7878,8 +8599,8 @@ pub enum TimeoutCheck {
 /// The slot therefore lives exactly as long as the compensation needs it,
 /// and never longer: it cannot leak, and it cannot be released early by
 /// accident.
-#[must_use = "a SlotPermit holds a bulkhead slot -- keep it until the compensation is done"]
-pub struct SlotPermit {
+#[must_use = "a LeasePermit holds a bulkhead slot -- keep it until the compensation is done"]
+pub struct LeasePermit {
     node: Arc<NodeLedger>,
     lane: usize,
     /// The reaper ACKNOWLEDGED the compensation.
@@ -7894,7 +8615,7 @@ pub struct SlotPermit {
     compensated: bool,
 }
 
-impl SlotPermit {
+impl LeasePermit {
     /// The priority lane this slot was counted in.
     #[must_use]
     pub fn lane(&self) -> usize {
@@ -7910,17 +8631,17 @@ impl SlotPermit {
     }
 }
 
-impl core::fmt::Debug for SlotPermit {
+impl core::fmt::Debug for LeasePermit {
     /// A summary, never the ledger: the permit is a SLOT, and the node's
     /// books are read through `stats()`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SlotPermit")
+        f.debug_struct("LeasePermit")
             .field("lane", &self.lane)
             .finish()
     }
 }
 
-impl Drop for SlotPermit {
+impl Drop for LeasePermit {
     fn drop(&mut self) {
         let node = Arc::clone(&self.node);
         let lane = self.lane;
@@ -8621,7 +9342,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // The watchdog is the one death the guard can NAME: the reaper
         // gets the timeout kind, not a guess -- and the slot it holds
         // stays held until the compensation is done.
-        let permit = Some(SlotPermit {
+        let permit = Some(LeasePermit {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
@@ -8709,7 +9430,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // `explicit_aborts`), but the transaction still needs
         // compensating: the reaper MUST hear about it — and the slot it
         // holds stays held until the compensation is done.
-        let permit = Some(SlotPermit {
+        let permit = Some(LeasePermit {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
@@ -8942,7 +9663,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
         // are consistent, and only then does the business side get told
         // to compensate. The slot rides the delivery: it comes home when
         // the compensation is done, not when the guard died.
-        let permit = Some(SlotPermit {
+        let permit = Some(LeasePermit {
             node: Arc::clone(&self.node),
             lane,
             compensated: false,
@@ -8969,7 +9690,7 @@ impl<F: FnOnce()> TrackedGuard<F> {
     fn emit_lease(
         &self,
         kind: Option<FaultKind>,
-        permit: Option<SlotPermit>,
+        permit: Option<LeasePermit>,
         compensation_interrupted: bool,
     ) {
         let Some(sink) = self.node.lease_sink.as_ref() else {

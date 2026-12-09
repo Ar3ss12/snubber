@@ -871,6 +871,82 @@ that mutex is one per node. The ceiling you configure is therefore a
 ceiling PER NODE: make the node small enough to be a shard.
 
 
+### The slot ticket: one request, one slot, four exits
+
+A guard is the RIGHT primitive for a transaction you own: it carries a
+rollback, checkpoints, stages, a profile. A traffic perimeter needs
+something else: the CLIENT is the one who leaves, and a client that hangs
+up is ordinary traffic, not a server fault.
+
+`SnubberNode::admit_slot()` hands out a **slot ticket** (`SlotPermit`):
+one bulkhead slot for the length of one request, four ways to end.
+
+```rust
+use snubber::{BenignExits, FaultKind, SnubberNode};
+
+let node = SnubberNode::builder("http")
+    .max_in_flight(256)
+    // The client leaving is NOT a fault on this node.
+    .benign_exits(BenignExits::ClientSide)
+    .build();
+
+// One compare-exchange claims the slot: no mutex, no allocation.
+let ticket = node.admit_slot().expect("admitted");
+
+// ... serve the request ...
+
+ticket.commit(); // the work succeeded
+```
+
+**The four exits.**
+
+| exit | meaning | books | takes the mutex |
+|---|---|---|---|
+| `commit()` | the work succeeded | the committed column, the streak reset | no |
+| `fail(kind)` | the BACKEND failed | a `FaultRecord`, the streak, the policy table | yes |
+| `cancel()` | the CLIENT left | the benign column | no |
+| a bare `Drop` | nobody declared the exit | the node's POLICY decides | it depends |
+
+**The bare Drop is the exit where NO code runs** (the future was
+cancelled, the request was dropped mid-flight). A bare Drop cannot call a
+method, so its MEANING has to live on the node: `benign_exits(...)`.
+
+- The DEFAULT is fail-closed: an uncommitted ticket exit is a bug, booked
+  exactly like a forgotten guard (`FaultKind::ImplicitDrop`), and it feeds
+  the failure streak. Three consecutive uncommitted exits trip the
+  breaker -- the same law that governs the guard.
+- `BenignExits::ClientSide` says the opposite: on this node an
+  uncommitted ticket exit is the CLIENT leaving. It is COUNTED in its own
+  lock-free column, and it never touches the streak, never writes a
+  `FaultRecord`, never takes the mutex.
+
+The crate does not get more forgiving: it gets a DECLARED exit class.
+`permit.cancel()` covers the case where the code DOES run and knows the
+exit was client-side; the node's policy covers the case where it does not.
+
+**The ticket keeps its own ledger.** `slot_started()`,
+`slot_committed()`, `slot_failed()`, `slot_benign_releases()` and
+`slot_live()` are the ticket's four columns. They are NOT the guard's
+columns: the cold frame derives its depth from the guard's books, and a
+ticket's traffic must never grow that depth. The OCCUPANCY stays SHARED
+(one admission book, two primitives), so `in_flight()` stays exact for
+both and the bulkhead cannot lie.
+
+**`fail(kind)` names an EXISTING kind.** The crate never invents a
+category it cannot book: the application picks the closest existing kind
+for its failure (`Timeout`, `ChannelDisconnected`), and the crate books
+it. The kind is the caller's NAME for the failure.
+
+**The async entry.** `AsyncGate::admit_slot_async()` is the same contract
+in an async handler. It refuses fast: a full bulkhead is an error, not a
+queue wait.
+
+**A cancel storm is a verdict, not a fault.** `AnomalyKind::CancelStorm`
+fires when the benign share of the settled ticket exits crosses the flood
+threshold, and the node-level triage card prints the ratio ("70 % of the
+clients left before the answer"). The verdict is NODE-level: the cold
+frame is a fixed wire contract and cannot carry the ticket's ledger.
+
 ---
 
 ## Layer 3: Runtime-Agnostic Async (Tokio, Axum, gRPC)
@@ -3215,6 +3291,7 @@ never disagree with the chapter map above.
 | `StateDigest` + `take_state()` | 4 / core | 64 B, copy | Hot handoff: memory survives death |
 | `NoOrphanGuard` / `OrphanGuard` | 4 / std | trait only | Parent death = child processes reaped (app impl) |
 | `node.enter_auto` | 2 / std | atomic sequence ticket minting | Monotonic auto sequence ticket minting |
+| `node.admit_slot()` + `SlotPermit` | 2 / std | one compare-exchange: no mutex, no allocation | The HTTP perimeter: one slot per request, four exits (`commit` / `fail` / `cancel` / the declared bare Drop) |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | 2 / std | 1 `Box` at arm + 1 clock read/stage | Stage wall/CPU breakdown (opt-in; default path untouched) |
 | `enter_async_auto_profiled` | 3 / std | 1 `Box` + 2 clock reads | Profiled async admission; arms on the admitting poll |
 | `guard.profile_snapshot()` | 2 / std | 1 wall + 1 CPU read | Mid-flight profile without settling |

@@ -652,6 +652,15 @@ pub enum AnomalyKind {
     /// Node-level only: the snapshot is a fixed wire frame and cannot
     /// carry this column.
     UnfinishedTeardown,
+    /// A CANCEL STORM: most of the perimeter's tickets ended as a
+    /// client-side exit (the client left before the answer). The benign
+    /// share of the SETTLED ticket exits crossed the flood threshold.
+    /// `count` = benign exits, `pct` = their share.
+    ///
+    /// Node-level only: the ticket's ledger is not in the frozen wire
+    /// frame (v8 is closed), so the cold scan stays blind to it -- the
+    /// same gap as Invariant 39, one generation earlier.
+    CancelStorm,
 }
 
 impl AnomalyKind {
@@ -669,6 +678,7 @@ impl AnomalyKind {
             Self::QueueSaturation => "queue_saturation",
             Self::Uncompensated => "uncompensated_delivery",
             Self::UnfinishedTeardown => "unfinished_teardown",
+            Self::CancelStorm => "cancel_storm",
         }
     }
 }
@@ -907,6 +917,24 @@ pub fn scan_anomalies_for_node<F: FnMut(Anomaly)>(
             pct: 100,
             count: unfinished,
         });
+    }
+    // A CANCEL STORM: the clients left before the answer. The benign
+    // share of the SETTLED ticket exits crossed the flood threshold --
+    // the perimeter is shedding most of its traffic. It is NOT a fault
+    // (a benign exit never feeds the streak), but it is an operational
+    // verdict: the service answers nobody.
+    let benign = node.slot_benign_releases();
+    let settled = node.slot_started().saturating_sub(node.slot_live());
+    if settled >= policy.min_sample.max(1) {
+        let pct = ((benign as u128 * 100) / (settled as u128)).min(100) as u8;
+        if pct > policy.flood_pct {
+            sink(Anomaly {
+                kind: AnomalyKind::CancelStorm,
+                node: *label,
+                pct,
+                count: benign,
+            });
+        }
     }
 }
 
@@ -1227,7 +1255,7 @@ fn pressure_name(code: u8) -> &'static str {
 /// stack buffer or a log sink on a cold path. Percentages use `u128`
 /// and a `total == 0` guard.
 pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1) -> fmt::Result {
-    write_triage_core(w, node, snap, None)
+    write_triage_core(w, node, snap, None, None)
 }
 
 /// The node's LIVE columns: the counters the fixed wire frame cannot
@@ -1262,7 +1290,37 @@ pub fn write_triage_node(w: &mut impl fmt::Write, node: &SnubberNode) -> fmt::Re
         pending_teardowns: node.pending_teardowns(),
         resource_handovers_lost: node.resource_handovers_lost(),
     };
-    write_triage_core(w, &node.name().label(), &node.snapshot_v1(), Some(&live))
+    // The ticket's own ledger: node-level, never in the frozen frame.
+    let tickets = TicketColumns {
+        started: node.slot_started(),
+        committed: node.slot_committed(),
+        failed: node.slot_failed(),
+        benign: node.slot_benign_releases(),
+    };
+    write_triage_core(
+        w,
+        &node.name().label(),
+        &node.snapshot_v1(),
+        Some(&live),
+        Some(&tickets),
+    )
+}
+
+/// The TICKET's live columns (node-level, never in the wire frame).
+///
+/// The ticket keeps its own four-column ledger, so the card needs its
+/// own block: the benign share is the number an operator asks for
+/// ("70 % of the clients left before the answer").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TicketColumns {
+    /// Tickets admitted.
+    started: u64,
+    /// Tickets that finished successfully.
+    committed: u64,
+    /// Tickets whose exit was booked as a fault.
+    failed: u64,
+    /// Tickets that exited as a client-side exit.
+    benign: u64,
 }
 
 /// The card renderer: the snapshot verdict plus the optional live block.
@@ -1271,6 +1329,7 @@ fn write_triage_core(
     node: &NodeLabel,
     snap: &SnapshotV1,
     live: Option<&LiveColumns>,
+    tickets: Option<&TicketColumns>,
 ) -> fmt::Result {
     let total = snap.admission_total();
     let commit_pct = if total == 0 {
@@ -1364,6 +1423,28 @@ fn write_triage_core(
             writeln!(
                 w,
                 "  live     unavailable (snapshot-only card -- use write_triage_node)"
+            )?;
+        }
+    }
+    match tickets {
+        Some(t) => {
+            let pct = if t.started == 0 {
+                0
+            } else {
+                ((t.benign as u128 * 100) / (t.started as u128)).min(100) as u8
+            };
+            writeln!(
+                w,
+                "  tickets  started={} committed={} failed={} benign={} ({}% left before the answer)",
+                t.started, t.committed, t.failed, t.benign, pct
+            )?;
+        }
+        None => {
+            // The ticket ledger is node-level: a snapshot-only card never
+            // looked at it, and it says so instead of omitting the line.
+            writeln!(
+                w,
+                "  tickets  unavailable (snapshot-only card -- use write_triage_node)"
             )?;
         }
     }

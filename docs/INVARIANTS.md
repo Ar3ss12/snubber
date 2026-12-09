@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following forty-two invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox):
+The state machine of `snubber` guarantees that the following forty-three invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1537,6 +1537,50 @@ Two corollaries:
   Miri never does, so a cloned std `Arc` waker compares unequal under Miri
   only. Gate such asserts with `cfg(not(miri))` and say why.
 
+### Invariant 43: an undeclared exit is a FAULT until the perimeter declares it
+
+A guard has ONE exit law: it either commits or it rolls back, and an
+uncommitted guard is a bug. A traffic perimeter has a second kind of
+death -- the CLIENT leaving -- and on that perimeter a disconnect is
+ordinary traffic, not a server fault. The crate does not get more
+forgiving: it gets a DECLARED exit class.
+
+- The ticket (`SlotPermit`) has FOUR exits: `commit()` (the work
+  succeeded), `fail(kind)` (the BACKEND failed -- the normal fault
+  path), `cancel()` (the CLIENT left -- benign) and the bare Drop (the
+  exit where NO code runs).
+- The DEFAULT is fail-closed: a bare ticket Drop is booked exactly like
+  a forgotten guard (`FaultKind::ImplicitDrop`), it feeds the failure
+  streak, and the policy table decides what the trip does. A guard's law
+  and a ticket's law are the SAME law until the node says otherwise.
+- The node says otherwise with `benign_exits(BenignExits::ClientSide)`:
+  on such a node a bare ticket Drop is a client-side exit -- COUNTED in
+  its own lock-free column, and it never touches the streak, never
+  writes a `FaultRecord`, never takes the mutex. Three consecutive
+  client disconnects can no longer take the node down.
+- The policy lives on the NODE because a bare Drop cannot call a method,
+  and in the disconnect case no code runs at all. `permit.cancel()`
+  covers the case where the code DOES run and knows the exit was
+  client-side.
+- The ticket keeps its OWN four-column ledger (`slot_started()` /
+  `slot_committed()` / `slot_failed()` / `slot_benign_releases()`),
+  because the cold frame derives its depth from the GUARD's books: a
+  ticket's traffic must never grow that depth. The OCCUPANCY stays
+  shared -- one admission book, two primitives -- so `in_flight()` stays
+  exact for both and the bulkhead cannot lie.
+- A benign exit is not a failure, so it never feeds the streak: the
+  breaker's law is unchanged, and only the DECLARED class is exempt.
+- A cancel storm is a VERDICT, not a fault: `AnomalyKind::CancelStorm`
+  fires when the benign share of the settled ticket exits crosses the
+  flood threshold. It is node-level -- the cold frame is a fixed wire
+  contract and cannot carry the ticket's ledger.
+
+Verification: `tests/misuse_slot_ticket.rs` (the happy path, the
+refusals, the fail-closed default, the declared benign class, the
+forgotten ticket, the underscore permit, the ticket that outlives the
+node handle, the mixed-script equation, the guard's untouched books) and
+`tests/conservation_model.rs` (the ticket's own equation).
+
 ### Test synchronization convention: handshake, not sleep margins
 
 A test that needs another thread to free a resource must synchronize on an
@@ -1565,7 +1609,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the forty-one invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the forty-three invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

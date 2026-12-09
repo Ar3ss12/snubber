@@ -12,7 +12,7 @@
 //! (the numbers land in `scripts/bench_compare/target/criterion`).
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use snubber::{gateway, SnubberNode};
+use snubber::{gateway, BenignExits, SnubberNode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -53,6 +53,33 @@ fn bench_admission(c: &mut Criterion) {
             seq = seq.wrapping_add(1);
             let guard = node.enter(black_box(seq), black_box(1), || {}).expect("admitted");
             black_box(guard.commit());
+        });
+    });
+
+    // The TICKET: the HTTP perimeter's primitive. One compare-exchange
+    // claims the slot, and the SUCCESS settle is lock-free -- no mutex,
+    // no allocation, no rollback body.
+    g.bench_function("snubber_slot_ticket_admit_commit", |b| {
+        let node = SnubberNode::builder("compare/slot_ticket")
+            .max_in_flight(65536)
+            .build();
+        b.iter(|| {
+            let ticket = node.admit_slot().expect("admitted");
+            black_box(ticket.commit());
+        });
+    });
+
+    // The same ticket, ended the way a CLIENT disconnect ends it: a
+    // DECLARED benign exit (no mutex, no record, no streak). The node
+    // carries the policy, because a bare Drop cannot call a method.
+    g.bench_function("snubber_slot_ticket_admit_benign_drop", |b| {
+        let node = SnubberNode::builder("compare/slot_ticket_benign")
+            .max_in_flight(65536)
+            .benign_exits(BenignExits::ClientSide)
+            .build();
+        b.iter(|| {
+            let ticket = node.admit_slot().expect("admitted");
+            drop(ticket);
         });
     });
 

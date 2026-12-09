@@ -15,7 +15,7 @@
 //! No `tokio` in `[dependencies]`, ever. Runtimes live in YOUR binary
 //! and in `examples/04_async_web_gateway.rs` (which is `no_run` without them).
 
-use crate::node::{EnterError, SnubberNode, TrackedGuard};
+use crate::node::{EnterError, SlotPermit, SnubberNode, TrackedGuard};
 use crate::policy::Backpressure;
 
 /// Async entry checkpoint: [`SnubberNode`] that refuses fast, never sleeps.
@@ -85,6 +85,21 @@ impl AsyncGate {
     /// Admit one request with automatically minted monotonic sequence coordinates.
     pub fn admit_auto<F: FnOnce()>(&self, rollback: F) -> Result<TrackedGuard<F>, EnterError> {
         self.node.enter_auto(rollback)
+    }
+
+    /// Admit ONE perimeter request as a slot ticket.
+    ///
+    /// The async twin of [`SnubberNode::admit_slot`]: the same four
+    /// exits (commit / fail / cancel / the declared bare Drop), the same
+    /// node policy, the same refusals.
+    ///
+    /// It REFUSES FAST and never parks: a full bulkhead is an
+    /// `Err(EnterError::BulkheadFull)`, not a queue wait. The parking
+    /// variant (the ticket as a queued waiter) is a separate step: the
+    /// queue's hand-off is guard-shaped, and a ticket carries no
+    /// rollback.
+    pub async fn admit_slot_async(&self) -> Result<SlotPermit, EnterError> {
+        self.node.admit_slot()
     }
 
     /// Admit with input invariant validation first (invalid parameters rejected before admission)

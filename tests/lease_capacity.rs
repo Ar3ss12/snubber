@@ -19,7 +19,7 @@
 //! node's handle.
 //!
 //! The structural fact behind the law: every queued delivery RIDES a
-//! `SlotPermit`, so the pending notices never outnumber the occupied
+//! `LeasePermit`, so the pending notices never outnumber the occupied
 //! slots -- `pending <= in_flight <= required`. A mailbox sized to the
 //! requirement cannot overflow, whatever the reaper does.
 
@@ -204,7 +204,7 @@ fn a_node_without_a_reaper_promises_nothing() {
 /// The boundary the guide promises: "a promise goes back when the node's
 /// LEDGER dies -- so a channel can be reused by the next node". The catch
 /// is the QUEUE: the node dies, its death notices sit in the mailbox untouched,
-/// and every notice carries a `SlotPermit` -- which holds the ledger, not
+/// and every notice carries a `LeasePermit` -- which holds the ledger, not
 /// just the atomic book. So the ledger is still alive, the promise is
 /// still held, and a second node on the same channel is refused: it would
 /// otherwise put eight more notices into a queue that already holds eight.

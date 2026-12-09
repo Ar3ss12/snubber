@@ -266,3 +266,50 @@ fn mixed_policy_columns_conserve_every_attempt() {
         st.reported.iter().sum::<u64>(),
     );
 }
+
+/// The TICKET's own equation, under a MIXED script.
+///
+/// The ticket keeps its OWN four-column ledger: the guard's books
+/// describe guard transactions, and the cold frame derives its depth
+/// from them -- a ticket's traffic must never grow that depth. The
+/// OCCUPANCY stays shared with the guard, so the two ledgers must never
+/// be confused for one.
+///
+/// A refusal is NOT an admission: it never moves `slot_started`.
+#[test]
+fn the_ticket_ledger_conserves_every_admission() {
+    let node = SnubberNode::builder("perimeter")
+        .max_in_flight(2)
+        .benign_exits(snubber::BenignExits::ClientSide)
+        .build();
+    // 1. committed
+    node.admit_slot().expect("admit").commit();
+    // 2. benign (the client left)
+    node.admit_slot().expect("admit").cancel();
+    // 3. a booked fault (the backend failed)
+    node.admit_slot().expect("admit").fail(FaultKind::Timeout);
+    // 4. two live tickets
+    let _live_a = node.admit_slot().expect("admit");
+    let _live_b = node.admit_slot().expect("admit");
+    // 5. a refusal: the bulkhead is full, and a refusal is NOT an admission
+    let err = node.admit_slot().expect_err("the bulkhead is full");
+    assert!(matches!(err, EnterError::BulkheadFull), "got {err:?}");
+
+    assert_eq!(node.slot_started(), 5, "the refusal is not an admission");
+    assert_eq!(node.slot_committed(), 1);
+    assert_eq!(node.slot_failed(), 1);
+    assert_eq!(node.slot_benign_releases(), 1);
+    assert_eq!(node.slot_live(), 2);
+    assert_eq!(
+        node.slot_started(),
+        node.slot_committed() + node.slot_failed() + node.slot_benign_releases() + node.slot_live(),
+        "the ticket's equation"
+    );
+    // The guard's books are untouched: the ticket's traffic never grows
+    // the cold frame's derived depth.
+    let stats = node.stats();
+    assert_eq!(stats.total_started, 0, "the guard's admission column");
+    assert_eq!(stats.committed, 0, "the guard's committed column");
+    assert_eq!(stats.depth_at(2), 0, "the cold frame's derived depth");
+    assert_eq!(node.in_flight(), 2, "the occupancy is shared and exact");
+}

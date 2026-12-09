@@ -15,6 +15,50 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE SLOT TICKET: a bulkhead slot for the HTTP perimeter, with a
+  DECLARED exit class.** The perimeter's mine was MEASURED, not assumed:
+  with the default `trip_after_failures = 3`, three CONSECUTIVE
+  uncommitted drops (a client that hung up) opened the breaker for the
+  whole node, and the async shape behaved identically -- on a traffic
+  perimeter a client disconnect is ORDINARY traffic, not a server fault.
+  The crate does not get more forgiving: it gets a DECLARED exit class.
+  - `SnubberNode::admit_slot()` returns the new public `SlotPermit`:
+    ONE compare-exchange claims the slot -- no mutex, no allocation.
+    The refusals (`BulkheadFull`, `BreakerOpen`, `RateLimited`,
+    `MemoryPressure`) are the guard's, each booked exactly once.
+  - FOUR exits: `commit()` (the lock-free settle: the committed column
+    moves, the failure streak resets, the slot is released or handed to
+    a queued waiter), `fail(kind)` (the BACKEND failed -- the normal
+    fault path: the mutex, a `FaultRecord`, the streak, the policy
+    table), `cancel()` (the CLIENT left -- one lock-free counter, no
+    streak, no record, no mutex) and the bare Drop (the exit where NO
+    code runs).
+  - The bare Drop follows the NODE's policy
+    (`SnubberNodeBuilder::benign_exits(BenignExits::ClientSide)`): the
+    default stays fail-closed (an uncommitted exit is a bug, booked
+    exactly like a forgotten guard), and a perimeter that DECLARES the
+    benign class gets a counted, streak-free client-side exit.
+  - The ticket keeps its OWN four-column ledger (`slot_started()` /
+    `slot_committed()` / `slot_failed()` / `slot_benign_releases()`,
+    plus `slot_live()`): the guard's books describe guard transactions,
+    and the cold frame derives its depth from them -- a ticket's traffic
+    must never grow that depth. The OCCUPANCY stays shared (one
+    admission book, two primitives), so `in_flight()` stays exact for
+    both and the bulkhead cannot lie.
+  - `AnomalyKind::CancelStorm` fires when the benign share of the
+    settled ticket exits crosses the flood threshold ("70 % of the
+    clients left before the answer"), and the node-level triage card
+    prints the ratio. It is node-level: the v8 frame is frozen and
+    cannot carry the ticket's ledger.
+  - `AsyncGate::admit_slot_async()` is the async entry: the same
+    contract, refusing fast (a full bulkhead is an error, not a queue
+    wait -- the parking variant is a separate step).
+  - The misuse family ships with it: `tests/misuse_slot_ticket.rs` pins
+    the happy path, the refusals, the fail-closed default, the declared
+    benign class, the forgotten ticket, the `let _ = ...` permit, the
+    ticket that outlives the node handle, the mixed-script equation and
+    the guard's untouched books.
+
 - **A CONSTANT'S VALUE IS A WIRE, AND THE SURFACE GATE WAS BLIND TO IT.**
   The gate scans the crate's public items, but it records a constant's NAME
   and TYPE, never its VALUE -- so `SNAPSHOT_LEN: usize = 512` becoming `544`
@@ -363,6 +407,13 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Changed
 
+- **The lease permit is now `LeasePermit`; the name `SlotPermit` belongs
+  to the new ticket.** The two contracts are different -- the lease permit
+  carries a slot INTO a reaper delivery and books the delivery's outcome,
+  the ticket owns a slot for the length of one request -- and one name
+  cannot carry both. `LeaseDelivery::permit` changes its type
+  accordingly (a DECLARED break, see the api-breaks block below).
+
 - **`SnubberNodeBuilder::build()` now REFUSES a reaper mailbox that cannot
   hold every death notice the node can produce.** The panic names the
   numbers (`capacity 7, already promised 0, required 8`), so the fix is one
@@ -448,10 +499,23 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   hides the real change. `tests/doc_sync.rs::test_the_published_docs_carry_no_lone_carriage_return`
   reads the five published docs as BYTES and names every offending offset.
 
+### Breaking changes
+
+- The lease permit was RENAMED: `SlotPermit` is now `LeasePermit`, and
+  `LeaseDelivery::permit` is an `Option<LeasePermit>`. The migration is
+  mechanical (a rename at the use site). The name `SlotPermit` now belongs
+  to the NEW perimeter ticket -- a different contract with different exits.
+
+<!-- api-breaks
+SlotPermit
+LeasePermit
+LeaseDelivery::permit
+-->
+
 ### Test count
 
-The suite is now **884 passed / 0 failed / 7 ignored** (83 unit + 759
-integration in 100 files + 49 doc-tests).
+The suite is now **899 passed / 0 failed / 7 ignored** (83 unit + 774
+integration in 101 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

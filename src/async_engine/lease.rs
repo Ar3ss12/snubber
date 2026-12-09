@@ -133,7 +133,7 @@ pub struct LeaseDelivery {
     /// The death notice: the stage, the business key, the fault kind.
     pub event: LeaseEvent,
     /// The admission slot, held until this delivery is dropped.
-    pub permit: Option<crate::node::SlotPermit>,
+    pub permit: Option<crate::node::LeasePermit>,
 }
 
 impl LeaseDelivery {
