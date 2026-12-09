@@ -423,7 +423,7 @@ match node.enter_auto(|| release_locks()) {
 - `SnubberNode::embedded(name)` — tight and quiet, zero noise, for embedded/firmware.
 - `SnubberNode::server(name)` — wide bulkhead plus windowed-batch breaker for backend daemons.
 
-**The breaker has THREE trip triggers, and `0` means OFF only when EVERY one of them is off.** The STREAK (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch PERCENTAGE (`failure_rate(window, percent)`, off at `window == 0`) and the fault POLICY (`Panic -> TripBreaker`). The policy trip honors the OFF switch only when the streak AND the window are BOTH off — so `trip_after_failures(0)` alone with an armed window still isolates the node on the FIRST panic report. That is the "1 of 40000" trap: a node that asked for no isolation isolates itself, and every later request gets `BreakerOpen`. **Runnable:** `tests/misuse_breaker_off.rs` — both sides of the trap, measured.
+**The breaker has THREE trip triggers, and ONE switch turns all of them off.** The STREAK (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch PERCENTAGE (`failure_rate(window, percent)`, off at `window == 0`) and the fault POLICY (`Panic -> TripBreaker`) answer to DIFFERENT knobs: a `0` in one of them silences THAT trigger only. For a node that must NEVER isolate, the switch is `.breaker(BreakerPolicy::Off)` — the admission book refuses every opening transition, so the streak, the window and the policy table are physically unable to fire, in any combination of knobs. Faults are still booked and rolled back: *off* means no isolation, not no telemetry. **Runnable:** `tests/breaker_policy.rs` — the switch, and the same scenario without it.
 
 ### Selective Pass-Through (Canary Law, Tests-Only)
 

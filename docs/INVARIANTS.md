@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following forty-four invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket, the queued ticket's place):
+The state machine of `snubber` guarantees that the following forty-five invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–45 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket, the queued ticket's place, the breaker's own switch):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1611,6 +1611,33 @@ back, the baton that passes, the full queue, the disabled queue, the
 eviction, the expired lease and the ticket's own equation through the
 queue).
 
+### Invariant 45: the breaker's own switch is the only way to say OFF
+
+The breaker has THREE automatic trip triggers, and each one answers to its
+OWN knob: the consecutive-failure STREAK (`trip_after_failures(n)`, off at
+`n == 0`), the windowed-batch PERCENTAGE (`failure_rate(window, percent)`,
+off at `window == 0`) and the fault POLICY table (a `TripBreaker` action,
+e.g. `Panic -> TripBreaker`). A `0` in one knob silences THAT knob and
+nothing else, so a caller who needs "never isolate" needs ONE switch that
+no trigger can reach.
+
+- `BreakerPolicy::Off` is that switch, and it is enforced where the
+  breaker bits are WRITTEN: the admission book refuses every opening
+  transition, so the streak, the window and the policy table are
+  physically unable to fire, in any combination of knobs.
+- A refused trip books NOTHING: the trip counter does not move, so a node
+  that never trips never claims a trip.
+- "Off" silences the BREAKER, not the node: faults are still booked, the
+  rollback still runs, and the telemetry still counts. A node that cannot
+  isolate is not a node that cannot see.
+- The legacy combination (the streak off AND no window armed) still
+  silences the policy trip: the stress and server nodes rely on it.
+
+Verification: `tests/breaker_policy.rs` (the switch with every trigger
+armed, the same scenario without it, the switch is not a no-op, the
+rollback still runs, the legacy node, the windowed batch and the failed
+probe).
+
 ### Test synchronization convention: handshake, not sleep margins
 
 A test that needs another thread to free a resource must synchronize on an
@@ -1639,7 +1666,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the forty-four invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the forty-five invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

@@ -15,6 +15,37 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE BREAKER'S OWN SWITCH: `BreakerPolicy::Off`, the ONE way to say
+  "never isolate".** The breaker has THREE trip triggers, and each one
+  answers to its OWN knob: the consecutive-failure STREAK
+  (`trip_after_failures(n)`, off at `n == 0`), the windowed-batch
+  PERCENTAGE (`failure_rate(window, percent)`, off at `window == 0`) and
+  the fault POLICY table (a `TripBreaker` action, e.g.
+  `Panic -> TripBreaker`). A `0` in one knob silences THAT knob and
+  nothing else -- so a node built with `trip_after_failures(0)` and an
+  armed window still isolated itself on the FIRST panic report. That is
+  the "1 of 40000" trap, and it was held together by a bold paragraph
+  in the guide and a test that pinned the accident.
+  - `SnubberNodeBuilder::breaker(BreakerPolicy::Off)` is the explicit
+    switch, and it is enforced where the breaker bits are WRITTEN: the
+    admission book REFUSES every opening transition, so the streak, the
+    window and the policy table are physically unable to fire, in any
+    combination of knobs. No trigger is left to consult.
+  - A refused trip books NOTHING: the trip counter does not move, so a
+    node that never trips never claims a trip.
+  - "Off" silences the BREAKER, not the node: faults are still booked,
+    the rollback still runs, and the telemetry still counts. A node that
+    cannot isolate is not a node that cannot see.
+  - `BreakerPolicy::Automatic` is the default and keeps every armed
+    trigger exactly as it was. The legacy combination (the streak off
+    AND no window armed) still silences the policy trip -- the stress
+    and server nodes rely on it.
+  - The guide's bold warning is GONE: the contract lives in the type
+    now. `tests/misuse_breaker_off.rs` is replaced by
+    `tests/breaker_policy.rs` (7 tests), which pins the switch with
+    every trigger armed AND the same scenario without it -- so the
+    switch has teeth and cannot be silently ignored.
+
 - **THE SLOT TICKET: a bulkhead slot for the HTTP perimeter, with a
   DECLARED exit class.** The perimeter's mine was MEASURED, not assumed:
   with the default `trip_after_failures = 3`, three CONSECUTIVE
@@ -554,8 +585,8 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **908 passed / 0 failed / 7 ignored** (83 unit + 783
-integration in 102 files + 49 doc-tests).
+The suite is now **912 passed / 0 failed / 7 ignored** (83 unit + 786
+integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

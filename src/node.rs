@@ -129,6 +129,32 @@ pub enum BreakerState {
     HalfOpen,
 }
 
+/// May the breaker trip at all?
+///
+/// The breaker has THREE automatic trip triggers, and each one answers to
+/// its OWN knob: the consecutive-failure STREAK
+/// ([`SnubberNodeBuilder::trip_after_failures`]), the windowed-batch
+/// PERCENTAGE ([`SnubberNodeBuilder::failure_rate`) and the fault
+/// POLICY table (a `TripBreaker` action, e.g. `Panic -> TripBreaker`).
+/// A `0` in one knob silences THAT knob and nothing else.
+///
+/// `Off` is the ONE explicit switch: under it the breaker cannot open.
+/// The admission book REFUSES every opening transition, so the streak,
+/// the window and the policy table are physically unable to fire -- no
+/// trigger is left to consult, and no combination of knobs can reach the
+/// breaker. Faults are still booked and rolled back: "off" means no
+/// isolation, not no telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum BreakerPolicy {
+    /// The triggers fire as configured (the default): the streak, the
+    /// windowed batch and the fault policy table.
+    #[default]
+    Automatic,
+    /// The breaker NEVER opens: no streak, no window, no policy trip.
+    Off,
+}
+
 /// One flight-recorder slot: fault identity as codes only.
 ///
 /// `Copy`, no `String`, no `FaultDetail::Owned` — safe to push under the
@@ -544,6 +570,8 @@ pub struct SnubberNodeBuilder {
     overflow: OverflowPolicy,
     trip_after_failures: u32,
     failure_window: u32,
+    /// The breaker's own switch: may it trip at all?
+    breaker_policy: BreakerPolicy,
     failure_threshold_percent: u8,
     timeout_ms: u64,
     rollback_budget_ms: u64,
@@ -589,6 +617,7 @@ impl SnubberNodeBuilder {
             overflow: OverflowPolicy::RejectNew,
             trip_after_failures: 3,
             failure_window: 0,
+            breaker_policy: BreakerPolicy::Automatic,
             failure_threshold_percent: 50,
             timeout_ms: 0,
             rollback_budget_ms: 0,
@@ -762,15 +791,45 @@ impl SnubberNodeBuilder {
     }
 
     /// Consecutive implicit drops that trip the breaker OPEN.
-    /// `0` disables the breaker entirely (never trips — the guard is
-    /// `trips > 0 && ...`, NOT `>=`, so `0` can never fire, including
-    /// the `1 >= 0` trap; `u32::MAX` also works as "never", `0` is the
-    /// documented OFF switch).
+    /// `0` silences the STREAK (the guard is `trips > 0 && ...`, NOT
+    /// `>=`, so `0` can never fire, including the `1 >= 0` trap;
+    /// `u32::MAX` also works as "never").
+    ///
+    /// It silences THE STREAK and nothing else: the windowed-batch rate
+    /// ([`SnubberNodeBuilder::failure_rate`]) and the fault POLICY table
+    /// (a `TripBreaker` action) are separate triggers with their own
+    /// switches. For a node that must NEVER isolate, the switch is
+    /// [`SnubberNodeBuilder::breaker`] with [`BreakerPolicy::Off`]: under
+    /// it no trigger can fire at all.
     /// Kept for desktop nodes; cloud nodes prefer
     /// [`SnubberNodeBuilder::failure_rate`] (windowed-batch failure %).
     #[must_use]
     pub fn trip_after_failures(mut self, n: u32) -> Self {
         self.trip_after_failures = n;
+        self
+    }
+
+    /// The breaker's own switch: may it trip at all?
+    ///
+    /// `BreakerPolicy::Automatic` (the default) lets the three triggers
+    /// fire as configured: the consecutive-failure streak, the
+    /// windowed-batch percentage and the fault policy table.
+    ///
+    /// `BreakerPolicy::Off` is the ONE way to say "this node never
+    /// isolates": the admission book refuses every opening transition,
+    /// so the streak, the window and the policy table are physically
+    /// unable to fire. Faults are still booked and rolled back -- the
+    /// switch silences the BREAKER, not the telemetry.
+    ///
+    /// ```rust
+    /// use snubber::{BreakerPolicy, SnubberNode};
+    /// let node = SnubberNode::builder("health_probe")
+    ///     .breaker(BreakerPolicy::Off)
+    ///     .build();
+    /// ```
+    #[must_use]
+    pub fn breaker(mut self, policy: BreakerPolicy) -> Self {
+        self.breaker_policy = policy;
         self
     }
 
@@ -1242,7 +1301,7 @@ impl SnubberNodeBuilder {
         // The lock-free admission book: ONE book, three owners (the node
         // handle, the ledger, and the books inside it). It is the single
         // source of truth for the occupancy.
-        let admission = Arc::new(AdmissionBook::new(self.failure_window));
+        let admission = Arc::new(AdmissionBook::new(self.failure_window, self.breaker_policy));
         SnubberNode {
             admission: Arc::clone(&admission),
             // Passthrough law sealed OUTSIDE the mutex: transit never locks.
@@ -1550,6 +1609,11 @@ struct AdmissionBook {
     /// window is DISARMED, and the success settle stays lock-free: an
     /// armed window has to CLOSE a batch under the mutex.
     failure_window: u32,
+    /// The breaker's own switch (immutable). `BreakerPolicy::Off` makes
+    /// the book REFUSE every opening transition: the switch is enforced
+    /// HERE, at the one place the breaker bits are written, so no trigger
+    /// can reach the breaker without passing this check.
+    breaker_policy: BreakerPolicy,
 }
 
 /// Compare-exchange loop over one counter cell.
@@ -1570,7 +1634,7 @@ fn update_cell(cell: &AtomicU32, f: impl Fn(u32) -> Option<u32>) {
 
 impl AdmissionBook {
     /// A fresh book: no slots, no guards, breaker Closed.
-    fn new(failure_window: u32) -> Self {
+    fn new(failure_window: u32, breaker_policy: BreakerPolicy) -> Self {
         Self {
             word: AtomicU64::new(breaker_code(BreakerState::Closed) as u64),
             tickets: SlotBook::default(),
@@ -1580,6 +1644,7 @@ impl AdmissionBook {
             streak: AtomicU32::new(0),
             preempt_requested: AtomicBool::new(false),
             failure_window,
+            breaker_policy,
         }
     }
 
@@ -1715,7 +1780,15 @@ impl AdmissionBook {
     /// The compare-exchange retries while the fast path claims slots: the
     /// count bits are re-read on every attempt, so a transition never
     /// erases an admission and never resurrects a released one.
-    fn set_breaker(&self, state: BreakerState) {
+    ///
+    /// `BreakerPolicy::Off` REFUSES every opening transition: the word
+    /// stays Closed and the caller learns the refusal (`false`), so a
+    /// trigger cannot book a trip it did not make. Closing is always
+    /// allowed -- a breaker that cannot open has nothing to close.
+    fn set_breaker(&self, state: BreakerState) -> bool {
+        if self.breaker_policy == BreakerPolicy::Off && state != BreakerState::Closed {
+            return false;
+        }
         let code = breaker_code(state) as u64;
         self.update_word(|w| {
             // REPLACE the breaker bits, KEEP the slot count. An OR would
@@ -1729,6 +1802,7 @@ impl AdmissionBook {
                 Some(next)
             }
         });
+        true
     }
 
     /// Compare-exchange loop over the packed word.
@@ -7789,8 +7863,8 @@ impl SnubberNode {
                     let window_off = inner.failure_window == 0;
                     if inner.admission.breaker() != BreakerState::HalfOpen
                         && !(streak_off && window_off)
+                        && inner.admission.set_breaker(BreakerState::Open)
                     {
-                        inner.admission.set_breaker(BreakerState::Open);
                         inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
                     }
                     None
@@ -8445,9 +8519,10 @@ fn streak_trip_locked(inner: &mut NodeInner) {
     }
     match inner.admission.breaker() {
         BreakerState::Closed => {
-            inner.admission.set_breaker(BreakerState::HalfOpen);
-            inner.half_open_probe = false;
-            inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
+            if inner.admission.set_breaker(BreakerState::HalfOpen) {
+                inner.half_open_probe = false;
+                inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
+            }
         }
         BreakerState::Open => {
             inner.admission.set_breaker(BreakerState::HalfOpen);
@@ -9099,8 +9174,8 @@ fn note_outcome(inner: &mut NodeInner, failed: bool) {
             let pct = inner.window_failures.saturating_mul(100) / inner.window_outcomes.max(1);
             if pct >= inner.failure_threshold_percent as u64
                 && inner.admission.breaker() == BreakerState::Closed
+                && inner.admission.set_breaker(BreakerState::HalfOpen)
             {
-                inner.admission.set_breaker(BreakerState::HalfOpen);
                 inner.half_open_probe = false;
                 inner.stats.breaker_trips = inner.stats.breaker_trips.saturating_add(1);
             }

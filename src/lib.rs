@@ -238,11 +238,11 @@ pub use erased::{ClosurePolicy, ErasedGuard, HoldingSlot, ProbeSlot, SlotKind};
 
 #[cfg(feature = "std")]
 pub use node::{
-    std_mono_ns, BenignExits, BreakerState, EnterError, ExecutionProfile, FaultHook, FaultRecord,
-    FlightSlot, GuardSnapshot, LeasePermit, LegalMove, NanoClock, OverflowPolicy, RollbackBody,
-    RollbackPhase, RollbackReentrancy, ScopeToken, SlotPermit, SnubberError, SnubberNode,
-    SnubberNodeBuilder, SnubberStats, SpawnedGuard, StageKind, StageSpan, StaticNode, SystemClock,
-    TelemetrySink, TimeoutCheck, TrackedGuard, DEFAULT_POLICIES, PROFILE_HAS_CPU,
+    std_mono_ns, BenignExits, BreakerPolicy, BreakerState, EnterError, ExecutionProfile, FaultHook,
+    FaultRecord, FlightSlot, GuardSnapshot, LeasePermit, LegalMove, NanoClock, OverflowPolicy,
+    RollbackBody, RollbackPhase, RollbackReentrancy, ScopeToken, SlotPermit, SnubberError,
+    SnubberNode, SnubberNodeBuilder, SnubberStats, SpawnedGuard, StageKind, StageSpan, StaticNode,
+    SystemClock, TelemetrySink, TimeoutCheck, TrackedGuard, DEFAULT_POLICIES, PROFILE_HAS_CPU,
     PROFILE_SATURATED, PROFILE_STAGES, PROFILE_STAGE_OVERFLOW, ROLLBACK_BODY_SLOTS_MAX,
 };
 
