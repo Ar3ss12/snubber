@@ -89,6 +89,79 @@ fn track_guard_stays_within_the_size_ceiling() {
     );
 }
 
+/// The guide publishes the guard's size in TWO places (the sampler
+/// section and the API quick-reference table). The number they publish
+/// must be the MEASURED one -- the guide is the contract, and a doc
+/// that says 320 B while the code says 336 B is a hole a reader
+/// measures a stack frame against. The ceiling above is a BUDGET; this
+/// is the TRUTH, and the two must agree.
+#[test]
+fn the_documented_guard_size_matches_the_measured_size() {
+    let measured = size_of::<TrackedGuard<fn()>>();
+    let guide =
+        std::fs::read_to_string("docs/USER_GUIDE.md").expect("failed to read docs/USER_GUIDE.md");
+
+    // The sampler section names the size next to the type.
+    let stated = format!("`TrackedGuard<fn()>` stays {measured} B");
+    assert!(
+        guide.contains(&stated),
+        "docs/USER_GUIDE.md must state the MEASURED guard size ({measured} B) \
+         next to `TrackedGuard<fn()>` -- a doc that quotes a stale size is a \
+         hole a reader sizes a stack frame against"
+    );
+
+    // The quick-reference table must not carry a STALE pair either: the
+    // 0.7.0 baseline (304 -> 320 B) is history, not the current size.
+    for stale in ["304 \u{2192} 320", "304 -> 320"] {
+        assert!(
+            !guide.contains(stale),
+            "docs/USER_GUIDE.md still quotes the STALE guard size pair \
+         `{stale}` -- the measured size is {measured} B"
+        );
+    }
+}
+
+/// A guard held across an `.await` RIDES the future: the task's state
+/// machine carries the guard's bytes. The guide states that footprint,
+/// so the claim is pinned here -- and it is pinned as a RELATION, not a
+/// number: the byte count of a future is the COMPILER's business (it
+/// changes between rustc versions), but "the future that holds the
+/// guard is not smaller than the guard" is ours, and it is the law the
+/// doc rests on.
+#[test]
+fn a_guard_held_across_an_await_rides_in_the_future() {
+    use std::mem::size_of_val;
+
+    let guard_size = size_of::<TrackedGuard<fn()>>();
+    let node = SnubberNode::builder("sampler/await-footprint").build();
+
+    // A future that holds the guard across an await point.
+    let held = async {
+        let guard = node.enter(1, 1, || {}).expect("admit");
+        let value = async { 1u8 }.await;
+        guard.commit();
+        value
+    };
+    let held_size = size_of_val(&held);
+    assert!(
+        held_size >= guard_size,
+        "a future holding the guard across an await is SMALLER than the guard \
+         ({held_size} B < {guard_size} B) -- the guard does not ride the future, \
+         so the published footprint is wrong"
+    );
+    println!("future holding the guard across an await = {held_size} bytes");
+
+    // The plain future (no guard) is the control: the difference IS the
+    // guard's footprint.
+    let plain = async { 1u8 };
+    let plain_size = size_of_val(&plain);
+    assert!(
+        held_size > plain_size,
+        "holding the guard across an await cost NOTHING ({held_size} B == \
+         {plain_size} B) -- the footprint claim has no teeth"
+    );
+}
+
 /// `TrackedGuard` was `UnwindSafe + RefUnwindSafe` through 0.6.x. The
 /// shared sampler stores a trait object, and a bare `dyn Fn` strips both
 /// auto traits from the guard; the semver gate caught that, this test

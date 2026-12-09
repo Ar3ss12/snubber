@@ -176,9 +176,40 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     the INVARIANTS catalogue are exempt from the NAME rule -- they are the
     history and the gate register, and they say so where they mention it.
 
+- **The published guard footprint is now ONE number, and it is the measured
+  one.** `TrackedGuard<fn()>` is 336 B
+  (`tests/guard_sampler.rs::track_guard_stays_within_the_size_ceiling` measures
+  it on every run). The User Guide's sampler section published 336 B while
+  the API quick-reference row still carried the pre-0.9.0 footprint
+  (304 → 320 B), so one published document told two stories about the same
+  struct. The row now quotes the measured size, and
+  `tests/guard_sampler.rs::the_documented_guard_size_matches_the_measured_size`
+  pins the doc to the code.
+- **The async footprint is now stated where the async paths live.** A guard
+  held across an `.await` rides in the caller's future, so every concurrent
+  task pays the guard's 336 B (a little over five 64-byte cache lines).
+  The byte count of a future is compiler-dependent, so
+  `tests/guard_sampler.rs::a_guard_held_across_an_await_rides_in_the_future`
+  pins the RELATIONSHIP (a future holding a guard is never smaller than the
+  guard) rather than a frozen number.
+- **The published docs point at no evidence a reader cannot fetch.** The
+  User Guide named an oracle that "rebuilds every one of them from the
+  artifact" and a table cell "pinned by" a snapshot — both read as files in
+  the published tree. The guide now names the RUN and the HARNESS and says
+  where the evidence lives (local to the repository owner, and the oracle
+  skips loudly where it is absent), pinned by
+  `tests/doc_sync.rs::test_the_guide_points_at_no_unpublished_evidence`.
+- The `spawn_guarded` example in the User Guide's worker-daemon section had
+  two comment lines at column 0; the code block is indented again.
+- **A lone carriage return in a published doc is now RED.** One stray CR
+  makes git treat the file as binary, skip the EOL normalization, and land
+  a 30-line edit as a 3600-line rewrite -- a full-file replacement that
+  hides the real change. `tests/doc_sync.rs::test_the_published_docs_carry_no_lone_carriage_return`
+  reads the five published docs as BYTES and names every offending offset.
+
 ### Test count
 
-The suite is now **858 passed / 0 failed / 7 ignored** (83 unit + 727
+The suite is now **862 passed / 0 failed / 7 ignored** (83 unit + 731
 integration in 98 files + 48 doc-tests).
 
 ## 0.10.0 — 2026-12-09
@@ -3618,3 +3649,4 @@ the module gates (core `drain` added, `conduit`/`conflate` listed as
 `std`, `erased`/`name` listed as `alloc`); the USER_GUIDE API table
 gained `run_supervised_guard_with_grace` and the core `drain` rows and
 cites the TTL regression test.
+

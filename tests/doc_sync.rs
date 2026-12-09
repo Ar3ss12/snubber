@@ -4174,3 +4174,101 @@ fn test_the_contours_classify_the_queue_ttl_expiry() {
          contour even though it never trips the breaker."
     );
 }
+
+/// A published doc that NAMES an evidence-backed oracle must also say
+/// WHERE the evidence lives.
+///
+/// The evidence tree is local-only: it is not in the git tree and not in
+/// the published crate. An oracle that reads it (the bench oracle, the
+/// pool-storm oracle) therefore SKIPS loudly on a fresh checkout. A doc
+/// that names such an oracle without saying so points a reader at a
+/// "committed report" they cannot fetch -- and the word "committed" is
+/// exactly the promise that cannot be kept.
+///
+/// The law: the doc names the RUN and the HARNESS, never a file no
+/// reader can fetch. When it names an oracle, it names the SKIP.
+#[test]
+fn test_the_guide_points_at_no_unpublished_evidence() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+
+    // The oracle names the guide is allowed to quote, and the paragraph
+    // each one lives in must carry the local-only law.
+    for oracle in [
+        "test_bench_numbers_match_evidence_artifact",
+        "test_pool_storm_tables_match_committed_reports",
+        "test_storm_tables_match_committed_reports",
+    ] {
+        if !guide.contains(oracle) {
+            continue;
+        }
+        // Take the PARAGRAPH around the mention: the law has to stand
+        // next to the name, not somewhere else in the file.
+        let pos = guide.find(oracle).expect("oracle present");
+        let start = guide[..pos].rfind("\n\n").map(|n| n + 2).unwrap_or(0);
+        let end = guide[pos..]
+            .find("\n\n")
+            .map(|n| pos + n)
+            .unwrap_or(guide.len());
+        let paragraph = &guide[start..end];
+
+        for token in ["local to the repository owner", "skips loudly"] {
+            assert!(
+                paragraph.contains(token),
+                "TRIPWIRE FIRED: the guide paragraph naming `{oracle}` does not \\
+                 say `{token}` -- the evidence is local-only (not published), so \\
+                 an oracle that reads it SKIPS on a fresh checkout. A reader who \\
+                 reads the name without the skip goes looking for a committed \\
+                 report that is not in the tree: {paragraph}",
+            );
+        }
+    }
+
+    // The stale phrasing this gate exists for: "the artifact" and the
+    // "committed reports" promise. The guide has no artifact to point at.
+    for stale in [
+        "from the artifact",
+        "committed reports",
+        "committed report ",
+    ] {
+        assert!(
+            !guide.contains(stale),
+            "TRIPWIRE FIRED: docs/USER_GUIDE.md says `{stale}` -- the evidence tree \\
+             is not published, so the guide must name the RUN and the HARNESS, \\
+             never a file no reader can fetch",
+        );
+    }
+}
+
+/// A published doc must not carry a LONE carriage return (a CR that is
+/// not part of a CRLF).
+///
+/// One stray CR makes git treat the file as binary: the EOL normalization
+/// is skipped, and a 30-line edit lands in the tree as a 3600-line
+/// rewrite. The symptom is invisible in the diff summary ("everything
+/// changed") and expensive to undo -- the review reads as a full-file
+/// replacement, and the real edit disappears in it. This gate reads the
+/// BYTES, so it sees what the decoder would smooth over.
+#[test]
+fn test_the_published_docs_carry_no_lone_carriage_return() {
+    for doc in [
+        "README.md",
+        "BENCHMARKS.md",
+        "CHANGELOG.md",
+        "docs/USER_GUIDE.md",
+        "docs/INVARIANTS.md",
+    ] {
+        let bytes = std::fs::read(doc).unwrap_or_else(|err| panic!("cannot read {doc}: {err}"));
+        let mut lone: Vec<usize> = Vec::new();
+        for (i, b) in bytes.iter().enumerate() {
+            if *b == b'\r' && (i + 1 >= bytes.len() || bytes[i + 1] != b'\n') {
+                lone.push(i);
+            }
+        }
+        assert!(
+            lone.is_empty(),
+            "TRIPWIRE FIRED: {doc} carries {} lone CR byte(s) (first at offset {}) -- a CR that is not part of a CRLF makes git treat the file as binary, so the EOL normalization is skipped and a small edit lands as a whole-file rewrite",
+            lone.len(),
+            lone.first().copied().unwrap_or(0)
+        );
+    }
+}

@@ -654,8 +654,8 @@ let (join, handle) = node.spawn_guarded(
     0u64,                       // initial conduit state
     |conduit: TaskConduit<u64, ()>| {
         // The worker armed `enter_erased_auto` FIRST (lane Normal) — it HOLDS
-// the bulkhead slot for the whole work, so `max_in_flight` bounds live
-// workers,
+        // the bulkhead slot for the whole work, so `max_in_flight` bounds live
+        // workers,
         // publishes liveness, parks cooperatively on directives:
         loop {
             match conduit.check_directive() {
@@ -931,6 +931,16 @@ let response = guard.settle_async(async {
     client.post_payment().await
 }).await?;
 ```
+
+**The guard rides the future.** `TrackedGuard` holds NO mutex across
+`.await`, but it does live in the caller's future state machine: a task
+that keeps a guard across an `.await` carries the guard's 336 B with it,
+so every concurrent async task pays that footprint (336 B is a little over
+five 64-byte cache lines). The crate's own async entries (`scoped_async`,
+`enter_async_auto`) keep the same guard alive across the work — that is
+the price of a rollback that survives the await. When the transaction does
+not need to survive the await, settle it before the await and keep the
+guard out of the frame.
 
 ### 3. Pacing Without Freezing Worker Threads (`enter_paced_async`)
 Never call blocking sleeps (`std::thread::sleep`) in async code. Inject your runtime's timer:
@@ -2432,10 +2442,11 @@ lease storm kills 24 workers that answer once and then hang (4 lanes × 6,
 zero conservation breaks, with the observer polling the pool throughout.
 The clock columns of those reports — the wall time of the run and the
 number of observer checks — move with load, so this guide quotes neither:
-[BENCHMARKS.md](../BENCHMARKS.md) is the only home for storm figures and
-`test_pool_storm_tables_match_committed_reports` rebuilds every one of
-them from the artifact. The bucket counters and the per-lane generations
-are deterministic.
+[BENCHMARKS.md](../BENCHMARKS.md) is the only home for storm figures. The
+pool-storm reports behind them are local to the repository owner, so the
+`test_pool_storm_tables_match_committed_reports` oracle rebuilds every one
+of them where those reports exist and skips loudly where they do not. The
+bucket counters and the per-lane generations are deterministic.
 
 **Reference:** `examples/19_worker_pool.rs` (supervisor and worker modes,
 `--mixed` four-class storm, `--lease-ms` euthanasia storm, JSON report),
@@ -3035,8 +3046,11 @@ impl snubber::OrphanGuard for LinuxPdeathsigGuard {
 ## API & Cost Quick Reference
 
 Measured latencies live in [BENCHMARKS.md](../BENCHMARKS.md) — the single
-numeric home, pinned by
-`tests/doc_sync.rs::test_bench_numbers_match_evidence_artifact`; this
+numeric home. Its figures are re-checked against the owner's local
+Criterion snapshot by
+`tests/doc_sync.rs::test_bench_numbers_match_evidence_artifact`, which
+skips loudly where that snapshot is absent: the evidence is local to the
+repository owner, so a reader sees the numbers, not the raw runs. This
 table is the signature, layer and footprint dictionary and quotes none
 of them. Sub-2 ns deltas are run-to-run noise everywhere in the bench
 suite. The `Layer` column is the chapter number of this guide plus
@@ -3053,7 +3067,7 @@ never disagree with the chapter map above.
 | `WorkerPulse::kick` + `PulseWatch::observe` | 1.5 / core | 8 B, 1 atomic store | Heartbeat: missed pulse = de-energize past thread, never kill it |
 | `SystemClock` (`MonotonicMs`) | 1.5 / `std` | 1 `Instant` read | Boot-relative monotonic ms; NTP/DST edits never move deadlines |
 | `node.cpu_budget_ms(n)` + `node.stall_ceiling_ms(n)` + `guard.with_cpu_sampler(f)` | 1.5 / std | 1 fn call at arming | CPU-spin budget + silence ceiling; `check_timeout` settles spin/deadlock distinctly |
-| `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B on the guard (304 → 320); caller's `Arc` is the only allocation | Same verdicts for per-thread state (thread handle, worker counter); wins over the plain `fn` when both are attached |
+| `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B inside the 336 B guard (the `Arc<dyn Fn>` fat pointer); caller's `Arc` is the only allocation | Same verdicts for per-thread state (thread handle, worker counter); wins over the plain `fn` when both are attached |
 | `guard.stall_kind()` | 1.5 / std | 1 clock + 1 sample | Non-destructive hang verdict (no settle) |
 | `guard.check_timeout()` | 1.5 / std | 1 clock + 1 sample | Cooperative watchdog: `WithinBudget` / `TimedOut` / `SpinDetected` / `DeadlockSuspected` |
 | `snubber::watchdog::poll_rollback_node(&node)` | 1 / std | 1 pass over the live-body registry, no lock/alloc | Outside verdict: the OLDEST live rollback body, past the node's own `rollback_budget_ms`, with THAT body's `epoch`/`task_id`; books nothing |
