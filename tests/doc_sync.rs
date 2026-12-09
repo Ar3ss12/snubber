@@ -3035,6 +3035,41 @@ fn test_the_release_path_has_two_flavors_that_agree() {
     );
 }
 
+/// The release LANES must RUN the targets they name.
+///
+/// The PowerShell flavor called its lane-argument parameter `$args` -- the
+/// AUTOMATIC variable of a PowerShell function. The splat expanded to
+/// nothing, so `cargo test --release` ran with NO target filter: the lane
+/// log said "executed 874 tests" because the WHOLE suite ran, and the
+/// stress lane never ran at all. The gate was green because the suite was
+/// green -- a green gate that gates nothing.
+///
+/// Both flavors must now REQUIRE the lane to name its target, and both
+/// must name the same three lanes.
+#[test]
+fn test_the_release_lanes_must_name_their_targets() {
+    for path in ["scripts/release.sh", "scripts/release.ps1"] {
+        let src = read_doc(path);
+        assert!(
+            src.contains("never ran"),
+            "TRIPWIRE FIRED: {path} does not require the lane to NAME the target it \
+             runs -- a lane whose arguments never reached cargo runs the whole \
+             suite instead, and the log looks green."
+        );
+        for target in [
+            "supervisor_pool_stress.rs",
+            "supervisor_termination.rs",
+            "rollback_guardrails.rs",
+        ] {
+            assert!(
+                src.contains(target),
+                "TRIPWIRE FIRED: {path} does not name the lane target '{target}' -- the \
+                 lane cannot prove it ran the lane it was asked to run."
+            );
+        }
+    }
+}
+
 /// F21: a wait for an event another thread produces is bounded by a
 /// WALL-CLOCK deadline, never by a retry count. `yield_now` is a scheduler
 /// hint, not a wait: a count-bounded spin can retire before the other thread

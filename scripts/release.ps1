@@ -120,9 +120,15 @@ if ($Mode -eq "fast") {
 Step "release ignored lanes"
 $env:STRESS_TARGET_KILLS = if ($env:STRESS_TARGET_KILLS) { $env:STRESS_TARGET_KILLS } else { "50" }
 
-function Run-Lane([string]$name, [string[]]$args) {
+# The lane ARGUMENTS must reach cargo. The parameter is NOT named `$args`:
+# `$args` is the AUTOMATIC variable of a PowerShell function, and a splat of
+# it expands to nothing -- so `cargo test --release` ran with no target
+# filter and executed the WHOLE suite. The log then said "executed 874
+# tests" and the lane looked green, while the stress lane never ran: a
+# green gate that gates nothing. The lane log must NAME its target now.
+function Run-Lane([string]$name, [string[]]$laneArgs, [string]$expect) {
     $log = Join-Path $LogDir ("lane_" + $name + ".log")
-    cargo test @Jobs --locked --release @args 2>&1 | Out-File -Encoding utf8 $log
+    cargo test @Jobs --locked --release @laneArgs 2>&1 | Out-File -Encoding utf8 $log
     if ($LASTEXITCODE -ne 0) {
         Get-Content $log -Tail 40 | ForEach-Object { Write-Host $_ }
         Die "release ignored lane $name failed (log: $log)"
@@ -135,11 +141,19 @@ function Run-Lane([string]$name, [string[]]$args) {
         }
     }
     Require-Executed $log $name ($passed + $failed)
+    # The lane must have RUN the target it names: "executed 874 tests" can
+    # also mean the whole suite ran (a broken argument splat), and then the
+    # stress lane never ran at all.
+    foreach ($target in ($expect -split ',')) {
+        if (-not (Select-String -Path $log -SimpleMatch -Pattern $target -Quiet)) {
+            Die "ignored lane '$name' never ran '$target' (log: $log)"
+        }
+    }
 }
 
-Run-Lane "storms" @("--test", "supervisor_pool_stress", "--test", "supervisor_pool_stress_lease", "--test", "supervisor_pool_stress_mixed", "--test", "stress_breaker_churn", "--", "--ignored")
-Run-Lane "termination" @("--test", "supervisor_termination", "--", "--ignored")
-Run-Lane "rollback" @("--test", "rollback_guardrails", "--", "--ignored")
+Run-Lane "storms" @("--test", "supervisor_pool_stress", "--test", "supervisor_pool_stress_lease", "--test", "supervisor_pool_stress_mixed", "--test", "stress_breaker_churn", "--", "--ignored") "supervisor_pool_stress.rs,supervisor_pool_stress_lease.rs,supervisor_pool_stress_mixed.rs,stress_breaker_churn.rs"
+Run-Lane "termination" @("--test", "supervisor_termination", "--", "--ignored") "supervisor_termination.rs"
+Run-Lane "rollback" @("--test", "rollback_guardrails", "--", "--ignored") "rollback_guardrails.rs"
 
 Step "release identity (Cargo.toml vs tag vs CHANGELOG)"
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "check_release_tag.ps1")

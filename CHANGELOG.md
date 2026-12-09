@@ -294,9 +294,19 @@ PoolLane::take_rescued_tokens
 Supervisor::run_supervised_guard
 -->
 
+### Fixed: the release lanes never ran on Windows
+
+The PowerShell release driver named its lane-argument parameter `$args` -- the AUTOMATIC variable of a PowerShell function. The splat expanded to nothing, so `cargo test --release` ran with NO target filter: the lane log said "executed 874 tests" because the WHOLE suite ran, and the three ignored stress lanes (pool storms, termination storm, rollback canary) never ran at all. The gate was green because the suite was green -- a green gate that gates nothing.
+
+- `scripts/release.ps1` -- the parameter is `$laneArgs` now, and every lane must NAME the target it ran (`never ran` -> the release stops).
+- `scripts/release.sh` -- the POSIX twin carries the same rule (`require_lane_targets`).
+- `tests/doc_sync.rs::test_the_release_lanes_must_name_their_targets` -- the tripwire pins the rule in BOTH flavors and names the same three lanes.
+
+Found while cutting the 0.10.0 release, by reading the lane LOG instead of its exit code.
+
 ### Test count
 
-The suite is now **848 passed / 0 failed / 7 ignored** (83 unit + 717
+The suite is now **849 passed / 0 failed / 7 ignored** (83 unit + 718
 integration in 97 files + 48 doc-tests).
 ## 0.9.0 — 2026-12-06
 

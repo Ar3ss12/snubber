@@ -95,8 +95,20 @@ require_executed_tests() {
     printf 'lane %s: executed %i test(s)\n' "${lane}" "${executed}"
 }
 
+# The lane must have RUN the target it names: "executed 874 tests" can
+# also mean the WHOLE suite ran (a broken argument splat), and then the
+# stress lane never ran at all -- a green gate that gates nothing. The
+# PowerShell twin carries the same rule.
+require_lane_targets() {
+    local log="$1" lane="$2" targets="$3" target
+    for target in ${targets//,/ }; do
+        grep -qF -- "${target}" "${log}" ||
+            die "ignored lane '${lane}' never ran '${target}' (log: ${log})"
+    done
+}
+
 run_ignored_lane() {
-    local log="$1" lane="$2"; shift 2
+    local log="$1" lane="$2" targets="$3"; shift 3
     STRESS_TARGET_KILLS="${STRESS_TARGET_KILLS:-50}" \
         cargo test ${JOBS} --release --locked "$@" \
         >"${log}" 2>&1 ||
@@ -105,6 +117,7 @@ run_ignored_lane() {
             die "release ignored lane failed (log: ${log})"
         }
     require_executed_tests "${log}" "${lane}"
+    require_lane_targets "${log}" "${lane}" "${targets}"
 }
 
 step "cargo fmt --check"
@@ -140,6 +153,7 @@ fi
 
 step "release ignored lanes"
 run_ignored_lane "${LOG_DIR}/lane_storms.log" "pool+lease+mixed+breaker" \
+    "supervisor_pool_stress.rs,supervisor_pool_stress_lease.rs,supervisor_pool_stress_mixed.rs,stress_breaker_churn.rs" \
     --test supervisor_pool_stress \
     --test supervisor_pool_stress_lease \
     --test supervisor_pool_stress_mixed \
@@ -147,6 +161,7 @@ run_ignored_lane "${LOG_DIR}/lane_storms.log" "pool+lease+mixed+breaker" \
     -- --ignored
 
 run_ignored_lane "${LOG_DIR}/lane_termination.log" "termination storm" \
+    "supervisor_termination.rs" \
     --test supervisor_termination \
     -- --ignored
 
@@ -154,6 +169,7 @@ run_ignored_lane "${LOG_DIR}/lane_termination.log" "termination storm" \
 # child to name its own RollbackStall before the parent kills it, and
 # `require_executed_tests` refuses a lane that ran nothing.
 run_ignored_lane "${LOG_DIR}/lane_rollback.log" "rollback canary" \
+    "rollback_guardrails.rs" \
     --test rollback_guardrails \
     -- --ignored
 
