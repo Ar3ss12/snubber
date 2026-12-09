@@ -405,6 +405,9 @@ silently abandoned:
 - Gateway depth: every successful send adds exactly 1, every take subtracts
   exactly 1 (signed arithmetic). After a full drain the counter is exactly 0
   and the throttle latch is clear — drift is impossible by construction.
+  The latch re-reads the depth after it raises the flag, so a producer that
+  was descheduled between the depth bump and the store cannot leave the
+  latch set on an already-drained queue.
 - A parked `enter_async` waiter is woken by settlement OR removed by its
   future's `Drop`. The `EvictOldest` victim is woken and re-polls into
   `Err(EnterError::QueueFull)` — no zombie tasks, no wake/evict livelock.

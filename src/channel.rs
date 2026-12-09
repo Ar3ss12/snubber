@@ -1,8 +1,9 @@
 //! Single-entry channel gateway: multiple senders, one receiver.
 //!
-//! Contract: senders enqueue an intent into a bounded channel (~10 ns)
-//! and return immediately. The receiver loop dequeues in order and
-//! mutates state in exactly one place, inside the admission boundary.
+//! Contract: senders enqueue an intent into a bounded channel (one
+//! `try_send`: no allocation, no lock, no block) and return immediately.
+//! The receiver loop dequeues in order and mutates state in exactly one
+//! place, inside the admission boundary.
 //!
 //! Rejection is synchronous and non-blocking:
 //! * hard saturation: `GatewaySender::send()` returns
@@ -17,13 +18,13 @@
 //! * emergency path: `send_critical()` bypasses the throttle check
 //!   (hard `Full` / `Disconnected` still apply).
 //!
-//! Inside: ONLY `std::sync::mpsc::sync_channel` + `try_send` (F14:
-//! plain `Sender` has NO `try_send`, only `SyncSender` does). Never
-//! blocks the sender.
+//! Inside: ONLY `std::sync::mpsc::sync_channel` + `try_send` (a plain
+//! `Sender` has NO `try_send`; only `SyncSender` does). Never blocks the
+//! sender.
 use crate::{Backpressure, FaultKind};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// High watermark numerator: throttle engages at 75% of capacity.
 const HWM_NUM: usize = 3;
@@ -41,8 +42,9 @@ const MAX_RETRY_AFTER_MS: u64 = 60_000;
 // * HWM (3/4) must exceed LWM (1/2) to prevent hysteresis collapse;
 // * THROTTLE_MIN_CAP >= 4: below 4 slots two-threshold latch is meaningless;
 // * MAX_RETRY_AFTER_MS == 60_000: hard cap documented in the public API (60 s);
-// * DEFAULT_SERVICE_MS >= 1: a zero service time would produce divide-by-zero
-//   in retry_after computation (`depth * service_ms`).
+// * DEFAULT_SERVICE_MS >= 1: the advised wait is `(depth - LWM) *
+//   service_ms` -- a zero service time would advise a zero wait and
+//   turn the pacing hint into a spin.
 const _: () = {
     assert!(
         HWM_NUM * 2 > WM_DEN,
@@ -58,11 +60,11 @@ const _: () = {
     );
     assert!(
         DEFAULT_SERVICE_MS >= 1,
-        "CRITICAL: default service ms must be >= 1 (zero causes divide-by-zero in retry computation)"
+        "CRITICAL: default service ms must be >= 1 (a zero service time would advise a zero wait)"
     );
 };
 
-/// Plain gateway counters (saturating, mutex-guarded, never panic).
+/// Plain gateway counters (saturating, atomic, never panic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GatewayStats {
     /// `send` calls that landed in the channel.
@@ -107,24 +109,35 @@ impl GatewayStats {
     }
 }
 
-/// Internal counters behind one short mutex (node counters untouched).
+/// Internal counters: four INDEPENDENT atomics (node counters untouched).
+///
+/// The four counters move in four different branches -- a send, a take, a
+/// shed, a paced refusal -- and none of them reads another. Behind one
+/// mutex they would serialize every `send()` against every `recv()` for
+/// numbers that never meet. One atomic per counter keeps the hot path
+/// free of the only lock this module ever had.
 #[derive(Debug, Default)]
 struct GatewayBooks {
-    sent: u64,
-    admitted: u64,
-    shed: u64,
-    throttled: u64,
+    sent: AtomicU64,
+    admitted: AtomicU64,
+    shed: AtomicU64,
+    throttled: AtomicU64,
 }
 
-impl GatewayBooks {
-    /// Poison-tolerant counter update: a panicked peer does not corrupt
-    /// `u64` counters, so recover the guard instead of dropping the tick.
-    fn update(books: &Mutex<GatewayBooks>, f: impl FnOnce(&mut Self)) {
-        let mut b = match books.lock() {
-            Ok(b) => b,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        f(&mut b);
+/// Saturating increment of one counter.
+///
+/// The law is that every counter moves WITHOUT wrapping, so a plain
+/// `fetch_add` (which wraps at `u64::MAX`) is not allowed here. The
+/// compare-exchange keeps the saturating semantics the mutexed book
+/// had, without the lock.
+fn bump(counter: &AtomicU64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(1);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
     }
 }
 
@@ -163,7 +176,50 @@ impl ThrottleState {
         }
     }
 
+    /// Consumer-side mean service time per item, ms (integer EMA).
+    ///
+    /// The rounding direction is the whole law. Rounded UP, the average
+    /// can never fall below a third of its old value: one slow sample
+    /// pins the advised wait at three times the floor FOREVER, and a
+    /// queue that speeds up again keeps the stale wait. Rounded DOWN, it
+    /// can never climb to the sample. Rounded TOWARD the sample, it
+    /// converges to the sample from both sides -- and the wait follows
+    /// the queue back down when the queue speeds up.
+    fn note_service(&self, sample_ms: u64) {
+        let old = self.service_ms.load(Ordering::Relaxed);
+        let sum = old.saturating_mul(3).saturating_add(sample_ms);
+        let next = if sample_ms >= old {
+            sum.saturating_add(3) / 4
+        } else {
+            sum / 4
+        };
+        self.service_ms.store(next.max(1), Ordering::Relaxed);
+    }
+
+    /// Arm the hysteresis latch after the depth crossed the high
+    /// watermark -- and disarm it again if the queue already drained
+    /// under it.
+    ///
+    /// The consumer clears the latch when its take brings the depth back
+    /// to the low watermark. If that clear lands BETWEEN the producer's
+    /// increment and its arming, the arming overwrites it and the latch
+    /// claims a busy queue on an empty one: the next wave would be paced
+    /// from the low watermark instead of the high one. The re-read below
+    /// closes that window.
+    fn arm_latch(&self, depth: isize) {
+        if (depth.max(0) as usize) < self.hwm {
+            return;
+        }
+        self.throttled.store(true, Ordering::Release);
+        if self.depth.load(Ordering::Relaxed) <= self.lwm as isize {
+            self.throttled.store(false, Ordering::Release);
+        }
+    }
+
     /// Integer pacing wait: `(depth - LWM) * service_ms`, saturating, capped.
+    ///
+    /// The multiplication is the whole law: there is no division here, and
+    /// a zero service time would advise a zero wait (the default is 1 ms).
     fn retry_after_ms(&self, depth: usize) -> u64 {
         let excess = depth.saturating_sub(self.lwm) as u64;
         excess
@@ -250,7 +306,7 @@ pub enum GatewayRecvError {
 #[derive(Debug)]
 pub struct GatewaySender<T> {
     tx: SyncSender<T>,
-    books: Arc<Mutex<GatewayBooks>>,
+    books: Arc<GatewayBooks>,
     throttle: Arc<ThrottleState>,
 }
 
@@ -258,7 +314,7 @@ pub struct GatewaySender<T> {
 #[derive(Debug)]
 pub struct GatewayHost<T> {
     rx: Receiver<T>,
-    books: Arc<Mutex<GatewayBooks>>,
+    books: Arc<GatewayBooks>,
     throttle: Arc<ThrottleState>,
 }
 
@@ -270,7 +326,7 @@ pub struct GatewayHost<T> {
 pub fn gateway<T>(capacity: usize) -> (GatewaySender<T>, GatewayHost<T>) {
     let cap = capacity.max(1);
     let (tx, rx) = sync_channel(cap);
-    let books = Arc::new(Mutex::new(GatewayBooks::default()));
+    let books = Arc::new(GatewayBooks::default());
     let throttle = Arc::new(ThrottleState::new(cap));
     (
         GatewaySender {
@@ -303,9 +359,7 @@ impl<T> GatewaySender<T> {
         // paired properly: `throttled` is stored Release, read Acquire.
         let depth = self.throttle.depth.load(Ordering::Relaxed).max(0) as usize;
         if self.throttle.throttled.load(Ordering::Acquire) && depth > self.throttle.lwm {
-            GatewayBooks::update(&self.books, |b| {
-                b.throttled = b.throttled.saturating_add(1);
-            });
+            bump(&self.books.throttled);
             return Err(GatewaySendError::Throttled {
                 retry_after_ms: self.throttle.retry_after_ms(depth),
                 depth: depth_u8(depth),
@@ -324,18 +378,12 @@ impl<T> GatewaySender<T> {
         match self.tx.try_send(cmd) {
             Ok(()) => {
                 let depth = self.throttle.depth.fetch_add(1, Ordering::Relaxed) + 1;
-                if depth >= self.throttle.hwm as isize {
-                    self.throttle.throttled.store(true, Ordering::Release);
-                }
-                GatewayBooks::update(&self.books, |b| {
-                    b.sent = b.sent.saturating_add(1);
-                });
+                self.throttle.arm_latch(depth);
+                bump(&self.books.sent);
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
-                GatewayBooks::update(&self.books, |b| {
-                    b.shed = b.shed.saturating_add(1);
-                });
+                bump(&self.books.shed);
                 Err(GatewaySendError::Full)
             }
             Err(TrySendError::Disconnected(_)) => Err(GatewaySendError::Disconnected),
@@ -354,20 +402,14 @@ impl<T> GatewaySender<T> {
         self.throttle.depth.load(Ordering::Relaxed).max(0) as usize
     }
 
-    /// Snapshot the counters (`Copy` out, poison-safe default).
+    /// Snapshot the counters (`Copy` out, lock-free).
     #[must_use]
     pub fn stats(&self) -> GatewayStats {
-        let b = match self.books.lock() {
-            Ok(b) => b,
-            // Poisoned books still hold valid counters — report them
-            // instead of silently zeroing the whole gateway.
-            Err(poisoned) => poisoned.into_inner(),
-        };
         GatewayStats {
-            sent: b.sent,
-            admitted: b.admitted,
-            shed: b.shed,
-            throttled: b.throttled,
+            sent: self.books.sent.load(Ordering::Relaxed),
+            admitted: self.books.admitted.load(Ordering::Relaxed),
+            shed: self.books.shed.load(Ordering::Relaxed),
+            throttled: self.books.throttled.load(Ordering::Relaxed),
         }
     }
 }
@@ -390,9 +432,7 @@ impl<T> GatewayHost<T> {
         match self.rx.recv() {
             Ok(cmd) => {
                 self.on_take();
-                GatewayBooks::update(&self.books, |b| {
-                    b.admitted = b.admitted.saturating_add(1);
-                });
+                bump(&self.books.admitted);
                 Ok(cmd)
             }
             Err(_) => Err(GatewayRecvError::Disconnected),
@@ -405,9 +445,7 @@ impl<T> GatewayHost<T> {
         match self.rx.try_recv() {
             Ok(cmd) => {
                 self.on_take();
-                GatewayBooks::update(&self.books, |b| {
-                    b.admitted = b.admitted.saturating_add(1);
-                });
+                bump(&self.books.admitted);
                 Some(cmd)
             }
             Err(_) => None,
@@ -415,17 +453,14 @@ impl<T> GatewayHost<T> {
     }
 
     /// Report one processed item's service time (ms): integer EMA
-    /// `new = (3*old + sample + 3)/4` driving `retry_after_ms`.
+    /// `new = (3*old + sample)/4`, rounded toward the sample, driving
+    /// `retry_after_ms`.
+    ///
+    /// The estimate follows the queue in BOTH directions: a consumer that
+    /// speeds up hands its wait back, instead of leaving the pacing hint
+    /// pinned at the value of one slow sample.
     pub fn note_service_ms(&self, sample_ms: u64) {
-        let old = self.throttle.service_ms.load(Ordering::Relaxed);
-        let next = old
-            .saturating_mul(3)
-            .saturating_add(sample_ms)
-            .saturating_add(3)
-            / 4;
-        self.throttle
-            .service_ms
-            .store(next.max(1), Ordering::Relaxed);
+        self.throttle.note_service(sample_ms);
     }
 
     /// Estimated queue depth (receiver-side counter, saturating at 0).
@@ -450,17 +485,73 @@ impl<T> GatewayHost<T> {
     /// Snapshot the counters.
     #[must_use]
     pub fn stats(&self) -> GatewayStats {
-        let b = match self.books.lock() {
-            Ok(b) => b,
-            // Poisoned books still hold valid counters — report them
-            // instead of silently zeroing the whole gateway.
-            Err(poisoned) => poisoned.into_inner(),
-        };
         GatewayStats {
-            sent: b.sent,
-            admitted: b.admitted,
-            shed: b.shed,
-            throttled: b.throttled,
+            sent: self.books.sent.load(Ordering::Relaxed),
+            admitted: self.books.admitted.load(Ordering::Relaxed),
+            shed: self.books.shed.load(Ordering::Relaxed),
+            throttled: self.books.throttled.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The latch must never claim a busy queue on an empty one.
+    ///
+    /// The interleaving: the producer's increment lands at the high
+    /// watermark, the consumer drains the queue to the low watermark and
+    /// clears the latch, and only THEN the producer arms it. The arming
+    /// used to be the last word, so the queue stayed "throttled" with
+    /// nothing in it -- and the next wave was paced from the low
+    /// watermark instead of the high one.
+    #[test]
+    fn the_latch_disarms_when_the_queue_drains_under_it() {
+        let throttle = ThrottleState::new(8); // HWM 6, LWM 4
+        throttle.depth.store(5, Ordering::Relaxed);
+        // The producer's increment lands at the HWM.
+        let depth = throttle.depth.fetch_add(1, Ordering::Relaxed) + 1;
+        assert!(
+            (depth.max(0) as usize) >= throttle.hwm,
+            "the increment reached the HWM"
+        );
+        // The consumer takes two items: the depth falls to the LWM and the
+        // latch clears.
+        throttle.depth.fetch_sub(1, Ordering::Relaxed);
+        throttle.depth.fetch_sub(1, Ordering::Relaxed);
+        throttle.throttled.store(false, Ordering::Release);
+        // The producer arms the latch -- late.
+        throttle.arm_latch(depth);
+        assert!(
+            !throttle.throttled.load(Ordering::Acquire),
+            "the latch must not claim a busy queue on an empty one"
+        );
+    }
+
+    /// The EMA follows the sample DOWN as well as up.
+    ///
+    /// Rounded up, the average never fell below a third of its old value:
+    /// one slow sample pinned the advised wait at three times the floor
+    /// for good, and a queue that sped up again kept the stale wait.
+    #[test]
+    fn the_service_estimate_follows_the_sample_down() {
+        let throttle = ThrottleState::new(128);
+        for _ in 0..16 {
+            throttle.note_service(8);
+        }
+        assert_eq!(
+            throttle.service_ms.load(Ordering::Relaxed),
+            8,
+            "the estimate reaches the sample"
+        );
+        for _ in 0..64 {
+            throttle.note_service(0);
+        }
+        assert_eq!(
+            throttle.service_ms.load(Ordering::Relaxed),
+            1,
+            "the estimate falls back to the 1 ms floor"
+        );
     }
 }

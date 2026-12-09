@@ -250,6 +250,49 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE GATEWAY HAD A MUTEX IT DID NOT NEED, an EMA THAT COULD NOT COME
+  DOWN, and a latch that could lie.** The `gateway` module was audited
+  line by line; four independent defects, all real, all in the
+  code rather than in the intent.
+  - **THE SHARED LOCK: four counters, one mutex, every call.** `sent`,
+    `admitted`, `shed` and `throttled` are four independent `+1`
+    counters, and all four sat under ONE `Arc<Mutex<GatewayBooks>>` --
+    so every `send()`, every `recv()` and every throttled rejection
+    paid for the same lock. The books are now four `AtomicU64` behind
+    a plain `Arc`: the module holds NO mutex at all, and the counters
+    stay SATURATING (the crate's counting law) via a `compare_exchange`
+    bump instead of a wrapping `fetch_add`. The public API is
+    unchanged; the counters are the same counters.
+  - **THE EMA: an unconditional round-up made the estimate a one-way
+    ratchet.** The service-time estimate was `(3*old + sample + 3) / 4`,
+    so the `+3` biased EVERY update upward and the estimate could never
+    fall below 3 ms once it had been there -- a single slow sample
+    pinned `retry_after_ms` at the 3x multiplier forever, even after
+    the queue went fast again. The estimate now rounds TOWARD THE
+    SAMPLE: an upswing rounds up, a downswing rounds down, so it
+    follows the queue in BOTH directions and converges on the sample.
+  - **THE LATCH: `throttled = true` could outlive the queue it was
+    raised for.** The producer raised the latch at the high watermark
+    and the consumer cleared it at the low watermark, but nothing
+    re-checked the depth in between: a producer that was descheduled
+    between the depth bump and the latch store could set the latch on
+    an ALREADY-DRAINED queue. `throttled()` then reported `true` at
+    depth zero, and the next wave was paced from the low watermark
+    instead of the high one. The latch arming now re-reads the depth
+    after it raises the flag and disarms itself if the queue has
+    already drained.
+  - **THE COMMENTS: three of them were wrong.** The header carried a
+    stale latency figure, an internal marker and a "no lock" claim
+    that the code contradicted; the constant `DEFAULT_SERVICE_MS` was
+    documented with a "divide by zero" that never happened (the
+    computation MULTIPLIES). All of it is now true.
+  - **Four new oracles**: two unit tests inside the module (the latch
+    disarms when the queue drains under it; the estimate follows the
+    sample DOWN) and two public ones (the advised wait follows the
+    queue back down; every attempt is accounted for exactly once under
+    four concurrent producers). The public API did not change, so
+    there is no api-break to declare.
+
 - **THE CASCADE WAS NOT NAMED: a slow reaper is a REFUSAL POINT.** The slot
   law (0.9.0) says the slot travels into the delivery and comes home when
   the delivery dies -- because the effect of the transaction is still live
@@ -636,7 +679,7 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **912 passed / 0 failed / 7 ignored** (83 unit + 786
+The suite is now **916 passed / 0 failed / 7 ignored** (85 unit + 788
 integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09

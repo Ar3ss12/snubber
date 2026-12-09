@@ -103,3 +103,70 @@ fn small_capacity_disables_early_throttle() {
     assert_eq!(st.shed, 2);
     assert_eq!(st.throttled, 0);
 }
+
+#[test]
+fn the_advised_wait_follows_the_queue_back_down() {
+    // cap 128: HWM = 96, LWM = 64.
+    let (tx, rx) = gateway::<u32>(128);
+    // The consumer is slow: the estimate climbs to the sample.
+    for _ in 0..16 {
+        rx.note_service_ms(8);
+    }
+    for i in 0..100u32 {
+        tx.send_critical(i).expect("bypass fills to 100");
+    }
+    let slow = match tx.send(1000) {
+        Err(GatewaySendError::Throttled { retry_after_ms, .. }) => retry_after_ms,
+        other => panic!("must throttle at depth 100, got {other:?}"),
+    };
+    assert_eq!(
+        slow,
+        (100 - 64) * 8,
+        "the slow sample drives the advised wait"
+    );
+
+    // The consumer speeds up: the estimate must follow it back down. The
+    // old rounding never fell below a third of the old value, so one slow
+    // sample pinned the wait at 3x the floor for good.
+    for _ in 0..64 {
+        rx.note_service_ms(0);
+    }
+    let fast = match tx.send(1001) {
+        Err(GatewaySendError::Throttled { retry_after_ms, .. }) => retry_after_ms,
+        other => panic!("must throttle at depth 100, got {other:?}"),
+    };
+    assert_eq!(fast, 100 - 64, "the wait returns to the 1 ms floor");
+}
+
+#[test]
+fn every_attempt_is_accounted_for_under_concurrency() {
+    const THREADS: u64 = 4;
+    const PER_THREAD: u64 = 2_000;
+    let (tx, rx) = gateway::<u32>(64);
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..PER_THREAD {
+                let _ = tx.send((t * PER_THREAD + i) as u32);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("sender thread");
+    }
+    // Drain everything that landed (the queue is bounded; the rest was
+    // shed or paced).
+    let mut taken = 0u64;
+    while rx.try_recv().is_some() {
+        taken += 1;
+    }
+    let st = tx.stats();
+    assert_eq!(
+        st.sent + st.shed + st.throttled,
+        THREADS * PER_THREAD,
+        "every attempt is accounted for exactly once"
+    );
+    assert_eq!(st.admitted, taken, "every delivery is counted");
+    assert_eq!(tx.depth(), 0, "the depth returns to zero");
+}
