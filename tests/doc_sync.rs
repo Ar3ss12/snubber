@@ -2213,9 +2213,10 @@ fn test_guide_has_no_release_history() {
 
     // A MINOR VERSION in the prose ("the 0.7 verdict", "keeps 0.6.x", a full
     // "0.10.0") is release history in disguise: a reader cannot act on it and
-    // it rots the day after the next release. A DURATION ("0.1 ms") and a
-    // technology name ("cgroup v2") are not history -- the scanner skips a
-    // number that is followed by a unit.
+    // it rots the day after the next release. The guide carries NONE -- not
+    // even a latency: a manual quotes no measured figure (that is
+    // BENCHMARKS.md's job), and an unsourced "0.1 ms" is a number nobody
+    // measured.
     let mut minors: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     while let Some(pos) = guide[cursor..].find("0.") {
@@ -2223,10 +2224,7 @@ fn test_guide_has_no_release_history() {
         let tail = &guide[at + 2..];
         let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
-            let after = tail[digits.len()..].trim_start();
-            if !after.starts_with("ms") {
-                minors.push(format!("0.{digits}"));
-            }
+            minors.push(format!("0.{digits}"));
         }
         cursor = at + 2;
     }
@@ -2234,7 +2232,62 @@ fn test_guide_has_no_release_history() {
         minors.is_empty(),
         "TRIPWIRE FIRED: docs/USER_GUIDE.md carries the minor version(s) {minors:?} in its \
          prose -- a manual states the current contract; the release history lives in \
-         CHANGELOG.md"
+         CHANGELOG.md (and the guide quotes no latency figure at all)"
+    );
+
+    // The ONLY version-shaped strings the guide may carry are NAMED and
+    // justified: the Linux feature ("cgroup v2") and the crate's own CURRENT
+    // wire version. Every other "v<digit>" is archaeology.
+    let mut versions: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(pos) = guide[cursor..].find('v') {
+        let at = cursor + pos;
+        let tail = &guide[at + 1..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            // A TOKEN, not a fragment: `snapshot_v1()` is an API name, not a
+            // version claim, so the boundaries must hold on both sides.
+            let before: String = guide[..at]
+                .chars()
+                .rev()
+                .take(12)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let boundary_before = !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let after = &tail[digits.len()..];
+            let boundary_after = !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if boundary_before
+                && boundary_after
+                && !before.contains("cgroup")
+                && !before.ends_with("Snapshot ")
+            {
+                versions.push(format!("{before}v{digits}"));
+            }
+        }
+        cursor = at + 1;
+    }
+    assert!(
+        versions.is_empty(),
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md carries the version-shaped token(s) \
+         {versions:?} -- the guide names the CURRENT wire version and nothing else; the \
+         release history lives in CHANGELOG.md"
+    );
+
+    // ONE current number, everywhere: the snapshot wire version is named
+    // exactly once, so a reader never meets two claims of it.
+    let claims = guide.matches("Snapshot v").count();
+    assert_eq!(
+        claims, 1,
+        "TRIPWIRE FIRED: docs/USER_GUIDE.md names the snapshot wire version {claims} times -- \
+         ONE current number, everywhere (the snapshot tripwire pins WHICH version it is)"
     );
 }
 

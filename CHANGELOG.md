@@ -159,6 +159,22 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     with a DURATION ("0.1 ms") and a technology name ("cgroup v2")
     carved out, because those are not history.
 
+- **THE GUIDE CARRIES NO VERSION-SHAPED TOKEN ANYMORE -- and no invented
+  latency.** Three leftovers survived the archaeology sweep: the thread
+  passage quoted a sub-millisecond cost for `thread::spawn` (a number
+  nobody measured -- and a manual quotes no latency figure at all; that is
+  BENCHMARKS.md's job), and the wire version was named in three places
+  ("Snapshot v8", "the frame is v8", "frame is v8"). The passage now
+  describes the spawn QUALITATIVELY, and the frame version is named ONCE.
+  - The tripwire lost its last excuse: the scanner no longer skips a
+    number followed by "ms" (a DURATION), and a NEW scanner rejects every
+    version-shaped token that is not on a NAMED allowlist -- the Linux
+    feature ("cgroup v2") and the crate's own current wire version. An
+    API name that merely CONTAINS a digit (`snapshot_v1()`) is a token,
+    not a claim.
+  - The snapshot version is now named exactly ONCE in the guide: one
+    current number, everywhere.
+
 - THE BENCH MEASURED NOTHING in two rows, and the document contradicted
   itself because of it. `process_token.to_bytes()` published 7.6 ns and
   `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32

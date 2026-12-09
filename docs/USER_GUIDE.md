@@ -326,7 +326,7 @@ Contract: the watcher MUST NOT kill the worker thread or drop its
 guard from outside (poisoned mutexes, leaked allocator state). On a
 missed pulse it drives iron to safe state past the thread and reports
 via `node.note_pulse_stall(lag_ms)` — the lag lands in `SnapshotV1`
-(pulse fields; the frame is v8) and fires
+(the pulse fields) and fires
 `AnomalyKind::PulseStall`, so the post-mortem dump answers lag with
 `[DIAG 0x… <node> pulse_stall <lag>%]`. The worker settles itself at
 its next `check_timeout`.
@@ -502,13 +502,14 @@ duty: without it, `max_in_flight(1)` would be an empty word, and two
 threads would shred the protected resource.
 
 But `std::thread::spawn` **does not wait** for the worker to finish
-its work — it asks the kernel to create a thread and returns in ~0.1 ms.
-So the outer `scoped` guards the 0.1 ms of *creating* the thread, not
-the *hours* of its work:
+its work — it asks the kernel to create a thread and returns as soon as the
+thread exists. So the outer `scoped` guards the *creation* of the thread,
+not the work itself:
 
-* worker wakes up in the first 0.1 ms → hits the locked door → dies;
-* worker wakes up at 0.2 ms → door is open, but then why was `scoped`
-  there at all? You guarded the spawn call, never the worker loop.
+* the worker wakes up before the door is open → it hits the locked door
+  and dies;
+* the worker wakes up after the door is open → fine, but then why was
+  `scoped` there at all? You guarded the spawn call, never the worker loop.
 
 ### The iron law: WHO DOES THE WORK TAKES THE SLOT
 
@@ -2625,7 +2626,7 @@ let (_event, profile, verdict) = guard.commit_enveloped(payload_bytes);
   gets `TimeVerdict::Inside`. The payload half is exact for any guard.
 * Floor misses tick `SnubberStats::envelope_underflows`, ceiling misses tick
   `envelope_overflows`. Neither feeds the breaker, neither changes
-  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B frame is v8).
+  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B snapshot frame).
 * An underflow is the silent-skip signal: work returned faster or smaller
   than promised, so the cache was stale or the loop never ran.
 * `pad_to_floor(wall_us)` / `pad_payload_to_floor(bytes)` raise a value to
@@ -3121,7 +3122,7 @@ never disagree with the chapter map above.
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
 | `IdlePark::park` (`SpinPark`/firmware `wfi`/`wfe`) | 1.5 / core | structural: 0% CPU by design | 0%-CPU park: `Condvar` on `std`, `wfi`/`wfe` impl on firmware (`wfe` needs `SEVONPEND=1` at boot) |
 | `WdtSink::feed` / `NoWdt` | 1.5 / core | structural: no-op on std | Stroke HW WDT on firmware (same `kick()` feeds it) |
-| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (pulse fields; frame is v8) + `AnomalyKind::PulseStall` |
+| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (the pulse fields) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard); admissions refuse lock-free above soft |
 | `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware; `hard < soft` clamps up |
 | `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window; `Advisory { projected_growth_kb }` names a steep partial window without latching; `Warming` / `Stable` / `Sawtooth` name the rest |
