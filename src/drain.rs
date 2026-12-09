@@ -123,9 +123,13 @@ pub struct ProcessToken {
 ///
 /// The ring is the REPLAY detector's memory: an arm that names a task id
 /// the drain already settled is a re-arm of a settled id. Bounded on
-/// purpose -- the last [`SETTLED_RING_MAX`] settlements are what a captured
-/// frame can replay, and a drain that remembered everything would grow
-/// without limit.
+/// purpose -- and the bound IS the scope of the detector: it is a
+/// NEIGHBOURHOOD check over the last [`SETTLED_RING_MAX`] settlements of
+/// THIS drain, NOT a lineage-lifetime guarantee. An id that has fallen out
+/// of the window is not detected at all: a captured frame replayed after
+/// `SETTLED_RING_MAX` newer settlements arms normally, uncounted and
+/// unmarked. A drain that remembered everything would grow without limit
+/// -- the long tail belongs to the app's own id discipline.
 pub const SETTLED_RING_MAX: usize = 64;
 
 const _: () = assert!(
@@ -140,6 +144,10 @@ const _: () = assert!(
 /// REPLAY -- a captured frame, re-sent. An app that REUSES task ids (a
 /// fixed id in a loop) sees a legitimate re-arm flagged instead, so the
 /// strict reaction is opt-in.
+///
+/// The FACT is a NEIGHBOURHOOD fact: the drain remembers the last
+/// [`SETTLED_RING_MAX`] settled ids, so an id that has fallen out of that
+/// window is not a re-arm the drain can see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReplayPolicy {
     /// Arm it anyway, marked as a re-arm of a settled id.
@@ -153,9 +161,13 @@ pub enum ReplayPolicy {
     /// Do NOT arm it: the transaction is already settled, so scheduling a
     /// rescue for it would be a duplicate rollback.
     ///
-    /// The app asserts that its task ids are used once per lineage. The
-    /// frame is still counted and kept (`replayed_arms`,
-    /// `take_replayed_tokens`) -- refused, never silent.
+    /// The app asserts that its task ids are not REUSED inside the last
+    /// [`SETTLED_RING_MAX`] settlements of this drain -- that is the whole
+    /// scope of the check. It is NOT a lineage-lifetime guarantee: an id
+    /// that fell out of the window is not seen at all, so this policy
+    /// cannot refuse it. The frame is still counted and kept
+    /// (`replayed_arms`, `take_replayed_tokens`) -- refused, never
+    /// silent.
     Refuse,
 }
 

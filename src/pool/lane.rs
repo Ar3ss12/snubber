@@ -252,9 +252,11 @@ impl PoolLane {
     /// Set the replay policy for this lane's drain.
     ///
     /// [`ReplayPolicy::Refuse`] is the strict reaction (no rescue is
-    /// scheduled for a re-arm of a settled id) and it ASSERTS that the
-    /// app's task ids are used once per lineage. [`ReplayPolicy::Arm`]
-    /// keeps the rescue and marks it.
+    /// scheduled for a re-arm of a settled id it SEES) and it ASSERTS that
+    /// the app's task ids are not reused inside the last
+    /// [`SETTLED_RING_MAX`](crate::SETTLED_RING_MAX) settlements of this
+    /// lane's drain -- the window, not the lineage, is the scope.
+    /// [`ReplayPolicy::Arm`] keeps the rescue and marks it.
     pub fn set_replay_policy(&self, policy: ReplayPolicy) {
         let state = self.state();
         if let Some(drain) = state.drain.as_ref() {

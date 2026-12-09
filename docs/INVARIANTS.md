@@ -1221,6 +1221,14 @@ VISIBLE and leave the MEANING to the app.
   (`RescuedToken::replayed`).
 - Only a commit that REALLY settled an arm enters the ring: a commit for
   an unknown task must not poison the detector.
+- The ring is a WINDOW, and the window IS the scope of the detector: it
+  sees the last `SETTLED_RING_MAX` (64) settled ids of THIS drain and
+  nothing older. An id that has fallen out of the window is not detected
+  at all -- a captured frame replayed after 65 newer settlements arms
+  normally, uncounted and unmarked, and `ReplayPolicy::Refuse` cannot
+  refuse what it cannot see. It is a NEIGHBOURHOOD detector (an immediate
+  repeat inside the last 64 commits), NOT a lineage-lifetime guarantee:
+  the long tail belongs to the app's own id discipline.
 - The crate states the FACT and never the MEANING. An app that REUSES
   task ids (a fixed id in a loop) sees a legitimate re-arm flagged, so the
   strict reaction (`ReplayPolicy::Refuse`) is OPT-IN. The default
@@ -1235,8 +1243,9 @@ VISIBLE and leave the MEANING to the app.
 Verification: `tests/misuse_replay.rs` (the fact is counted and marked,
 the strict policy refuses WITHOUT losing the fact, a reused id keeps its
 rescue by default, an unknown commit does not poison the ring, the window
-is bounded, a captured authenticated frame re-arms the transaction, the
-pool lane forwards the fact and the policy).
+is bounded, a replay OUTSIDE the window is not detected at all, a captured
+authenticated frame re-arms the transaction, the pool lane forwards the
+fact and the policy).
 
 ### Invariant 41: a public-surface break is DECLARED, not promised
 

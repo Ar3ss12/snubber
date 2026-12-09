@@ -124,6 +124,28 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE REPLAY DETECTOR IS A WINDOW, not a lineage-lifetime guarantee --
+  and the published text now says so.** `ReplayPolicy::Refuse` was
+  documented as a LIFETIME guarantee for the app's task ids. The
+  ring behind it holds the last `SETTLED_RING_MAX` (64) settled ids of
+  ONE drain: an id that has fallen out of that window is not a re-arm the
+  crate can SEE. A captured frame replayed after 65 newer settlements arms
+  normally -- no count, no mark, no refusal. The CODE was always honest
+  (`tests/misuse_replay.rs::only_the_last_settlements_are_remembered`
+  pinned the window); the PROSE was not. The guide (the threat model and
+  the API table), the `ReplayPolicy` rustdoc, the pool lane's rustdoc, the
+  example and this file now name the scope: a NEIGHBOURHOOD check over
+  the last 64 commits, and the long tail belongs to the app's own id
+  discipline.
+  - The hole is now a TEST as well:
+    `tests/misuse_replay.rs::a_replay_outside_the_window_is_not_detected_at_all`
+    drives the exact scenario -- under `ReplayPolicy::Refuse`, a frame
+    captured before the window opened arms normally, uncounted and
+    unmarked.
+  - `tests/doc_sync.rs::test_the_replay_detector_is_published_as_a_window_not_a_lifetime`
+    is the tripwire: no published doc and no rustdoc may promise "used
+    once per lineage" again.
+
 - THE BENCH MEASURED NOTHING in two rows, and the document contradicted
   itself because of it. `process_token.to_bytes()` published 7.6 ns and
   `ProcessToken::write_to` 2.0 ns for a 44-byte frame whose BITWISE CRC32
@@ -246,7 +268,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **872 passed / 0 failed / 7 ignored** (83 unit + 747
+The suite is now **874 passed / 0 failed / 7 ignored** (83 unit + 749
 integration in 99 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09
@@ -479,7 +501,8 @@ carry, so the REPLAY became a FACT the app can see and judge.
 - `ReplayPolicy` -- what a drain does with an arm that names an ALREADY
   SETTLED task id: `Arm` (the default) keeps the rescue and MARKS it,
   `Refuse` schedules NO rescue for it (opt-in: it ASSERTS that the app's
-  task ids are used once per lineage).
+  task ids are not reused inside the last `SETTLED_RING_MAX` settlements of
+  that drain -- the window, not the lineage, is the scope).
 - `RescuedToken` -- the rescued token plus the mark `replayed`. The token
   itself stays 40 B (the wire contract pins it), so the mark rides in the
   WRAPPER; its `Deref` keeps the old field access (`token.task`) working.

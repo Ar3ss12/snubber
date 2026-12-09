@@ -1211,10 +1211,12 @@ struct DrainState {
     /// Task ids this drain has ALREADY settled (bounded window).
     ///
     /// The REPLAY detector's memory: an arm naming one of them is a
-    /// re-arm of a settled id. Bounded on purpose -- the last
-    /// [`SETTLED_RING_MAX`] settlements are what a captured frame can
-    /// replay, and a drain that remembered everything would grow without
-    /// limit.
+    /// re-arm of a settled id. Bounded on purpose -- and the bound IS the
+    /// scope: the last [`SETTLED_RING_MAX`] settlements are all a captured
+    /// frame can replay INSIDE the window. After that many newer
+    /// settlements the id falls out, and the replay arms normally,
+    /// unmarked and uncounted. A drain that remembered everything would
+    /// grow without limit -- the long tail is the app's own id discipline.
     settled: Vec<u64>,
     /// Where the next settled id lands once the ring is full.
     settled_pos: usize,
@@ -1633,9 +1635,12 @@ impl PipeDrain {
     /// an already settled task id.
     ///
     /// [`ReplayPolicy::Refuse`] is the strict reaction (no rescue is
-    /// scheduled for a re-arm) and it ASSERTS that the app's task ids are
-    /// used once per lineage -- an app that reuses ids would lose a live
-    /// rescue. [`ReplayPolicy::Arm`] keeps the rescue and marks it.
+    /// scheduled for a re-arm it SEES) and it ASSERTS that the app's task
+    /// ids are not reused inside the last [`SETTLED_RING_MAX`] settlements
+    /// of this drain -- the window, not the lineage, is the scope. An app
+    /// that reuses ids inside the window would lose a live rescue; an id
+    /// that fell out of the window is not seen at all.
+    /// [`ReplayPolicy::Arm`] keeps the rescue and marks it.
     pub fn set_replay_policy(&self, policy: ReplayPolicy) {
         let mut state = match self.inner.state.lock() {
             Ok(guard) => guard,
@@ -1927,8 +1932,9 @@ fn apply_token(state: &mut DrainState, token: ProcessToken, now_ms: u64) {
                 state.replay_tokens.remove(0);
             }
             if state.replay_policy == ReplayPolicy::Refuse {
-                // The app asserts its task ids are used once per lineage:
-                // this arm is a replay, so NO rescue is scheduled for it.
+                // The app asserts its task ids are not reused inside the
+                // last SETTLED_RING_MAX settlements: this arm is a replay,
+                // so NO rescue is scheduled for it.
                 // Counted and kept -- refused, never silent.
                 return;
             }

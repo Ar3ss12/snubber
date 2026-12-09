@@ -152,6 +152,46 @@ fn only_the_last_settlements_are_remembered() {
     );
 }
 
+/// The LIMIT of the detector, stated as a fact: the ring is a WINDOW over
+/// the last `SETTLED_RING_MAX` settlements of THIS drain. A frame captured
+/// before the window opened is armed NORMALLY -- no count, no mark, a
+/// rescue scheduled -- and `ReplayPolicy::Refuse` does not refuse it
+/// either: the crate cannot refuse what it cannot see.
+///
+/// This is the scenario the threat model (B) names: an attacker with a
+/// captured frame waits for 65 normal transactions, and the replay lands
+/// clean. The window is the whole scope of the detector, and the long tail
+/// belongs to the app's own id discipline.
+#[test]
+fn a_replay_outside_the_window_is_not_detected_at_all() {
+    let drain = PipeDrain::manual();
+    drain.set_replay_policy(ReplayPolicy::Refuse);
+
+    drain.feed(&arm(1));
+    drain.feed(&commit(1));
+    // 64 newer settlements push the id out of the window.
+    for task in 2..=snubber::SETTLED_RING_MAX as u64 + 1 {
+        drain.feed(&arm(task));
+        drain.feed(&commit(task));
+    }
+
+    drain.feed(&arm(1)); // the CAPTURED frame, replayed late
+    assert_eq!(
+        drain.replayed_arms(),
+        0,
+        "the id fell out of the window: there is no fact to state"
+    );
+    let rescued = drain
+        .take_armed()
+        .expect("the late replay arms normally -- even the strict policy cannot see it");
+    assert_eq!(rescued.task, 1);
+    assert!(
+        !rescued.replayed,
+        "no mark either: the detector is a NEIGHBOURHOOD check over the \
+         last 64 settlements, not a lineage-lifetime guarantee"
+    );
+}
+
 #[test]
 fn a_captured_authenticated_frame_re_arms_the_transaction() {
     // The real attack: the keyed wire verifies the captured frame AGAIN,

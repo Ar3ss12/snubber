@@ -4314,3 +4314,35 @@ fn test_the_lease_capacity_contract_is_stated_where_it_is_read() {
         "TRIPWIRE FIRED: the invariant catalogue lost the lease capacity invariant."
     );
 }
+
+/// The replay detector is a NEIGHBOURHOOD check over the last
+/// `SETTLED_RING_MAX` (64) settlements of ONE drain -- NOT a
+/// lineage-lifetime guarantee. The published prose must not promise what
+/// the ring cannot deliver.
+#[test]
+fn test_the_replay_detector_is_published_as_a_window_not_a_lifetime() {
+    for doc in [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/USER_GUIDE.md",
+        "docs/INVARIANTS.md",
+        "src/drain.rs",
+        "src/supervisor.rs",
+        "src/pool/lane.rs",
+    ] {
+        let text =
+            std::fs::read_to_string(doc).unwrap_or_else(|err| panic!("cannot read {doc}: {err}"));
+        assert!(
+            !text.contains("used once per lineage"),
+            "TRIPWIRE FIRED: {doc} promises \"your task ids are used once per lineage\" -- \
+             the ring is a WINDOW over the last SETTLED_RING_MAX (64) settlements of ONE \
+             drain, so a captured frame replayed after 65 newer settlements is NOT \
+             detected at all: no count, no mark, the arm arms normally."
+        );
+    }
+    let guide = std::fs::read_to_string("docs/USER_GUIDE.md").expect("guide");
+    assert!(
+        guide.contains("SETTLED_RING_MAX"),
+        "TRIPWIRE FIRED: the guide must NAME the window the detector can see."
+    );
+}

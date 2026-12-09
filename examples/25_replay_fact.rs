@@ -13,7 +13,9 @@
 //! * the REACTION is the app's (`ReplayPolicy`): `Arm` keeps the rescue
 //!   (the default -- a lost rescue is worse than a duplicate compensation,
 //!   and the compensation is idempotent by contract), `Refuse` schedules
-//!   none (opt-in: it asserts your task ids are used once per lineage).
+//!   none (opt-in: it asserts your task ids are not reused inside that
+//!   64-settlement window -- a NEIGHBOURHOOD check, not a lineage-lifetime
+//!   guarantee).
 //!
 //! The crate never calls a re-arm an ATTACK: an app that REUSES task ids
 //! (a fixed id in a loop) sees a legitimate re-arm flagged instead. The
