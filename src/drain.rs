@@ -237,7 +237,7 @@ pub const OP_COMMIT: u32 = 0;
 /// any 40 B frame (token/commit/heartbeat) proves the worker pumps.
 pub const OP_HEARTBEAT: u32 = 1;
 
-/// Cold snapshot marker: worker flushed a 512 B `SnapshotV1` out of band
+/// Cold snapshot marker: worker flushed a 512 B `Snapshot` out of band
 /// (file, sidecar pipe, crash dump). The supervisor treats it as
 /// diagnostics, never as an armed token — arms nothing, clears nothing.
 pub const OP_SNAPSHOT: u32 = 2;

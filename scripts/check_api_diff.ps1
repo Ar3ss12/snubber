@@ -179,7 +179,7 @@ try {
         # bare lowercase word: a removed inherent method is printed as
         # `HandleWatch::leaks, previously in file ...` with no kind prefix, and
         # a new field of an exhaustively constructible struct arrives as
-        # `field SnapshotV1.tape in <path>:<line>` with no "previously" clause.
+        # `field Snapshot.tape in <path>:<line>` with no "previously" clause.
         # A changed ARITY arrives in a fourth shape: `Type::method takes N
         # parameters in <path>:<line>, but now takes M parameters in ...`.
         $Reported = @($LogText -split "`r?`n" |

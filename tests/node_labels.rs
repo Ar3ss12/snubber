@@ -9,7 +9,7 @@
 
 use snubber::{
     diagnostic_line, find_anomalies_for_snapshot, AnomalyPolicy, FaultKind, NodeLabel, NodeSet,
-    SnapshotV1, SnubberNode, NODE_LABEL_PREFIX, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
+    Snapshot, SnubberNode, NODE_LABEL_PREFIX, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
     SNAPSHOT_LABEL_OFFSET, SNAPSHOT_LEN,
 };
 use std::collections::HashSet;
@@ -103,7 +103,7 @@ fn the_frame_carries_the_node_name() {
         "the name bytes are IN the frame"
     );
 
-    let back = SnapshotV1::decode(&bytes).expect("the frame decodes");
+    let back = Snapshot::decode(&bytes).expect("the frame decodes");
     assert_eq!(back.node_label, snap.node_label, "the label round-trips");
     assert_eq!(back.node_label.as_str(), "shard-07");
 }

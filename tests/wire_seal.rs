@@ -6,7 +6,7 @@
 //! spurious rollback), and the real frame was swallowed. With the seal,
 //! text is not a frame — it is dropped, counted, and never armed.
 
-use snubber::diagnostics::SnapshotV1;
+use snubber::diagnostics::Snapshot;
 use snubber::{AuthKey, PipeDrain, ProcessToken};
 
 /// A plain log line carrying the magic must never arm the drain.
@@ -33,10 +33,10 @@ fn a_log_line_carrying_the_magic_never_arms() {
 /// scanner does not even see it as a frame candidate.
 #[test]
 fn a_snapshot_frame_in_the_token_pipe_never_arms() {
-    let snap = SnapshotV1 {
+    let snap = Snapshot {
         total_started: 1234,
         committed: 1200,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     let bytes = snap.encode();
 
@@ -67,10 +67,10 @@ fn the_snapshot_magic_is_not_the_token_magic() {
 /// real frame is the only frame.
 #[test]
 fn a_snapshot_frame_after_a_sealed_frame_changes_nothing() {
-    let snap = SnapshotV1 {
+    let snap = Snapshot {
         total_started: 1234,
         committed: 1200,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
 
     let drain = PipeDrain::manual();

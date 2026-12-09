@@ -7,7 +7,7 @@
 use snubber::{
     assert_no_anomalies, crc32_ieee, diagnostic_line, find_anomalies, find_anomalies_for_snapshot,
     print_health, write_diagnostic_line, write_health, write_triage, AnomalyKind, AnomalyPolicy,
-    FaultKind, FaultPolicy, FaultRecord, NodeSet, SnapshotError, SnapshotV1, SnubberNode,
+    FaultKind, FaultPolicy, FaultRecord, NodeSet, Snapshot, SnapshotError, SnubberNode,
     SnubberStats, TelemetrySink, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_MAGIC,
     SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION, TOKEN_MAGIC,
 };
@@ -46,7 +46,7 @@ fn snapshot_codec_round_trips() {
         &TOKEN_MAGIC,
         "the snapshot frame must not share the token magic"
     );
-    let back = SnapshotV1::decode(&bytes).expect("decode own frame");
+    let back = Snapshot::decode(&bytes).expect("decode own frame");
     assert_eq!(back, snap);
 }
 
@@ -55,13 +55,13 @@ fn snapshot_codec_round_trips() {
 /// would still decode clean and tell a smaller story than what happened.
 #[test]
 fn the_flight_tape_survives_the_frame_round_trip() {
-    let mut wrapped = SnapshotV1::default();
+    let mut wrapped = Snapshot::default();
     for code in 1u32..=8 {
         wrapped
             .tape
             .record_code(u64::from(code), 100 + u64::from(code), code);
     }
-    let back = SnapshotV1::decode(&wrapped.encode()).expect("v7 round-trip");
+    let back = Snapshot::decode(&wrapped.encode()).expect("v7 round-trip");
     assert_eq!(back, wrapped, "the frame restores the tape byte-for-byte");
     assert_eq!(
         back.tape.iter().map(|e| e.code).collect::<Vec<u32>>(),
@@ -70,9 +70,9 @@ fn the_flight_tape_survives_the_frame_round_trip() {
     );
     assert_eq!(back.tape.newest().map(|e| e.code), Some(8));
 
-    let mut partial = SnapshotV1::default();
+    let mut partial = Snapshot::default();
     partial.tape.record_code(4, 77, 12);
-    let back = SnapshotV1::decode(&partial.encode()).expect("partial-tape round-trip");
+    let back = Snapshot::decode(&partial.encode()).expect("partial-tape round-trip");
     assert_eq!(back.tape.len(), 1);
     assert_eq!(
         back.tape.oldest().map(|e| (e.epoch, e.task_id, e.code)),
@@ -84,7 +84,7 @@ fn the_flight_tape_survives_the_frame_round_trip() {
 /// or cursor outside the ring. Decode clamps instead of trusting the bytes.
 #[test]
 fn a_hostile_tape_cursor_stays_inside_the_ring() {
-    let mut snap = SnapshotV1::default();
+    let mut snap = Snapshot::default();
     snap.tape.record_code(1, 1, 1);
     let mut bytes = snap.encode();
     bytes[SNAPSHOT_TAPE_OFFSET] = 200;
@@ -92,7 +92,7 @@ fn a_hostile_tape_cursor_stays_inside_the_ring() {
     let crc = crc32_ieee(&bytes[..SNAPSHOT_CRC_RANGE]);
     bytes[SNAPSHOT_CRC_RANGE..].copy_from_slice(&crc.to_le_bytes());
 
-    let mut back = SnapshotV1::decode(&bytes).expect("a CRC-valid frame decodes");
+    let mut back = Snapshot::decode(&bytes).expect("a CRC-valid frame decodes");
     assert_eq!(
         back.tape.len(),
         SNAPSHOT_TAPE_CAP,
@@ -115,7 +115,7 @@ fn snapshot_rejects_tampering() {
     let mut bytes = snap.encode();
     // Flip a payload byte: CRC must fail — and name itself `BadCrc`.
     bytes[42] ^= 0xFF;
-    match SnapshotV1::decode(&bytes) {
+    match Snapshot::decode(&bytes) {
         Err(SnapshotError::BadCrc { want, got }) => {
             assert_ne!(want, got, "a flipped payload byte must move the CRC");
         }
@@ -124,7 +124,7 @@ fn snapshot_rejects_tampering() {
     // Corrupt magic: hard refusal named `BadMagic`.
     let mut bad = snap.encode();
     bad[0] = b'X';
-    match SnapshotV1::decode(&bad) {
+    match Snapshot::decode(&bad) {
         Err(SnapshotError::BadMagic) => {}
         other => panic!("expected BadMagic for a magic flip, got {other:?}"),
     }
@@ -136,13 +136,13 @@ fn snapshot_rejects_tampering() {
     let crc = crc32_ieee(&legacy[..SNAPSHOT_CRC_RANGE]);
     legacy[SNAPSHOT_CRC_RANGE..].copy_from_slice(&crc.to_le_bytes());
     assert!(
-        SnapshotV1::decode(&legacy).is_ok(),
+        Snapshot::decode(&legacy).is_ok(),
         "a pre-split snapshot must still load"
     );
     // Bump the version word: refusal named `BadVersion` (carries the read version).
     let mut newer = snap.encode();
     newer[4] = newer[4].wrapping_add(1);
-    match SnapshotV1::decode(&newer) {
+    match Snapshot::decode(&newer) {
         Err(SnapshotError::BadVersion(v)) => {
             assert_ne!(v, SNAPSHOT_VERSION, "read version must differ");
         }
@@ -156,12 +156,12 @@ fn snapshot_v1_codec_roundtrip_with_catastrophic_anomalies() {
     stats.reported[FaultKind::Panic.index()] = 3;
     stats.stale_epochs_rejected = 1;
 
-    let snap = SnapshotV1::from_stats(&stats, 42);
+    let snap = Snapshot::from_stats(&stats, 42);
     assert_eq!(snap.catastrophic_faults(), 3);
 
     // Verify binary roundtrip:
     let bytes = snap.encode();
-    let decoded = SnapshotV1::decode(&bytes).expect("CRC and version must hold");
+    let decoded = Snapshot::decode(&bytes).expect("CRC and version must hold");
     assert_eq!(decoded.catastrophic_faults(), 3);
     assert_eq!(decoded.generation, 42);
 
@@ -385,7 +385,7 @@ fn pulse_stall_lands_in_snapshot_and_anomaly() {
     assert_eq!(snap.pulse_stalls, 2);
     assert_eq!(snap.max_pulse_lag_ms, 2400);
     let bytes = snap.encode();
-    let back = SnapshotV1::decode(&bytes).expect("current-version frame decodes");
+    let back = Snapshot::decode(&bytes).expect("current-version frame decodes");
     assert_eq!(back, snap);
 
     // Anomaly scan fires PulseStall even on an idle node (no min_sample).
@@ -406,16 +406,16 @@ fn pulse_stall_lands_in_snapshot_and_anomaly() {
 fn snapshot_diff_is_saturating_and_classified() {
     let mut panics = [0u64; FaultKind::COUNT];
     panics[FaultKind::Panic.index()] = 1;
-    let before = SnapshotV1 {
+    let before = Snapshot {
         total_started: 10,
         committed: 8,
         bulkhead_rejections: 2,
         reported: panics,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
 
     panics[FaultKind::Panic.index()] = 2;
-    let after = SnapshotV1 {
+    let after = Snapshot {
         total_started: 15,
         committed: 12,
         bulkhead_rejections: 3,
@@ -423,7 +423,7 @@ fn snapshot_diff_is_saturating_and_classified() {
         pulse_stalls: 1,
         max_pulse_lag_ms: 40,
         breaker_state: 2,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
 
     let diff = before.diff(&after);
@@ -455,19 +455,19 @@ fn snapshot_diff_is_saturating_and_classified() {
 
 #[test]
 fn triage_card_renders_verdicts() {
-    let clean = SnapshotV1::default();
+    let clean = Snapshot::default();
     let mut text = String::new();
     write_triage(&mut text, &snubber::NodeLabel::new("idle"), &clean).expect("fmt::Write");
     assert!(text.contains("verdict=OK"));
     assert!(text.contains("breaker  CLOSED"));
 
-    let hot = SnapshotV1 {
+    let hot = Snapshot {
         total_started: 100,
         committed: 95,
         bulkhead_rejections: 4,
         rate_rejected: 1,
         breaker_state: 1,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     text.clear();
     write_triage(&mut text, &snubber::NodeLabel::new("hot"), &hot).expect("fmt::Write");
@@ -476,9 +476,9 @@ fn triage_card_renders_verdicts() {
     assert!(text.contains("admits   105"));
     assert!(text.contains("95 / 90%"));
 
-    let burned = SnapshotV1 {
+    let burned = Snapshot {
         implicit_drops: 3,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     text.clear();
     write_triage(&mut text, &snubber::NodeLabel::new("burned"), &burned).expect("fmt::Write");
@@ -488,7 +488,7 @@ fn triage_card_renders_verdicts() {
 
 #[test]
 fn triage_card_shows_the_flight_tape_tail() {
-    let mut snap = SnapshotV1::default();
+    let mut snap = Snapshot::default();
     snap.tape.record_code(4, 77, 12);
     let mut text = String::new();
     write_triage(&mut text, &snubber::NodeLabel::new("tape"), &snap).expect("fmt::Write");
@@ -498,7 +498,7 @@ fn triage_card_shows_the_flight_tape_tail() {
     write_triage(
         &mut text,
         &snubber::NodeLabel::new("tape"),
-        &SnapshotV1::default(),
+        &Snapshot::default(),
     )
     .expect("fmt::Write");
     assert!(text.contains("tape     events=0 last=none"), "{text}");

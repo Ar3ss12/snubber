@@ -119,7 +119,7 @@ fn soft_drain_refuses_then_digest_handoff_revives_next_generation() {
     assert_eq!(EnterError::MemoryPressure.retry_after_ms(), 1000);
 
     // Drain complete: pack the app checkpoint into the 64 B handoff digest.
-    let snapshot = snubber::SnapshotV1::from_stats(&stats, 1);
+    let snapshot = snubber::Snapshot::from_stats(&stats, 1);
     let mut bytes = [0u8; STATE_LEN];
     bytes[..64].copy_from_slice(&snapshot.encode()[..64]);
     let digest = StateDigest::new(bytes);

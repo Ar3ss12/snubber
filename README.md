@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   * **Layer 2: Concurrency Bulkhead:** Admission is capped; the breaker fails fast instead of queueing. The fast path claims its slot with one compare-exchange and never takes the node mutex, and so does the successful settle. `SnubberNode`, presets, token buckets, sliding-window breakers, priority preemption (`PreemptPolicy`: `BackgroundOnly` by default, opt-in `StrictSenior`), `passthrough` canary transit, external memory limits and opt-in execution profiles.
   * **Layer 3: Runtime-Agnostic Async:** One parked waker per wait; any executor drives it, with no runtime dependency. `enter_async_auto`, `settle_async`, `scoped_async` (the honest `Err` compensates IN PLACE, with the slot held), `enter_paced_async`, a bounded reaper mailbox whose `recv_async()` parks the task on a waker -- no `spawn_blocking`, no runtime type, zero CPU while it waits -- a delivery that carries the bulkhead slot, so the slot comes home only when the compensation is done, and the flag that tells the reaper a compensation was cut short (a half-applied one is never silent) -- and `AsyncResource`, the typed hand-off that lets a resource outlive a cancelled stack -- plus the VISIBILITY: the reaper acknowledges the compensation, the node counts what it could not prove, and a node-bound resource channel keeps the pending teardowns in the node's own column, so the shutdown barrier waits for them.
   * **Layer 4: Process Supervisor:** The supervisor owns the child process; the drain classifies its wire frames. `PipeDrain` with three drivers (`spawn`, `drain_sync`, `feed` + `finish`), framed tokens, generation bumps, `RestartTracker` backoff, memory euthanasia, preventive rotation with a state hand-off (`Rotation` / `RotationHandoff`), `WorkerPool` and rank-ordered teardown (`RankedNode` / `RankedSet`).
-  * **Layer 5: Diagnostics & Health:** One 512-byte snapshot answers whether the system is healthy. `SnapshotV1`, anomaly detection, `SnapshotDiff`, the ASCII triage card and `assert_no_anomalies!()` -- the node-level gate, which also sees what the fixed snapshot cannot carry: a compensation nobody proved, a teardown nobody proved finished.
+  * **Layer 5: Diagnostics & Health:** One 512-byte snapshot answers whether the system is healthy. `Snapshot`, anomaly detection, `SnapshotDiff`, the ASCII triage card and `assert_no_anomalies!()` -- the node-level gate, which also sees what the fixed snapshot cannot carry: a compensation nobody proved, a teardown nobody proved finished.
 
 ---
 
@@ -173,7 +173,7 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 * **A hang gets a verdict.** A monotonic clock plus a CPU-sample fold settles
   a hot `loop {}` as `SpinDetected` and a blocked syscall as `TimedOut` —
   identical rollback, distinct diagnosis, no thread killed.
-* **Health is one fixed frame.** A 512-byte, zero-allocation `SnapshotV1` with
+* **Health is one fixed frame.** A 512-byte, zero-allocation `Snapshot` with
   CRC32 answers whether the system is healthy, and `assert_no_anomalies!()`
   turns that into a CI gate.
 

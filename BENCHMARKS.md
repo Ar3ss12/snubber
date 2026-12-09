@@ -79,7 +79,7 @@ snapshot row it names: an existence check alone let
 | `LeaseChannel::send + try_recv (death notice)` | Layer 3 (`std`) | **~43 ns** | The DEATH NOTICE: the guard fires the event ITSELF on a non-commit exit, after the settle and with no lock held; a full mailbox is booked as `BufferOverflow`, never a silent loss |
 | `AsyncResource drop -> mailbox hand-off` | Layer 3 (`std`) | **~62 ns** | The hand-off a cancelled scope cannot do: the resource MOVES into a bounded typed mailbox on `Drop` and the reaper owns it from there -- the hand-off never blocks, and a full mailbox COUNTS the loss |
 | `static_node.enter + commit` | Layer 2 (`std`) | **~99 ns** | Compile-time capacity assert + bulkhead + auto-commit; the same band as `node.enter`, so the const check costs nothing at run time |
-| `node.note_pulse_stall(lag_ms)` | Layer 2 (`std`) | structural: 1 atomic max | Missed heartbeat lands in `SnapshotV1` (the pulse fields) + `AnomalyKind::PulseStall` |
+| `node.note_pulse_stall(lag_ms)` | Layer 2 (`std`) | structural: 1 atomic max | Missed heartbeat lands in `Snapshot` (the pulse fields) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used)` | Layer 2 (`std`, cold) | structural: 1 lock + 1 atomic store | External memory sample → soft/hard verdict; admissions refuse lock-free above soft |
 | `process_token.to_bytes()` | Layer 4 (`core`) | **~53.0 ns** | 44-byte framed wire serialization (`to_le_bytes`) |
 | `ProcessToken::from_bytes()` | Layer 4 (`core`) | **~52.4 ns** | 40-byte body parse, no allocation |
@@ -108,7 +108,7 @@ snapshot row it names: an existence check alone let
 | `write_triage(card)` | Layer 5 (`std`, cold) | **~661 ns** | One ASCII verdict card into a `String` (`fmt::Write`), the same call the exit triage file makes |
 | `write_triage_node(card + live columns)` | Layer 5 (`std`, cold) | **~827 ns** | The live triage card: the ASCII verdict card PLUS the node's own columns (compensated / uncompensated deliveries, unfinished teardowns) -- CRIT when the protection broke |
 | `find_anomalies_for_node (the node-level gate)` | Layer 5 (`std`, cold) | **~77 ns** | The NODE-level scan: the snapshot verdict PLUS the node's own live columns -- the gate that can SEE what the fixed 512-byte wire frame cannot carry |
-| `NodeSet::snapshots` (4 registered nodes) | Layer 5 (`std`, cold) | **~373.4 ns** | The multi-node board: one cold `SnapshotV1` per registered node. The board hands out a fresh vector per call, so the allocation IS the measured API |
+| `NodeSet::snapshots` (4 registered nodes) | Layer 5 (`std`, cold) | **~373.4 ns** | The multi-node board: one cold `Snapshot` per registered node. The board hands out a fresh vector per call, so the allocation IS the measured API |
 | `diagnostic_line` (FNV-1a verdict hash) | Layer 5 (`std`, cold) | **~310 ns** | The one-line verdict a user pastes into a bug report: an FNV-1a hash over the counters plus the anomaly, carrying the node NAME. The line is built per call, so its allocation IS the measured API |
 | `FlightTape<6>::record_code + newest` | Layer 5 (`core`) | **~5.1 ns** | Cold-edge event: one slot write plus the generation stamp, read back with `newest()`; no allocation, no lock |
 | `FlightTape<6>::last_with_code` | Layer 5 (`core`) | **~3.3 ns** | The scan a triage card does per event class: walk the ring backwards looking for one code |

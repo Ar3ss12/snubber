@@ -1,7 +1,7 @@
 //! Cold diagnostics: snapshot codec, anomaly policy, health render, registry.
 //!
 //! Layering (sterility first):
-//! * `core`-only: [`SnapshotV1`] (`#[repr(C)]`, fixed 512 B, LE codec +
+//! * `core`-only: [`Snapshot`] (`#[repr(C)]`, fixed 512 B, LE codec +
 //!   CRC32), [`AnomalyPolicy`], [`AnomalyKind`], [`Anomaly`],
 //!   [`diagnostic_hash`] (FNV-1a), [`write_health`] (`fmt::Write`, no
 //!   alloc), CRC helpers. No `std`, no `alloc`, no threads, no files.
@@ -10,7 +10,7 @@
 //!   [`print_health`], [`diagnostic_line`], `assert_no_anomalies!`.
 //!
 //! The crate gives bytes and math; the APP gives threads, paths and
-//! network. `SnapshotV1::encode` + your own 10-second flusher is the whole "cold layer".
+//! network. `Snapshot::encode` + your own 10-second flusher is the whole "cold layer".
 
 use core::fmt;
 
@@ -25,7 +25,7 @@ use super::{SnubberNode, SnubberStats};
 
 /// Snapshot wire size: exactly 512 bytes, zero-padded, CRC32 in last 4.
 ///
-/// FORMAT CONTRACT: every `SnapshotV1` frame is 512 B — file dumps,
+/// FORMAT CONTRACT: every `Snapshot` frame is 512 B — file dumps,
 /// sidecar pipes and the supervisor's `OP_SNAPSHOT` all assume it.
 pub const SNAPSHOT_LEN: usize = 512;
 
@@ -145,9 +145,9 @@ const _: () = {
     // frame math above is the contract; this bound only catches a struct
     // that grew while the frame math stayed put.
     assert!(
-        core::mem::size_of::<SnapshotV1>()
+        core::mem::size_of::<Snapshot>()
             <= SNAPSHOT_CRC_RANGE + core::mem::size_of::<usize>() * 2,
-        "CRITICAL: SnapshotV1 outgrew the frame plus the tape counters — bump SNAPSHOT_LEN and SNAPSHOT_VERSION"
+        "CRITICAL: Snapshot outgrew the frame plus the tape counters — bump SNAPSHOT_LEN and SNAPSHOT_VERSION"
     );
 };
 
@@ -156,7 +156,7 @@ const _: () = {
 /// app's own flusher thread. The node never touches the filesystem.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SnapshotV1 {
+pub struct Snapshot {
     /// Total guards armed (`total_started`).
     pub total_started: u64,
     /// Clean commits.
@@ -231,7 +231,7 @@ pub struct SnapshotV1 {
     pub node_label: NodeLabel,
 }
 
-impl SnapshotV1 {
+impl Snapshot {
     /// Catastrophic fault count: panic + timeout +
     /// process-died reports + implicit drops.
     #[must_use]
@@ -475,7 +475,7 @@ impl SnapshotV1 {
     /// Build from a live stats snapshot (cold path: call on a cached
     /// `stats()`, never per-CPS). `generation`: supervisor lineage or 0.
     /// The tape comes back empty; the app records its own events into
-    /// [`SnapshotV1::tape`] before `encode`.
+    /// [`Snapshot::tape`] before `encode`.
     #[cfg(feature = "std")]
     #[must_use]
     pub fn from_stats(stats: &super::SnubberStats, generation: u64) -> Self {
@@ -581,7 +581,7 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 /// FNV-1a 32-bit over node name + snapshot counters: the one-line
 /// diagnosis hash for bug reports (`[DIAG 0x8FA3 ...]`). `core`-only.
 #[must_use]
-pub fn diagnostic_hash(node: &NodeLabel, snap: &SnapshotV1) -> u32 {
+pub fn diagnostic_hash(node: &NodeLabel, snap: &Snapshot) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     let mut mix = |b: u8| {
         h ^= b as u32;
@@ -781,7 +781,7 @@ fn percent_of(n: u64, ceiling: u64) -> u8 {
 /// is the `alloc` convenience wrapper.
 pub fn scan_anomalies_for_snapshot<F: FnMut(Anomaly)>(
     node: &NodeLabel,
-    snap: &SnapshotV1,
+    snap: &Snapshot,
     policy: &AnomalyPolicy,
     mut sink: F,
 ) {
@@ -954,7 +954,7 @@ pub fn find_anomalies_for_node(node: &SnubberNode, policy: &AnomalyPolicy) -> Ve
 #[must_use]
 pub fn find_anomalies_for_snapshot(
     node: &NodeLabel,
-    snap: &SnapshotV1,
+    snap: &Snapshot,
     policy: &AnomalyPolicy,
 ) -> Vec<Anomaly> {
     let mut out = Vec::new();
@@ -971,7 +971,7 @@ pub fn find_anomalies(
     stats: &SnubberStats,
     policy: &AnomalyPolicy,
 ) -> Vec<Anomaly> {
-    find_anomalies_for_snapshot(node, &SnapshotV1::from_stats(stats, 0), policy)
+    find_anomalies_for_snapshot(node, &Snapshot::from_stats(stats, 0), policy)
 }
 
 /// Render the 5-line pulse table into any `fmt::Write` (no alloc —
@@ -979,7 +979,7 @@ pub fn find_anomalies(
 pub fn write_health<W: fmt::Write>(
     w: &mut W,
     node: &NodeLabel,
-    snap: &SnapshotV1,
+    snap: &Snapshot,
     policy: &AnomalyPolicy,
 ) -> fmt::Result {
     let total = snap.admission_total();
@@ -1178,7 +1178,7 @@ impl SnapshotDiff {
     }
 }
 
-impl SnapshotV1 {
+impl Snapshot {
     /// Deltas from `self` (earlier) to `later` for the same node.
     ///
     /// All subtraction is saturating, so sampling across a process
@@ -1254,7 +1254,7 @@ fn pressure_name(code: u8) -> &'static str {
 /// faults, shed, pulse, memory, queue, tape. Safe to `fmt::Write` into a
 /// stack buffer or a log sink on a cold path. Percentages use `u128`
 /// and a `total == 0` guard.
-pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &SnapshotV1) -> fmt::Result {
+pub fn write_triage(w: &mut impl fmt::Write, node: &NodeLabel, snap: &Snapshot) -> fmt::Result {
     write_triage_core(w, node, snap, None, None)
 }
 
@@ -1327,7 +1327,7 @@ struct TicketColumns {
 fn write_triage_core(
     w: &mut impl fmt::Write,
     node: &NodeLabel,
-    snap: &SnapshotV1,
+    snap: &Snapshot,
     live: Option<&LiveColumns>,
     tickets: Option<&TicketColumns>,
 ) -> fmt::Result {
@@ -1464,7 +1464,7 @@ fn write_triage_core(
 /// Std convenience: print the pulse table to stderr (dev shortcut /
 /// telemetry console trigger). Cold path — snapshot first, render outside the lock.
 #[cfg(feature = "std")]
-pub fn print_health(node: &NodeLabel, snap: &SnapshotV1, policy: &AnomalyPolicy) {
+pub fn print_health(node: &NodeLabel, snap: &Snapshot, policy: &AnomalyPolicy) {
     let mut buf = StdBuf;
     let _ = write_health(&mut buf, node, snap, policy);
 }
@@ -1487,7 +1487,7 @@ pub fn write_diagnostic_line<W: fmt::Write>(
     w: &mut W,
     node: &NodeLabel,
     anomaly: &Anomaly,
-    snap: &SnapshotV1,
+    snap: &Snapshot,
 ) -> fmt::Result {
     write!(
         w,
@@ -1502,7 +1502,7 @@ pub fn write_diagnostic_line<W: fmt::Write>(
 /// Std convenience: the diagnostic line as a `String` (issue text).
 #[cfg(feature = "std")]
 #[must_use]
-pub fn diagnostic_line(node: &NodeLabel, anomaly: &Anomaly, snap: &SnapshotV1) -> String {
+pub fn diagnostic_line(node: &NodeLabel, anomaly: &Anomaly, snap: &Snapshot) -> String {
     format!(
         "[DIAG 0x{:04X} {} {} {}%]",
         diagnostic_hash(node, snap) & 0xFFFF,
@@ -1564,7 +1564,7 @@ impl<'a> NodeSet<'a> {
 
     /// Cold snapshots of every member node (oldest registration first).
     #[must_use]
-    pub fn snapshots(&self) -> Vec<(NodeLabel, SnapshotV1)> {
+    pub fn snapshots(&self) -> Vec<(NodeLabel, Snapshot)> {
         self.nodes
             .iter()
             .map(|(label, node)| (*label, node.snapshot_v1()))

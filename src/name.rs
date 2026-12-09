@@ -6,7 +6,7 @@
 //! workers, test fixtures). Cloning is one atomic increment on the owned
 //! arm and a plain fat-pointer copy on the static arm.
 //!
-//! Hot telemetry frames (`SnapshotV1`, `FlightSlot`, `Anomaly`, wire
+//! Hot telemetry frames (`Snapshot`, `FlightSlot`, `Anomaly`, wire
 //! headers) stay `Copy` and `&'static str`; only the cold identity carried
 //! by [`FaultRecord`](crate::FaultRecord) and
 //! [`SnubberNode::name`](crate::SnubberNode::name) is dynamic.

@@ -107,7 +107,7 @@ usual rules and counts in `rollback_phase().reentries`, while `Refuse` returns
 ### Invariant 7: Pulse Lag Is Never Silent (Black-Box Trace)
 Every missed `WorkerPulse` verdict recorded via
 `SnubberNode::note_pulse_stall(lag_ms)` lands in the cold frame:
-`SnapshotV1.pulse_stalls` / `max_pulse_lag_ms` (the pulse fields, 512 B kept) and
+`Snapshot.pulse_stalls` / `max_pulse_lag_ms` (the pulse fields, 512 B kept) and
 fires `AnomalyKind::PulseStall` (`pulse_stall`, ignores `min_sample`
 like desync). A post-mortem dump answers "did it lag?" with
 `[DIAG 0x… <node> pulse_stall <lag>%]` instead of "0 errors".
@@ -187,7 +187,7 @@ by an accidental unbounded queue.
   guard from the caller's byte count.
 - A floor or ceiling miss ticks `envelope_underflows` /
   `envelope_overflows` and nothing else: it never feeds the breaker, never
-  changes `SnubberEvent`, never enters the 512 B `SnapshotV1` frame, and
+  changes `SnubberEvent`, never enters the 512 B `Snapshot` frame, and
   never turns a committed transaction into a failure.
 - The harness is deterministic: the same seed produces the same payload
   sequence, and an injected clock produces exact microseconds. A burst is
@@ -375,7 +375,7 @@ The public verdict surface evolves additively and honestly:
   without deadlock.
 - Node identity is dynamic without touching the `Copy` telemetry frames:
   `NodeName::{Static, Owned}` clones as a fat-pointer copy or one `Arc`
-  increment; `SnapshotV1`, `MetricSample` and `Anomaly` carry a
+  increment; `Snapshot`, `MetricSample` and `Anomaly` carry a
   `NodeLabel` — the node NAME inline (23 visible bytes + a hash of the
   full name), so a runtime-named node is visible in the export instead of
   a marker. The wire headers keep `&'static str`.
@@ -385,7 +385,7 @@ The public verdict surface evolves additively and honestly:
   `TOKEN_PAYLOAD_LEN` (28) / `TOKEN_BODY_LEN` (40), `SNAPSHOT_LEN`
   (512), `DEFAULT_EOF_GRACE_MS` (250). Each is compile-asserted in the
   source; changing one is a wire-format version bump. `FaultKind::COUNT`
-  sizes the `SnapshotV1::reported` tail, so a new kind is a snapshot
+  sizes the `Snapshot::reported` tail, so a new kind is a snapshot
   version bump (v6 grew the tail to 14 for `RollbackStall`; the frame
   stays 512 B and older frames refuse as `BadVersion`).
 - The cold frame carries the flight tape: `SNAPSHOT_TAPE_CAP` (6) cells at
@@ -756,7 +756,7 @@ slot accounting, the spawn ceiling).
 
 The telemetry frames carry the node NAME, inline — never a marker.
 
-- `Anomaly`, `MetricSample` and `SnapshotV1` carry a `NodeLabel`: 32 bytes
+- `Anomaly`, `MetricSample` and `Snapshot` carry a `NodeLabel`: 32 bytes
   with a 23-byte readable prefix plus the FNV-1a hash of the FULL name.
   A runtime-named node (`NodeName::Owned`) is visible in the anomaly rows,
   in the metric export and in the post-mortem dump.

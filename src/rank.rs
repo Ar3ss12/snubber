@@ -18,7 +18,7 @@
 use core::fmt;
 
 #[cfg(feature = "std")]
-use crate::{NodeName, SnapshotV1, SnubberNode, SnubberStats};
+use crate::{NodeName, Snapshot, SnubberNode, SnubberStats};
 
 /// One node with a compile-time stop order (higher `RANK` stops first).
 #[derive(Clone, Copy)]
@@ -64,7 +64,7 @@ impl<'a, const RANK: u8> RankedNode<'a, RANK> {
 
     /// Cold snapshot of the wrapped node.
     #[must_use]
-    pub fn snapshot_v1(&self) -> SnapshotV1 {
+    pub fn snapshot_v1(&self) -> Snapshot {
         self.node.snapshot_v1()
     }
 
@@ -115,7 +115,7 @@ impl<'a> RankedEntry<'a> {
 
     /// Cold snapshot of the member node.
     #[must_use]
-    pub fn snapshot_v1(&self) -> SnapshotV1 {
+    pub fn snapshot_v1(&self) -> Snapshot {
         self.node.snapshot_v1()
     }
 

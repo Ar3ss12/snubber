@@ -276,7 +276,7 @@ impl fmt::Display for FaultDetail {
 const _: () = {
     assert!(
         FaultKind::COUNT == 14,
-        "CRITICAL: FaultKind::COUNT drifted — update policy tables + SnapshotV1::reported"
+        "CRITICAL: FaultKind::COUNT drifted — update policy tables + Snapshot::reported"
     );
     assert!(
         FaultKind::COUNT == FaultKind::ALL.len(),

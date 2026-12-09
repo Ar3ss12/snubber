@@ -89,10 +89,10 @@ expects you to settle both. `arm_*` is the canonical entry for application
 code. `admit_*` is the perimeter ticket. `scoped*` is the functional wrapper
 over the first two.
 
-One historical name worth knowing: `SnapshotV1` is the type of the 512-byte
-cold frame. The `V1` in the name is not the frame's version — the wire
-version is the constant `SNAPSHOT_VERSION`, and it travels in the frame's
-own header.
+The cold frame has one type: `Snapshot` — 512 bytes, `#[repr(C)]`,
+little-endian, CRC32-sealed. Its wire version is the constant
+`SNAPSHOT_VERSION`, and it travels in the frame's own header, so the type
+name and the wire version never drift apart.
 
 ---
 
@@ -588,7 +588,7 @@ let mut watch = PulseWatch::new(2000);   // watcher side: 2 s lease
 Contract: the watcher must not kill the worker thread or drop its
 guard from outside (poisoned mutexes, leaked allocator state). On a
 missed pulse it drives iron to safe state past the thread and reports
-via `node.note_pulse_stall(lag_ms)` — the lag lands in `SnapshotV1`
+via `node.note_pulse_stall(lag_ms)` — the lag lands in `Snapshot`
 (the pulse fields) and fires
 `AnomalyKind::PulseStall`, so the post-mortem dump answers lag with
 `[DIAG 0x… <node> pulse_stall <lag>%]`. The worker settles itself at
@@ -692,7 +692,7 @@ match node.enter_auto(|| release_locks()) {
 
 ### Selective Pass-Through (Canary Law, Tests-Only)
 
-`.passthrough(true)` seals a node as open doors at `build()` — immutable, no runtime toggle. Transit returns a dummy guard that never takes a slot, never touches the breaker or `EpochGate`, and drops the rollback uninvoked (`let _ = rollback;` frees captures without running the body). Every transit bumps `passthrough_admissions` lock-free (`Relaxed`, own column — never merged into `total_started`/`SnapshotV1`, the 512 B wire stays intact). Build two nodes (naked + guarded) and compare: naked leaks, guarded rescues. See `examples/13_canary_differential.rs` and `tests/passthrough_canary.rs`. Never seal a live production perimeter as passthrough.
+`.passthrough(true)` seals a node as open doors at `build()` — immutable, no runtime toggle. Transit returns a dummy guard that never takes a slot, never touches the breaker or `EpochGate`, and drops the rollback uninvoked (`let _ = rollback;` frees captures without running the body). Every transit bumps `passthrough_admissions` lock-free (`Relaxed`, own column — never merged into `total_started`/`Snapshot`, the 512 B wire stays intact). Build two nodes (naked + guarded) and compare: naked leaks, guarded rescues. See `examples/13_canary_differential.rs` and `tests/passthrough_canary.rs`. Never seal a live production perimeter as passthrough.
 
 ---
 
@@ -2151,7 +2151,7 @@ the parent's rules can help.
 
 | Mechanism | Catches | Does not catch |
 |---|---|---|
-| CRC32 seal (`StateDigest`, `SnapshotV1`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is public, so anyone recomputes it |
+| CRC32 seal (`StateDigest`, `Snapshot`, the token frame) | a flipped bit, a torn pipe, a bad disk, a stale frame | a writer with access: the checksum is public, so anyone recomputes it |
 | keyed tag (the authenticated wire) | a forged frame: nobody signs without the key | a compromised producer (it knows the key); a key stored next to the data it protects; a replay — the tag carries no nonce and no sequence, so a captured frame verifies again when it is re-sent. The wire cannot prevent it (freshness is the app's channel discipline: private pipe, monotonic task ids per lineage); the crate can state it — see the next paragraph |
 | private channel (stdout = frames, stderr = logs) | an injection through your own logs | a reader of the pipe; a compromised child (it owns the write end) |
 | lane namespace (a token names its lane) | a child that rolls back another lineage's hardware | a child that names its own lane with a foreign opcode |
@@ -3025,7 +3025,7 @@ let (_event, profile, verdict) = guard.commit_enveloped(payload_bytes);
   gets `TimeVerdict::Inside`. The payload half is exact for any guard.
 * Floor misses tick `SnubberStats::envelope_underflows`, ceiling misses tick
   `envelope_overflows`. Neither feeds the breaker, neither changes
-  `SnubberEvent`, neither enters `SnapshotV1` (the 512 B snapshot frame).
+  `SnubberEvent`, neither enters `Snapshot` (the 512 B snapshot frame).
 * An underflow is the silent-skip signal: work returned faster or smaller
   than promised, so the cache was stale or the loop never ran.
 * `pad_to_floor(wall_us)` / `pad_payload_to_floor(bytes)` raise a value to
@@ -3284,7 +3284,7 @@ for entry in tape.iter() {                   // oldest → newest
   handler actually asks: "what was the last thing this task did".
   `newest()`, `oldest()`, `at(i)`, `len()`, `is_full()`, `capacity()`,
   `clear()` round it out.
-* **Six cells ride in the cold frame.** `SnapshotV1::tape` is a
+* **Six cells ride in the cold frame.** `Snapshot::tape` is a
   `FlightTape<6>` at `SNAPSHOT_TAPE_OFFSET` — the largest ring the 508 B
   payload can hold (eight would end at 524 B, and that is a compile error,
   not a silent truncation). Fill it before `encode()`: a decode restores the
@@ -3383,7 +3383,7 @@ let c = SnubberNode::builder(NodeName::owned("worker-3".to_string())).build();
 
 `node.name()` returns `NodeName` (clone: a fat-pointer copy for
 `Static`, one `Arc` increment for `Owned`). `FaultRecord::node` carries
-the same label. The `Copy` telemetry frames (`SnapshotV1`, `MetricSample`,
+the same label. The `Copy` telemetry frames (`Snapshot`, `MetricSample`,
 `Anomaly`) carry a `NodeLabel` — 32 bytes with the name inline: a
 23-byte prefix you can read (`"shard-07"`) plus the FNV-1a hash of the
 full name, so two names that share a prefix never collide. The old
@@ -3551,7 +3551,7 @@ the chapter map above.
 | `IsrSignal::new(opc, reason, value)` | 1.5 / core | 4 B, const | Pack `OP_EMERGENCY_TRIP` / `OP_PULSE` / `OP_PAUSE` |
 | `IdlePark::park` (`SpinPark`/firmware `wfi`/`wfe`) | 1.5 / core | structural: 0% CPU by design | 0%-CPU park: `Condvar` on `std`, `wfi`/`wfe` impl on firmware (`wfe` needs `SEVONPEND=1` at boot) |
 | `WdtSink::feed` / `NoWdt` | 1.5 / core | structural: no-op on std | Stroke HW WDT on firmware (same `kick()` feeds it) |
-| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `SnapshotV1` (the pulse fields) + `AnomalyKind::PulseStall` |
+| `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `Snapshot` (the pulse fields) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard) |
 | `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware |
 | `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window |

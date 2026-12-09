@@ -162,7 +162,7 @@ if [ "${SEMVER_RC}" -eq 100 ] || grep -q '^--- failure ' "${SEMVER_LOG}"; then
     # `HandleWatch::leaks, previously in file ...` with no kind prefix, and
     # the narrower parse let exactly that class through undeclared. A new
     # field of an exhaustively constructible struct is printed in a third
-    # shape — `field SnapshotV1.tape in <path>:<line>` — with no
+    # shape — `field Snapshot.tape in <path>:<line>` — with no
     # "previously" clause at all.
     # A changed ARITY arrives in a fourth shape -- `Type::method takes N
     # parameters in <path>:<line>, but now takes M parameters in ...`.

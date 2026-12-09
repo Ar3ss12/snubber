@@ -6,7 +6,7 @@
 //! - Compile-time assertions verifying `Send + Sync` bounds on critical types
 
 use snubber::{
-    EnterError, FaultAction, FaultKind, FaultPolicy, LogLevel, Protected, SnapshotV1, SnubberNode,
+    EnterError, FaultAction, FaultKind, FaultPolicy, LogLevel, Protected, Snapshot, SnubberNode,
 };
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use std::thread;
 const fn assert_send_sync<T: Send + Sync>() {}
 
 const _: () = {
-    assert_send_sync::<SnapshotV1>();
+    assert_send_sync::<Snapshot>();
 };
 
 #[cfg(feature = "std")]

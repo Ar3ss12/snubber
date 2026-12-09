@@ -252,7 +252,7 @@ pub struct SnubberStats {
     pub poison_recoveries: u64,
     /// Pass-through transit admissions (builder-sealed canary law).
     /// Own column forever: counted lock-free on the transit path, never
-    /// merged into `total_started` / `admission_total` / `SnapshotV1`
+    /// merged into `total_started` / `admission_total` / `Snapshot`
     /// (the 512 B wire frame stays untouched).
     pub passthrough_admissions: u64,
     /// Latest external memory sample, KiB (`0` = never sampled).
@@ -4146,17 +4146,17 @@ impl SnubberNode {
         self.lock().flight_depth
     }
 
-    /// Cold 512 B snapshot of this node (`SnapshotV1`, generation 0).
+    /// Cold 512 B snapshot of this node (`Snapshot`, generation 0).
     /// For supervised lineages prefer
     /// `snapshot_v1_in(generation)`. Cold path — snapshot rarely.
-    pub fn snapshot_v1(&self) -> crate::SnapshotV1 {
+    pub fn snapshot_v1(&self) -> crate::Snapshot {
         self.snapshot_v1_in(0)
     }
 
     /// Cold 512 B snapshot stamped with the supervisor generation.
-    pub fn snapshot_v1_in(&self, generation: u64) -> crate::SnapshotV1 {
+    pub fn snapshot_v1_in(&self, generation: u64) -> crate::Snapshot {
         let stats = self.stats();
-        let mut snap = crate::SnapshotV1::from_stats(&stats, generation);
+        let mut snap = crate::Snapshot::from_stats(&stats, generation);
         // The NAME rides with the counters: a post-mortem dump says which
         // node it came from, even for a runtime-named node.
         snap.node_label = self.name().label();
@@ -4169,7 +4169,7 @@ impl SnubberNode {
     /// `false`: increments `pulse_stalls`, raises `max_pulse_lag_ms`.
     /// Integers only, saturating, never trips the breaker (lag is a
     /// lag verdict, not a failure streak). The next cold snapshot
-    /// carries the trace into `SnapshotV1` + `AnomalyKind::PulseStall`.
+    /// carries the trace into `Snapshot` + `AnomalyKind::PulseStall`.
     pub fn note_pulse_stall(&self, lag_ms: u64) {
         let mut inner = self.lock();
         inner.pulse_stalls = inner.pulse_stalls.saturating_add(1);

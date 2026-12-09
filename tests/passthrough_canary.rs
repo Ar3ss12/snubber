@@ -168,7 +168,7 @@ fn wire_stays_512_next_to_transit() {
     let snap = node.snapshot_v1();
     let bytes = snap.encode();
     assert_eq!(bytes.len(), 512, "wire frame untouched");
-    let back = snubber::SnapshotV1::decode(&bytes).expect("CRC ok");
+    let back = snubber::Snapshot::decode(&bytes).expect("CRC ok");
     assert_eq!(back, snap);
     assert_eq!(node.stats().passthrough_admissions, 10);
 }

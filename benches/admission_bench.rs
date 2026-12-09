@@ -427,7 +427,7 @@ fn bench_layer4_layer5(c: &mut Criterion) {
         });
     });
 
-    // 5. SnapshotV1 encode and CRC32 framing (512 bytes, zero-alloc)
+    // 5. Snapshot encode and CRC32 framing (512 bytes, zero-alloc)
     g.bench_function("snapshot_v1_encode_crc", |b| {
         let node = SnubberNode::builder("bench_snap").build();
         let _ = node.enter_auto(|| {}).map(|g| g.commit());
@@ -1309,7 +1309,7 @@ fn bench_watchdogs(c: &mut Criterion) {
 /// an admission — these are the 30 s flush, the triage card and the peer
 /// parsing a dead child's snapshot.
 fn bench_cold_evidence(c: &mut Criterion) {
-    use snubber::{write_triage, FlightTape, RankedNode, RankedSet, SnapshotV1, SNAPSHOT_LEN};
+    use snubber::{write_triage, FlightTape, RankedNode, RankedSet, Snapshot, SNAPSHOT_LEN};
 
     let mut g = c.benchmark_group("layer5_cold_evidence");
 
@@ -1339,7 +1339,7 @@ fn bench_cold_evidence(c: &mut Criterion) {
         let node = SnubberNode::builder("bench/decode").build();
         let _ = node.enter_auto(|| {}).map(|guard| guard.commit());
         let bytes = node.snapshot_v1().encode();
-        b.iter(|| black_box(SnapshotV1::decode(black_box(&bytes))));
+        b.iter(|| black_box(Snapshot::decode(black_box(&bytes))));
     });
 
     // Counter deltas between two samples, on two snapshots taken in setup:

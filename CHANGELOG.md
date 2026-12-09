@@ -615,12 +615,20 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Breaking changes
 
+- The cold snapshot type is RENAMED: `SnapshotV1` is now `Snapshot`. The `V1`
+  was the type's first name, not the frame's version -- the frame has been at
+  version 8 for several releases, and a type called `V1` standing next to
+  `SNAPSHOT_VERSION = 8` sent readers looking for a frame that does not
+  exist. The migration is mechanical (a rename at the use site); the layout,
+  the fields and the methods are unchanged.
+
 - The lease permit was RENAMED: `SlotPermit` is now `LeasePermit`, and
   `LeaseDelivery::permit` is an `Option<LeasePermit>`. The migration is
   mechanical (a rename at the use site). The name `SlotPermit` now belongs
   to the NEW perimeter ticket -- a different contract with different exits.
 
 <!-- api-breaks
+SnapshotV1
 SlotPermit
 LeasePermit
 LeaseDelivery::permit

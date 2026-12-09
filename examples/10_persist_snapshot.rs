@@ -1,14 +1,14 @@
 //! Pattern 10: Crash-safe snapshot persistence (app owns the filesystem).
 //!
 //! `snubber` never touches files: the app encodes a 512 B frame via
-//! `SnapshotV1::encode()` and flushes it with atomic tmp+rename.
+//! `Snapshot::encode()` and flushes it with atomic tmp+rename.
 //! Boot path: `decode()` + `find_anomalies()` on the stored bytes.
 
-use snubber::{find_anomalies, AnomalyPolicy, SnapshotV1, SnubberNode};
+use snubber::{find_anomalies, AnomalyPolicy, Snapshot, SnubberNode};
 use std::path::Path;
 
 /// Atomic snapshot flush: tmp write + rename (crash-safe on POSIX and NTFS).
-fn persist_snapshot(path: &Path, snap: &SnapshotV1) -> std::io::Result<()> {
+fn persist_snapshot(path: &Path, snap: &Snapshot) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, snap.encode())?;
     std::fs::rename(&tmp, path)?;
@@ -28,7 +28,7 @@ fn main() -> std::io::Result<()> {
     let bytes: [u8; snubber::SNAPSHOT_LEN] = std::fs::read(&path)?
         .try_into()
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "short frame"))?;
-    let back = SnapshotV1::decode(&bytes).expect("stored frame verifies");
+    let back = Snapshot::decode(&bytes).expect("stored frame verifies");
     assert_eq!(back.committed, 1);
     let hits = find_anomalies(
         &snubber::NodeLabel::new("persist_demo"),

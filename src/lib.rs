@@ -250,16 +250,15 @@ pub use node::{
 pub use diagnostics::{
     diagnostic_line, find_anomalies, find_anomalies_for_node, print_health,
     scan_anomalies_for_node, write_triage_node, Anomaly, AnomalyKind, AnomalyPolicy, LiveColumns,
-    NodeSet, SnapshotDiff, SnapshotError, SnapshotV1, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
+    NodeSet, Snapshot, SnapshotDiff, SnapshotError, SNAPSHOT_CRC_RANGE, SNAPSHOT_LABEL_LEN,
     SNAPSHOT_LABEL_OFFSET, SNAPSHOT_LEN, SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET,
     SNAPSHOT_VERSION,
 };
 
 #[cfg(not(feature = "std"))]
 pub use diagnostics::{
-    Anomaly, AnomalyKind, AnomalyPolicy, SnapshotDiff, SnapshotError, SnapshotV1,
-    SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET,
-    SNAPSHOT_VERSION,
+    Anomaly, AnomalyKind, AnomalyPolicy, Snapshot, SnapshotDiff, SnapshotError, SNAPSHOT_CRC_RANGE,
+    SNAPSHOT_LEN, SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION,
 };
 
 pub use diagnostics::{

@@ -3,7 +3,7 @@
 
 use snubber::{
     classify, find_anomalies_for_snapshot, write_triage, AnomalyKind, AnomalyPolicy, EnterError,
-    MemoryVerdict, Refusal, SnapshotV1, SnubberNode, SNAPSHOT_VERSION,
+    MemoryVerdict, Refusal, Snapshot, SnubberNode, SNAPSHOT_VERSION,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -150,14 +150,14 @@ fn queue_gauges_ride_the_snapshot() {
     let bytes = snap.encode();
     assert_eq!(SNAPSHOT_VERSION, 8);
     assert_eq!(&bytes[4..8], &8u32.to_le_bytes());
-    assert_eq!(SnapshotV1::decode(&bytes).expect("v8 roundtrip"), snap);
+    assert_eq!(Snapshot::decode(&bytes).expect("v8 roundtrip"), snap);
 
     holder.commit();
 }
 
 #[test]
 fn memory_and_queue_anomalies_fire_without_min_sample() {
-    let snap = SnapshotV1 {
+    let snap = Snapshot {
         memory_used_kb: 250,
         memory_peak_kb: 250,
         memory_soft_kb: 100,
@@ -165,7 +165,7 @@ fn memory_and_queue_anomalies_fire_without_min_sample() {
         memory_pressure: 1,
         queue_depth: 9,
         queue_capacity: 10,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     let hits = find_anomalies_for_snapshot(
         &snubber::NodeLabel::new("mem"),
@@ -190,13 +190,13 @@ fn memory_and_queue_anomalies_fire_without_min_sample() {
     assert_eq!(AnomalyKind::QueueSaturation.code(), "queue_saturation");
 
     // A roomy queue and no pressure are silent.
-    let calm = SnapshotV1 {
+    let calm = Snapshot {
         memory_used_kb: 10,
         memory_soft_kb: 100,
         memory_hard_kb: 200,
         queue_depth: 1,
         queue_capacity: 10,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     assert!(find_anomalies_for_snapshot(
         &snubber::NodeLabel::new("calm"),
@@ -208,16 +208,16 @@ fn memory_and_queue_anomalies_fire_without_min_sample() {
 
 #[test]
 fn diff_tracks_memory_window_and_pressure_edge() {
-    let before = SnapshotV1 {
+    let before = Snapshot {
         memory_used_kb: 50,
         memory_peak_kb: 60,
         memory_soft_kb: 100,
         memory_hard_kb: 200,
         queue_depth: 0,
         queue_capacity: 8,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
-    let after = SnapshotV1 {
+    let after = Snapshot {
         memory_used_kb: 150,
         memory_peak_kb: 180,
         memory_soft_kb: 100,
@@ -226,7 +226,7 @@ fn diff_tracks_memory_window_and_pressure_edge() {
         memory_pressure: 1,
         queue_depth: 2,
         queue_capacity: 8,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     let diff = before.diff(&after);
     assert!(!diff.is_empty());
@@ -247,7 +247,7 @@ fn diff_tracks_memory_window_and_pressure_edge() {
 
 #[test]
 fn triage_card_carries_memory_and_queue_lines() {
-    let snap = SnapshotV1 {
+    let snap = Snapshot {
         memory_used_kb: 150,
         memory_peak_kb: 160,
         memory_soft_kb: 100,
@@ -256,7 +256,7 @@ fn triage_card_carries_memory_and_queue_lines() {
         memory_rejections: 4,
         queue_depth: 8,
         queue_capacity: 8,
-        ..SnapshotV1::default()
+        ..Snapshot::default()
     };
     let mut text = String::new();
     write_triage(&mut text, &snubber::NodeLabel::new("pressured"), &snap).expect("fmt::Write");
