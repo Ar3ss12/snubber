@@ -25,6 +25,9 @@ KEYS=(
   layer3_alloc/erased_enter_auto_commit:3000
   layer2_async_waiters/async_enter_ready_poll:2500
   layer2_async_waiters/async_park_wake_admit_roundtrip:8000
+  layer2_async_waiters/slot_ticket_park_wake_admit:8000
+  layer2_slot_ticket/slot_ticket_admit_commit:1500
+  layer2_slot_ticket/slot_ticket_admit_benign_drop:1500
   layer1_5_hang_isr/isr_bridge_push_pop:150
   layer2_impedance/conflate_publish_take:500
   layer4_drain_feed/drain_feed_frame:1500

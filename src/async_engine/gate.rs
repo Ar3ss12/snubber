@@ -15,8 +15,10 @@
 //! No `tokio` in `[dependencies]`, ever. Runtimes live in YOUR binary
 //! and in `examples/04_async_web_gateway.rs` (which is `no_run` without them).
 
-use crate::node::{EnterError, SlotPermit, SnubberNode, TrackedGuard};
+use crate::node::{EnterError, SnubberNode, TrackedGuard};
 use crate::policy::Backpressure;
+
+use super::entry::SlotPermitFuture;
 
 /// Async entry checkpoint: [`SnubberNode`] that refuses fast, never sleeps.
 ///
@@ -93,13 +95,19 @@ impl AsyncGate {
     /// exits (commit / fail / cancel / the declared bare Drop), the same
     /// node policy, the same refusals.
     ///
-    /// It REFUSES FAST and never parks: a full bulkhead is an
-    /// `Err(EnterError::BulkheadFull)`, not a queue wait. The parking
-    /// variant (the ticket as a queued waiter) is a separate step: the
-    /// queue's hand-off is guard-shaped, and a ticket carries no
-    /// rollback.
-    pub async fn admit_slot_async(&self) -> Result<SlotPermit, EnterError> {
-        self.node.admit_slot()
+    /// It PARKS: when the bulkhead is full the future waits in the node
+    /// queue (its waker, 0 % CPU) and is woken when a slot comes home --
+    /// the hand-off is a RESERVATION, so a fresh arrival cannot barge in
+    /// front of a queued ticket. A full QUEUE refuses with
+    /// `EnterError::QueueFull` (the ceiling is the node's
+    /// `queue_limit`; `0` disables the queue and the ticket refuses
+    /// fast).
+    ///
+    /// The ticket carries no rollback: the queue's hand-off is
+    /// guard-shaped, but a hand-off only moves a SLOT -- the four exits
+    /// stay the ticket's.
+    pub fn admit_slot_async(&self) -> SlotPermitFuture {
+        self.node.admit_slot_async()
     }
 
     /// Admit with input invariant validation first (invalid parameters rejected before admission)

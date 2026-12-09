@@ -65,7 +65,7 @@ fn bench_admission(c: &mut Criterion) {
             .build();
         b.iter(|| {
             let ticket = node.admit_slot().expect("admitted");
-            black_box(ticket.commit());
+            ticket.commit();
         });
     });
 

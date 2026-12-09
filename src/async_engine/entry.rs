@@ -161,6 +161,110 @@ impl<F: FnOnce() + Unpin> Future for EnterFuture<F> {
     }
 }
 
+/// Future of one async SLOT-TICKET admission
+/// (`node.admit_slot_async()`).
+///
+/// The parking twin of the sync ticket: when the bulkhead is full the
+/// future parks its [`core::task::Waker`] in the node queue and is woken
+/// when a slot comes home. The hand-off is a RESERVATION (the slot moves
+/// WITH the waiter), so a fresh arrival cannot barge in front of a queued
+/// ticket, and a dropped (cancelled) ticket gives the permit BACK so the
+/// baton never stops.
+///
+/// The ticket carries NO rollback: the queue's hand-off is guard-shaped,
+/// but a hand-off only moves a slot -- the four exits (commit / fail /
+/// cancel / the declared bare Drop) stay the ticket's.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct SlotPermitFuture {
+    node: SnubberNode,
+    loc: &'static core::panic::Location<'static>,
+    /// Identity of this future's parked queue entry (`Arc` pointer
+    /// equality with the node's `ParkedWaiter.state`). `None` until the
+    /// future actually parks -- the ready path stays alloc-free.
+    parked: Option<Arc<WaiterState>>,
+    /// TTL origin: stamped when the ticket first PARKS, not when the
+    /// future is built.
+    enqueued_at_ms: Option<u64>,
+}
+
+impl SlotPermitFuture {
+    pub(crate) fn new(node: SnubberNode, loc: &'static core::panic::Location<'static>) -> Self {
+        Self {
+            node,
+            loc,
+            parked: None,
+            enqueued_at_ms: None,
+        }
+    }
+}
+
+impl Drop for SlotPermitFuture {
+    fn drop(&mut self) {
+        // Deregister unconditionally: a spec-legal spurious re-poll can
+        // admit this future while its queue entry is still parked, and a
+        // `parked`-gated drop would leak a ghost waiter that eats queue
+        // capacity forever. `deregister_waiter` is identity-matched and
+        // idempotent -- a GRANTED future that dies hands its slot back
+        // and the baton passes to the next waiter.
+        if let Some(state) = &self.parked {
+            self.node.deregister_waiter(state);
+        }
+    }
+}
+
+impl Future for SlotPermitFuture {
+    type Output = Result<crate::node::SlotPermit, crate::node::EnterError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.parked.as_ref().is_some_and(|state| state.is_evicted()) {
+            // The evictor already popped our entry; the flag is the
+            // verdict, not a live slot.
+            this.parked = None;
+            return Poll::Ready(Err(crate::node::EnterError::QueueFull));
+        }
+        let mut parked_slot: Option<Arc<WaiterState>> = None;
+        let attempt = this
+            .node
+            .admit_slot_async_attempt(crate::node::SlotAttempt {
+                loc: this.loc,
+                waker: cx.waker(),
+                parked_out: &mut parked_slot,
+                prior_state: this.parked.as_ref(),
+                enqueued_at_ms: &mut this.enqueued_at_ms,
+            });
+        if attempt.is_pending() {
+            let new_state = parked_slot.take();
+            if let Some(new) = &new_state {
+                // An executor whose waker differs per poll never matches
+                // `will_wake`, so each full re-park pushes a second queue
+                // entry. Retire the previous one: one future owns exactly
+                // one waiter slot at any moment.
+                if let Some(old) = &this.parked {
+                    if !Arc::ptr_eq(old, new) {
+                        this.node.deregister_waiter(old);
+                    }
+                }
+            }
+            this.parked = new_state;
+            return attempt;
+        }
+        match &attempt {
+            // Ready: retire whatever queue entry this future still owns
+            // (identity-matched, a no-op when the settle path already
+            // popped it). A RESERVATION that was not consumed goes back to
+            // the node HERE: the permit never leaks.
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => {
+                if let Some(old) = this.parked.take() {
+                    this.node.deregister_waiter(&old);
+                }
+            }
+            Poll::Pending => {}
+        }
+        attempt
+    }
+}
+
 /// Profiled variant of [`EnterFuture`]: arms an
 /// [`ExecutionProfile`](crate::ExecutionProfile) on the guard the moment
 /// admission succeeds.

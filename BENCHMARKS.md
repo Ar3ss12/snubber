@@ -21,11 +21,11 @@ number) for four days while its own sweep measured 516 ns.
 
 Measured on AMD Ryzen 5 4600H release build
 (`cargo bench --bench admission_bench`, Criterion: 800 ms warmup,
-2 s measurement, 50 samples, isolated node per bench). Values are a full
-74-row run on 2026-12-09 -- 74 rows in EACH of the two tables, the mean
-and the spread -- on the RELEASED 0.10.0 tree
-(tag `v0.10.0`): the crate code is exactly the released code, and the
-HARNESS grew six rows since the 0.8.5 line: the four rows 0.8 introduced
+2 s measurement, 50 samples, isolated node per bench). The tables hold
+81 rows EACH -- the mean and the spread -- and they are TWO runs of
+the same harness on the same host. 78 rows are the RELEASED 0.10.0
+tree (tag `v0.10.0`): the crate code is exactly the released code, and
+the HARNESS grew six rows since the 0.8.5 line: the four rows 0.8 introduced
 and left unmeasured are measured here too -- the live occupancy gauge
 (`SnubberNode::in_flight`), the telemetry name (`NodeLabel::new`), the
 multi-node board (`NodeSet::snapshots`) and the one-line verdict
@@ -172,7 +172,7 @@ lane runs `cargo bench --locked --bench admission_bench`, then
 plus the raw Criterion trees as artifact `bench-criterion-<run_id>`. To re-print the table from an
 existing `target/criterion` without running benches again, use
 `bash scripts/bench.sh --skip-run`. Both exporters (`bench.sh`,
-`bench.ps1`) carry the same 74-entry label map, so every published row
+`bench.ps1`) carry the same 81-entry label map, so every published row
 reads as an operation rather than a Criterion key. Differences below
 2 ns are inside run-to-run noise and are not claimed as wins.
 
@@ -189,6 +189,8 @@ reads as an operation rather than a Criterion key. Differences below
 | `node.enter + commit` | Layer 2 (`std`) | **~102 ns** | Full bulkhead, circuit breaker, auto-commit; no clock read when neither the token bucket nor a deadline is armed (unstamped guard). Explicit-epoch entry — a wire epoch must pass the epoch gate — so the ENTRY stays on the LOCKED path and pays one compare-exchange for the slot on top of the ledger lock; the SUCCESS settle is lock-free |
 | `node.enter_auto + commit` | Layer 2 (`std`) | **~92 ns** | + atomic sequence minting; the LOCK-FREE fast path (minted coordinates, no rate limiter, `RejectNew`) claims the slot with one compare-exchange and never takes the node mutex — and neither does the SUCCESS settle |
 | `rate limiter ARMED (node.enter_auto + commit)` | Layer 2 (`std`) | **~157 ns** | The ARMED token bucket: the minting fast path falls through to PHASE A, so the admission pays the rate check ON TOP of the slot claim -- the price of the reflex that is OFF by default (a disarmed bucket takes no clock read at all) |
+| `slot ticket admit + commit` | Layer 2 (`std`) | **~54.3 ns** | The ticket's success settle: ONE compare-exchange claims the slot and the settle is lock-free -- no mutex, no allocation, no rollback body. The occupancy is SHARED with the guard's book, so `in_flight()` stays exact for both primitives |
+| `slot ticket admit + benign drop (client left)` | Layer 2 (`std`) | **~53.5 ns** | The DECLARED exit class: the perimeter declares client-side exits (`BenignExits::ClientSide`), so an uncommitted ticket is ONE lock-free counter -- no streak, no `FaultRecord`, no mutex. The default stays fail-closed |
 | `node.scoped (work + auto-commit)` | Layer 2 (`std`) | **~88 ns** | Canonical closure entry: admission + work + auto-commit in one call |
 | `node.enter_with_priority(Critical)` | Layer 2 (`std`) | **~104 ns** | Priority lane; same band as plain enter (0.2 ns apart, inside noise) |
 | `node.transition` | Layer 2 (`std`) | **~90 ns** | ONE-enum state machine, zero flag drift |
@@ -215,6 +217,7 @@ reads as an operation rather than a Criterion key. Differences below
 | `enter_async_auto_profiled` | Layer 3 (`std`, opt-in) | structural: 1 `Box` + 2 clock reads | Same waker parking, profile arms on the admitting poll |
 | `enter_async_auto` (ready poll) | Layer 3 (`std`) | **~146 ns** | Full admission through the future; the ready path allocates nothing |
 | `enter_async_auto` park/wake/admit roundtrip | Layer 3 (`std`) | **~575 ns** | Same-thread park (queue push + identity flag) -> slot release wake -> admitting re-poll; no executor, not a cross-core roundtrip |
+| `admit_slot_async` park/wake/admit | Layer 3 (`std`) | **~388.4 ns** | The ticket's parking hand-off: a full bulkhead parks the waiter (0 % CPU) and the hand-off is a RESERVATION, so a fresh arrival cannot barge in front of a queued ticket |
 | `LeaseChannel::send + try_recv (death notice)` | Layer 3 (`std`) | **~43 ns** | The DEATH NOTICE: the guard fires the event ITSELF on a non-commit exit, after the settle and with no lock held; a full mailbox is booked as `BufferOverflow`, never a silent loss |
 | `AsyncResource drop -> mailbox hand-off` | Layer 3 (`std`) | **~62 ns** | The hand-off a cancelled scope cannot do: the resource MOVES into a bounded typed mailbox on `Drop` and the reaper owns it from there -- the hand-off never blocks, and a full mailbox COUNTS the loss |
 | `static_node.enter + commit` | Layer 2 (`std`) | **~99 ns** | Compile-time capacity assert + bulkhead + auto-commit; the same band as `node.enter`, so the const check costs nothing at run time |
@@ -296,6 +299,8 @@ noise floor, named.
 | Layer 2 (`std`) | `node.enter + commit` |~101.1 ns|~103.7 ns|~108.4 ns|~108.4 ns|
 | Layer 2 (`std`) | `node.scoped (work + auto-commit)` |~88.2 ns|~89.7 ns|~92.6 ns|~92.6 ns|
 | Layer 2 (`std`) | `rate limiter ARMED (node.enter_auto + commit)` |~150.3 ns|~165.3 ns|~304.9 ns|~304.9 ns|
+| Layer 2 (`std`) | `slot ticket admit + commit` |~53.8 ns|~55.3 ns|~61.9 ns|~61.9 ns|
+| Layer 2 (`std`) | `slot ticket admit + benign drop (client left)` |~53.0 ns|~55.8 ns|~58.2 ns|~58.2 ns|
 | Layer 2 (`alloc`) | `arm_probe_auto + commit` |~197.6 ns|~200.7 ns|~210.0 ns|~210.0 ns|
 | Layer 2 (`std`, contended) | `node.enter + commit (6 threads)` |~162.3 ns|~170.2 ns|~185.0 ns|~185.0 ns|
 | Layer 2 (`std`, contended) | `node.scoped (6 threads)` |~158.1 ns|~167.8 ns|~180.3 ns|~180.3 ns|
@@ -308,6 +313,7 @@ noise floor, named.
 | Layer 1.5 (`core`, contended) | `IsrBridge::try_push + try_pop (2 threads)` |~32.0 ns|~40.0 ns|~48.6 ns|~48.6 ns|
 | Layer 3 (`std`) | `enter_async_auto (ready poll)` |~145.5 ns|~147.0 ns|~156.8 ns|~156.8 ns|
 | Layer 3 (`std`) | `enter_async_auto park/wake/admit` |~572.7 ns|~584.4 ns|~597.5 ns|~597.5 ns|
+| Layer 3 (`std`) | `admit_slot_async park/wake/admit` |~382.7 ns|~404.9 ns|~456.6 ns|~456.6 ns|
 | Layer 2 (`std`) | `node.stats() snapshot` |~59.7 ns|~61.2 ns|~68.9 ns|~68.9 ns|
 | Layer 3 (`std`) | `LeaseChannel::send + try_recv (death notice)` |~42.5 ns|~45.7 ns|~49.0 ns|~49.0 ns|
 | Layer 3 (`std`) | `AsyncResource drop -> mailbox hand-off` |~61.1 ns|~63.2 ns|~67.0 ns|~67.0 ns|
@@ -328,6 +334,12 @@ and the MEAN alone would never say so. The rows no code change can touch
 (a pure data structure, the ISR bridge) moved by as much between the two
 December runs as the admission rows did, so a single row's delta is a
 CLAIM about the host until the group agrees.
+The ticket rows sit BELOW the guard's own admission: the slot ticket's commit
+settles in 53.8 ns at the median with a p99 of 61.9 ns, and the DECLARED
+client-side exit reads 58.2 ns against 53.0 ns (9.8 % above its median) --
+the benign path never books a fault kind, so the mutex is never touched.
+The ticket's PARKING hand-off is the expensive one: 382.7 ns at the median,
+456.6 ns at p99 -- that is the QUEUE, and the queue is the guard's.
 ## Contended Multi-Threaded Latencies (Real Thread Saturation)
 Measured with 6 concurrent OS threads under contention (no CPU affinity pinning), AMD Ryzen 5 4600H, full 50-sample runs of 2026-12-09 (`cargo bench --locked --bench admission_bench contended_multithreaded`; archived as `target/bench/snapshot.md` — generated by `scripts/bench.sh`, not a repository file — together with the raw Criterion trees in the CI `bench-criterion` artifact, and frozen in the artifact linked at the head of this file):
 
@@ -398,6 +410,8 @@ these are the same thing.
 | `parking_lot::Mutex lock + unlock` | **~10.0 ns** | The same mutex without the poisoning bookkeeping |
 | `snubber node.enter_auto + commit` | **~91.1 ns** | The lock-free fast path: a minted ticket, the claim compare-exchange, a guard that must be committed or rolled back, and the settle's atomic writes -- about 10x the atomic floor, and that gap IS the contract |
 | `snubber node.enter (wire epoch)` | **~101.7 ns** | The explicit-epoch entry (a wire epoch must pass the epoch gate): the locked path plus the gate, 11.6 % above the fast path |
+| `snubber slot ticket admit + commit` | **~53.0 ns** | The HTTP perimeter's ticket: ONE compare-exchange claims the slot and the success settle is lock-free -- no mutex, no allocation, no rollback body. The occupancy is SHARED with the guard's book, so `in_flight()` stays exact for both primitives |
+| `snubber slot ticket admit + benign drop (client left)` | **~52.6 ns** | The DECLARED exit class: the perimeter declares client-side exits, so an uncommitted ticket is ONE lock-free counter -- no streak, no fault record, no mutex. The default stays fail-closed |
 | `tokio::sync::Semaphore acquire (async)` | **~182.1 ns** | The number INCLUDES the future and the executor hop -- what the API costs an application: 2.0x snubber's auto path |
 | `crossbeam-channel bounded send + try_recv` | **~19.4 ns** | A bounded MPSC channel: send plus a try_recv, no reader thread |
 | `std::sync::mpsc::sync_channel send + try_recv` | **~20.7 ns** | The same roundtrip through the standard library's channel |
@@ -425,6 +439,22 @@ reads 160.6 ns for the EXPLICIT-EPOCH entry under six threads (median
 (median 157.5 ns) -- 1.2 % apart, the rest being the host's noise between
 two runs. The epoch rows in the table above are the UNCONTENDED ones this
 harness measured (101.7 ns against 91.1 ns, 11.6 % above the fast path).
+
+THE TICKET ROWS ARE A SECOND RUN. The slot ticket did not exist when the
+other rows were measured, so its two rows come from a LATER run of the
+SAME harness on the SAME host, with the same criterion profile, in the
+same process. The other rows keep the numbers they were published with --
+a published number does not move -- and no delta is claimed between the
+two runs. The rows BOTH runs measured are the noise band a reader carries
+across the two: the parking_lot mutex under six threads read 44.2 ns in
+the first run and 41.1 ns in the second (7.0 % below), the crossbeam
+channel under six threads 92.2 ns and 88.7 ns (3.8 % below), and
+snubber's own fast path 91.1 ns and 91.5 ns (0.4 % above). The ticket's
+two rows are read against their neighbours as a SHAPE, not as a ratio:
+the DECLARED client-side exit reads 52.6 ns where the admit reads 53.0 ns
+-- the benign exit is NOT the more expensive one, because it books no
+fault kind, no record and no streak -- and both sit BELOW the guard's own
+admission.
 ## Multi-Lineage Termination Storm (out-of-process rescue)
 
 `scripts/stress_multi_lineage.ps1` runs N supervisors in parallel, each with its own worker, pid file, pipe and raw Win32 killer. One supervisor = one lineage: isolation needs no library changes, because each lane runs in its own working directory (`-LaneRoot`) and the worker publishes the RELATIVE path `target/supervised_worker.pid`, so the pid file is private to the lane. `-ArmedHold` parks the worker armed and publishes its pid only after the arm frame, so an ambush-rate gate cannot be satisfied by shooting processes that never armed. `scripts/stress_multi_lineage.py` is the same harness for Linux and macOS: `SIGKILL` instead of `TerminateProcess`, process identity from `/proc/<pid>/stat` starttime (Linux) or `ps -o lstart` (macOS), so a recycled pid is never mistaken for the live worker. Python 3 standard library only, no dependencies. Both harnesses emit one report schema — `report_schema: 2`, same keys in the same order — and `test_storm_harnesses_publish_one_report_schema` pins that parity, because one oracle has to read a Windows artifact and a POSIX artifact without branching on which harness wrote it.

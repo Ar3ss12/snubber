@@ -404,8 +404,48 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     evidence artifact was refreshed; the deltas against the first
     2026-12-09 artifact are the HOST's, except for the three rows the
     harness fix repaired.
+  - The SLOT TICKET has its own bench rows, and they are PUBLISHED:
+    `slot ticket admit + commit`, `slot ticket admit + benign drop
+    (client left)` and `admit_slot_async park/wake/admit` now sit in
+    the matrix and in the spread table of BENCHMARKS.md. The ticket's
+    success settle reads 54.3 ns and the DECLARED client-side exit
+    53.5 ns -- both BELOW the guard's own admission -- while the
+    parked hand-off reads 388.4 ns: the ticket's admit is cheap, the
+    QUEUE is the guard's price. The three rows come from a LATER run
+    of the same harness on the same host (the ticket tree), so the
+    other 78 rows keep the numbers the released 0.10.0 tree measured:
+    a published number does not move, and no delta is claimed between
+    two different trees.
+  - The ticket's rows are published in the SECOND framing too: the
+    same-host comparison harness (`scripts/bench_compare/`) measures the
+    ticket next to the primitives an application would otherwise reach
+    for, and its two rows now sit in the COMPARISON table of
+    BENCHMARKS.md. The admit reads 53.0 ns and the DECLARED client-side
+    exit 52.6 ns -- both BELOW the guard's own admission (91.1 ns) --
+    and the benign exit is NOT the more expensive one: it books no fault
+    kind, no record and no streak. Those two rows come from a LATER run
+    of the same harness, so the other rows keep the numbers they were
+    published with, and the evidence artifact records the run-to-run
+    drift a reader carries across the two runs: up to 7.0 % on the
+    contended parking_lot mutex.
 
 ### Changed
+
+- **THE TICKET PARKS (phase 2): the async entry waits instead of refusing.**
+  `node.admit_slot_async()` (and `AsyncGate::admit_slot_async()`) now
+  returns the named future `SlotPermitFuture`: when the bulkhead is full
+  the ticket WAITS -- it parks its waker in the node queue (0 % CPU) and
+  is woken when a slot comes home. The hand-off is a RESERVATION (the slot
+  travels WITH the waiter), so a fresh arrival cannot barge in front of a
+  queued ticket, and a cancelled ticket gives the permit back so the baton
+  never stops. A full QUEUE refuses with `EnterError::QueueFull` (the
+  ceiling is `queue_limit`; `0` disables the queue), an evicted waiter
+  is woken with the honest verdict, and a ticket that outlived its lease
+  is refused with `QueueTtlExpired`.
+  The ticket carries NO rollback: the queue's hand-off is guard-shaped,
+  but a hand-off only moves a SLOT -- the four exits stay the ticket's.
+  Verification: `tests/slot_ticket_queue.rs` (9 tests), and
+  `examples/26_http_perimeter_ticket.rs` runs the whole law live.
 
 - **The lease permit is now `LeasePermit`; the name `SlotPermit` belongs
   to the new ticket.** The two contracts are different -- the lease permit
@@ -514,8 +554,8 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **899 passed / 0 failed / 7 ignored** (83 unit + 774
-integration in 101 files + 49 doc-tests).
+The suite is now **908 passed / 0 failed / 7 ignored** (83 unit + 783
+integration in 102 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

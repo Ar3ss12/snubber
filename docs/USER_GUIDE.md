@@ -937,15 +937,30 @@ category it cannot book: the application picks the closest existing kind
 for its failure (`Timeout`, `ChannelDisconnected`), and the crate books
 it. The kind is the caller's NAME for the failure.
 
-**The async entry.** `AsyncGate::admit_slot_async()` is the same contract
-in an async handler. It refuses fast: a full bulkhead is an error, not a
-queue wait.
+**The async entry PARKS.** `AsyncGate::admit_slot_async()` (and
+`node.admit_slot_async()`) is the same contract in an async handler, and
+when the bulkhead is full it WAITS: the future parks its waker in the node
+queue (0 % CPU) and is woken when a slot comes home.
+
+The hand-off is a RESERVATION -- the slot travels WITH the waiter -- so a
+fresh arrival cannot barge in front of a queued ticket, and a cancelled
+ticket gives the permit back, so the baton never stops. A full QUEUE
+refuses with `EnterError::QueueFull` (the ceiling is the node's
+`queue_limit`; `0` disables the queue and the ticket refuses fast).
+
+**The ticket carries no rollback.** The queue's hand-off is guard-shaped,
+but a hand-off only moves a SLOT -- the four exits stay the ticket's.
 
 **A cancel storm is a verdict, not a fault.** `AnomalyKind::CancelStorm`
 fires when the benign share of the settled ticket exits crosses the flood
 threshold, and the node-level triage card prints the ratio ("70 % of the
 clients left before the answer"). The verdict is NODE-level: the cold
 frame is a fixed wire contract and cannot carry the ticket's ledger.
+
+**Runnable:** `examples/26_http_perimeter_ticket.rs` -- one node, six
+moments: the commit, the client-side cancel, the declared benign drop, the
+backend failure, the parked async ticket and the triage card's `tickets`
+line.
 
 ---
 
@@ -3292,6 +3307,7 @@ never disagree with the chapter map above.
 | `NoOrphanGuard` / `OrphanGuard` | 4 / std | trait only | Parent death = child processes reaped (app impl) |
 | `node.enter_auto` | 2 / std | atomic sequence ticket minting | Monotonic auto sequence ticket minting |
 | `node.admit_slot()` + `SlotPermit` | 2 / std | one compare-exchange: no mutex, no allocation | The HTTP perimeter: one slot per request, four exits (`commit` / `fail` / `cancel` / the declared bare Drop) |
+| `node.admit_slot_async()` | 3 / std | one waker parked, 0 % CPU while queued | The same ticket in an async handler: it waits in the node queue when the bulkhead is full |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | 2 / std | 1 `Box` at arm + 1 clock read/stage | Stage wall/CPU breakdown (opt-in; default path untouched) |
 | `enter_async_auto_profiled` | 3 / std | 1 `Box` + 2 clock reads | Profiled async admission; arms on the admitting poll |
 | `guard.profile_snapshot()` | 2 / std | 1 wall + 1 CPU read | Mid-flight profile without settling |

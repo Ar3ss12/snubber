@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following forty-three invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket):
+The state machine of `snubber` guarantees that the following forty-four invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–42 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket, the queued ticket's place):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1581,6 +1581,36 @@ forgotten ticket, the underscore permit, the ticket that outlives the
 node handle, the mixed-script equation, the guard's untouched books) and
 `tests/conservation_model.rs` (the ticket's own equation).
 
+### Invariant 44: a queued ticket keeps its place
+
+The ticket's async entry is a WAITER, not a refusal: when the bulkhead is
+full the future parks its waker in the node queue (0 % CPU) and is woken
+when a slot comes home. A queue that lost its order would turn backpressure
+into a lottery, so the hand-off is a RESERVATION and the baton never
+stops.
+
+- The hand-off is a RESERVATION: the slot travels WITH the waiter, so a
+  fresh arrival cannot barge in front of a ticket that already queued.
+  The count never dips while the queue is not empty.
+- A cancelled ticket gives the permit BACK: a dropped task must not hold a
+  slot hostage, and the next waiter inherits the slot (a transfer, not a
+  release and a re-reserve).
+- A full QUEUE refuses with `EnterError::QueueFull` (the ceiling is
+  `queue_limit`; `0` disables the queue and the ticket refuses fast), and
+  an evicted waiter is WOKEN, never left hanging: its next poll resolves
+  to the honest verdict.
+- The ticket carries NO rollback: the queue's hand-off is guard-shaped,
+  but a hand-off only moves a SLOT -- the four exits (commit / fail /
+  cancel / the declared bare Drop) stay the ticket's.
+- A ticket that outlived its lease in the queue is refused with
+  `EnterError::QueueTtlExpired`, and the refusal is NOT an admission.
+
+Verification: `tests/slot_ticket_queue.rs` (the hand-off, the
+reservation nobody may steal, the cancelled ticket that gives the permit
+back, the baton that passes, the full queue, the disabled queue, the
+eviction, the expired lease and the ticket's own equation through the
+queue).
+
 ### Test synchronization convention: handshake, not sleep margins
 
 A test that needs another thread to free a resource must synchronize on an
@@ -1609,7 +1639,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the forty-three invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the forty-four invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

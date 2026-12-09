@@ -137,6 +137,7 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 | 23 | [Async resource](examples/23_async_resource.rs) | The guard owns the transaction, the resource is yours |
 | 24 | [Diagnostics triage](examples/24_diagnostics_triage.rs) | The node-level gate sees what the fixed frame cannot |
 | 25 | [Replay fact](examples/25_replay_fact.rs) | The wire cannot prevent a replay; the crate states it |
+| 26 | [HTTP perimeter ticket](examples/26_http_perimeter_ticket.rs) | One request, one slot, four exits: the client-side exit is DECLARED |
 
 ---
 

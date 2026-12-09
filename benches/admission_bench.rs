@@ -2,10 +2,10 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use snubber::pool::{namespace_task, task_lane, task_local, PoolConfig, WorkerPool};
 use snubber::{
     classify_stall_ceiling, find_anomalies_for_node, gateway, write_triage_node, AnomalyPolicy,
-    AsyncResource, ConflateSender, EpochGate, ExecutionEnvelope, FaultKind, IsrBridge, IsrSignal,
-    LeaseChannel, LeaseEvent, PipeDrain, Priority, ProcessToken, PulseWatch, ResourceChannel,
-    SnubberGuard, SnubberNode, StateDigest, TaskConduit, TransactionHeader, WorkerPulse,
-    OP_HEARTBEAT, OP_PULSE,
+    AsyncResource, BenignExits, ConflateSender, EpochGate, ExecutionEnvelope, FaultKind, IsrBridge,
+    IsrSignal, LeaseChannel, LeaseEvent, PipeDrain, Priority, ProcessToken, PulseWatch,
+    ResourceChannel, SnubberGuard, SnubberNode, StateDigest, TaskConduit, TransactionHeader,
+    WorkerPulse, OP_HEARTBEAT, OP_PULSE,
 };
 use std::time::Duration;
 
@@ -1118,6 +1118,48 @@ fn bench_extensibility(c: &mut Criterion) {
     g.finish();
 }
 
+/// The HTTP perimeter's TICKET: one slot, one request, four exits.
+///
+/// The apples-to-apples rows of the slot ticket: the SUCCESS settle, the
+/// BENIGN settle (the client left -- the exit a perimeter DECLARES), and
+/// the parking hand-off (the ticket as a queued waiter). The guard's twin
+/// rows live in `layer2_std` (`node_enter_auto_commit`) and
+/// `layer2_async_waiters` (`async_park_wake_admit_roundtrip`).
+fn bench_slot_ticket(c: &mut Criterion) {
+    let mut g = c.benchmark_group("layer2_slot_ticket");
+
+    // The success settle: ONE compare-exchange claims the slot, and the
+    // settle is lock-free -- no mutex, no allocation, no rollback body.
+    let node = SnubberNode::builder("bench/slot_ticket")
+        .max_in_flight(1024)
+        .build();
+    g.bench_function("slot_ticket_admit_commit", |b| {
+        b.iter(|| {
+            let ticket = node.admit_slot().expect("admitted");
+            // The settle is three atomic RMWs -- it cannot be optimized
+            // away, so it needs no `black_box` wrapper (and `commit()`
+            // returns unit, which `black_box` would reject as a unit arg).
+            ticket.commit();
+        });
+    });
+
+    // The BENIGN settle: the client left. The node declares the class,
+    // so the exit is one lock-free counter and the slot release -- no
+    // mutex, no record, no streak.
+    let benign = SnubberNode::builder("bench/slot_ticket_benign")
+        .max_in_flight(1024)
+        .benign_exits(BenignExits::ClientSide)
+        .build();
+    g.bench_function("slot_ticket_admit_benign_drop", |b| {
+        b.iter(|| {
+            let ticket = benign.admit_slot().expect("admitted");
+            drop(ticket);
+        });
+    });
+
+    g.finish();
+}
+
 fn bench_async_waiters(c: &mut Criterion) {
     use std::future::Future as _;
     use std::task::{RawWaker, RawWakerVTable, Waker};
@@ -1169,6 +1211,28 @@ fn bench_async_waiters(c: &mut Criterion) {
             match core::pin::Pin::new(&mut fut).poll(&mut cx) {
                 std::task::Poll::Ready(Ok(guard)) => guard.commit(),
                 _ => panic!("woken future must admit"),
+            }
+        });
+    });
+
+    // The TICKET's parking hand-off: the slot is held, so the ticket parks
+    // (queue push + the handshake flag), the holder commits (the wake),
+    // and the re-poll redeems the reservation. The twin of the guard's
+    // row above -- same queue, same baton, a ticket instead of a guard.
+    let ticket_parked = SnubberNode::builder("bench/slot_ticket_park")
+        .max_in_flight(1)
+        .build();
+    g.bench_function("slot_ticket_park_wake_admit", |b| {
+        b.iter(|| {
+            let slot = ticket_parked.admit_slot().expect("hold slot");
+            let mut fut = ticket_parked.admit_slot_async();
+            let waker = noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(core::pin::Pin::new(&mut fut).poll(&mut cx).is_pending());
+            slot.commit(); // wake
+            match core::pin::Pin::new(&mut fut).poll(&mut cx) {
+                std::task::Poll::Ready(Ok(ticket)) => ticket.commit(),
+                _ => panic!("the woken ticket must admit"),
             }
         });
     });
@@ -1632,6 +1696,6 @@ fn bench_fault_storm(c: &mut Criterion) {
 criterion_group!(
     name = benches;
     config = fast();
-    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_lease_resource, bench_contended, bench_fault_storm
+    targets = bench_layer1, bench_layer15, bench_layer2, bench_telemetry, bench_layer3, bench_impedance, bench_layer4_layer5, bench_pipe_drain, bench_drain_feed, bench_pool, bench_extensibility, bench_slot_ticket, bench_async_waiters, bench_watchdogs, bench_cold_evidence, bench_lease_resource, bench_contended, bench_fault_storm
 );
 criterion_main!(benches);

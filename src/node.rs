@@ -4793,16 +4793,15 @@ impl SnubberNode {
         // settles to no-op.
         if self.passthrough {
             self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
-            return Ok(SlotPermit {
-                node: Arc::clone(&self.inner),
+            return Ok(SlotPermit::armed(
+                Arc::clone(&self.inner),
                 header,
-                file: loc.file(),
-                line: loc.line(),
+                loc.file(),
+                loc.line(),
                 lane,
-                state: TicketState::Armed,
-                is_probe: false,
-                passthrough: true,
-            });
+                false,
+                true,
+            ));
         }
         // Memory pressure refuses BEFORE the mutex (same law as the
         // guard): one relaxed flag bump, no lock contention with a
@@ -4829,16 +4828,15 @@ impl SnubberNode {
             && !(self.admission_horizon > 0 && self.admission.in_flight() >= self.admission_horizon)
             && self.admission.try_claim_slot(self.max_in_flight, lane)
         {
-            return Ok(SlotPermit {
-                node: Arc::clone(&self.inner),
+            return Ok(SlotPermit::armed(
+                Arc::clone(&self.inner),
                 header,
-                file: loc.file(),
-                line: loc.line(),
+                loc.file(),
+                loc.line(),
                 lane,
-                state: TicketState::Armed,
-                is_probe: false,
-                passthrough: false,
-            });
+                false,
+                false,
+            ));
         }
         // The clock is read BEFORE the mutex: the token bucket must not
         // call it while the node books are locked.
@@ -4934,16 +4932,381 @@ impl SnubberNode {
         let was_half_open =
             inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
         drop(inner);
-        Ok(SlotPermit {
-            node: Arc::clone(&self.inner),
+        Ok(SlotPermit::armed(
+            Arc::clone(&self.inner),
             header,
-            file: loc.file(),
-            line: loc.line(),
+            loc.file(),
+            loc.line(),
             lane,
-            state: TicketState::Armed,
-            is_probe: was_half_open,
-            passthrough: false,
-        })
+            was_half_open,
+            false,
+        ))
+    }
+
+    /// Admit ONE perimeter request as a slot ticket -- the PARKING
+    /// variant.
+    ///
+    /// The same four exits as [`Self::admit_slot`], but the admission may
+    /// WAIT: when the bulkhead is full the future parks its
+    /// [`core::task::Waker`] in the node queue and is woken when a slot
+    /// comes home. The hand-off is a RESERVATION (the slot travels WITH
+    /// the waiter), so a fresh arrival cannot barge in front of a queued
+    /// ticket.
+    ///
+    /// A full QUEUE refuses with [`EnterError::QueueFull`] (the queue's
+    /// ceiling is `queue_limit`; `0` disables the queue and the ticket
+    /// refuses fast). A task TTL that expires in the queue refuses with
+    /// [`EnterError::QueueTtlExpired`].
+    ///
+    /// The ticket carries NO rollback: the queue's hand-off is
+    /// guard-shaped, but a hand-off only moves a SLOT -- the ticket's
+    /// exits stay the ticket's.
+    #[track_caller]
+    pub fn admit_slot_async(&self) -> crate::async_engine::SlotPermitFuture {
+        let loc = core::panic::Location::caller();
+        crate::async_engine::SlotPermitFuture::new(self.clone(), loc)
+    }
+
+    /// The admission core of the PARKING ticket (one poll of the future).
+    ///
+    /// The mirror of [`Self::enter_async_attempt`], without the rollback,
+    /// the wire epoch and the profiler: the ticket is one request, one
+    /// slot, four exits. The queue handshake, the announce, the TTL, the
+    /// breaker, the token bucket and the hand-off are the SAME laws the
+    /// guard's async path obeys -- one queue, one baton.
+    pub(crate) fn admit_slot_async_attempt(
+        &self,
+        a: SlotAttempt<'_>,
+    ) -> core::task::Poll<Result<SlotPermit, EnterError>> {
+        let SlotAttempt {
+            loc,
+            waker,
+            parked_out,
+            prior_state,
+            enqueued_at_ms,
+        } = a;
+        let seq = self.next_sequence();
+        let header = TransactionHeader::new(seq, seq);
+        let lane = Priority::Normal.code() as usize;
+        // Pass-through transit: a dummy ticket that books nothing.
+        if self.passthrough {
+            self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
+            return core::task::Poll::Ready(Ok(SlotPermit::armed(
+                Arc::clone(&self.inner),
+                header,
+                loc.file(),
+                loc.line(),
+                lane,
+                false,
+                true,
+            )));
+        }
+        // Memory pressure: never park a waker behind a draining node.
+        if self.memory_pressure.load(Ordering::Acquire) {
+            self.memory_rejections.fetch_add(1, Ordering::Relaxed);
+            return core::task::Poll::Ready(Err(EnterError::MemoryPressure));
+        }
+        // The re-entrancy law is the guard's: a poll from inside this
+        // node's own rollback body is refused NOW, not parked.
+        if let Some(err) = self.note_reentry() {
+            return core::task::Poll::Ready(Err(err));
+        }
+        // LOCK-FREE FAST PATH: a fresh arrival (never parked), no rate
+        // limiter, no overbooking policy, the horizon not reached and
+        // the breaker Closed -> ONE compare-exchange claims the slot.
+        if prior_state.is_none()
+            && self.rate_per_sec == 0
+            && self.overflow == OverflowPolicy::RejectNew
+            && !(self.admission_horizon > 0 && self.admission.in_flight() >= self.admission_horizon)
+            && self.admission.try_claim_slot(self.max_in_flight, lane)
+        {
+            return core::task::Poll::Ready(Ok(SlotPermit::armed(
+                Arc::clone(&self.inner),
+                header,
+                loc.file(),
+                loc.line(),
+                lane,
+                false,
+                false,
+            )));
+        }
+        let now = now_ms();
+        // The TTL clock starts when the ticket PARKS, not when the future
+        // is built: an executor may buffer the future long before the
+        // first poll, and "expired in queue" must mean it really queued.
+        let wait_ms = now.saturating_sub(enqueued_at_ms.unwrap_or(now));
+        // The waker is cloned BEFORE the lock: `Waker::clone` invokes
+        // foreign vtable code (and may allocate), and no executor code
+        // runs under the node mutex.
+        let waker = waker.clone();
+        let mut inner = self.lock();
+        // 0. Task TTL: a ticket that waited too long in the queue is
+        // refused -- the queue is not a place to rot.
+        if inner.task_ttl_ms > 0 && wait_ms > inner.task_ttl_ms {
+            let record = FaultRecord {
+                context: 0,
+                kind: FaultKind::Timeout,
+                node: inner.name.clone(),
+                file: loc.file(),
+                line: loc.line(),
+                header,
+                detail: Some(FaultDetail::Static("task ttl expired in queue")),
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: wait_ms,
+                elapsed_ms: 0,
+                retry_count: 0,
+            };
+            let mut outcome = Self::record_locked(&mut inner, FaultKind::Timeout, 0);
+            drop(inner);
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            return core::task::Poll::Ready(Err(EnterError::QueueTtlExpired));
+        }
+        // 1. Breaker: OPEN fails fast; HALF_OPEN admits exactly one probe.
+        match inner.admission.breaker() {
+            BreakerState::Open => {
+                let record = FaultRecord {
+                    context: 0,
+                    kind: FaultKind::BreakerOpen,
+                    node: inner.name.clone(),
+                    file: loc.file(),
+                    line: loc.line(),
+                    header,
+                    detail: None,
+                    stage: 0,
+                    stage_label: None,
+                    queue_wait_ms: wait_ms,
+                    elapsed_ms: 0,
+                    retry_count: 0,
+                };
+                let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
+                drop(inner);
+                self.publish_fault(&mut outcome, &record);
+                Self::emit(outcome, record);
+                return core::task::Poll::Ready(Err(EnterError::BreakerOpen));
+            }
+            BreakerState::HalfOpen => {
+                if inner.half_open_probe {
+                    let record = FaultRecord {
+                        context: 0,
+                        kind: FaultKind::BreakerOpen,
+                        node: inner.name.clone(),
+                        file: loc.file(),
+                        line: loc.line(),
+                        header,
+                        detail: None,
+                        stage: 0,
+                        stage_label: None,
+                        queue_wait_ms: wait_ms,
+                        elapsed_ms: 0,
+                        retry_count: 0,
+                    };
+                    let mut outcome = Self::record_locked(&mut inner, FaultKind::BreakerOpen, 1);
+                    drop(inner);
+                    self.publish_fault(&mut outcome, &record);
+                    Self::emit(outcome, record);
+                    return core::task::Poll::Ready(Err(EnterError::BreakerOpen));
+                }
+                inner.half_open_probe = true;
+            }
+            BreakerState::Closed => {}
+        }
+        // A GRANTED waiter owns a slot: the node reserved it when a settle
+        // freed one. It skips the bulkhead check and does NOT claim a
+        // second slot -- the permit it holds IS the slot.
+        let granted = prior_state.is_some_and(|state| state.is_granted());
+        // 2. Bulkhead: if full, park the waker and return Pending.
+        //
+        // F39 HANDSHAKE: the settle releases the slot OUTSIDE the lock,
+        // so a waiter that decides to park must ANNOUNCE itself BEFORE it
+        // re-reads the occupancy. One of the two orders always sees the
+        // other -- no lost wakeup.
+        let mut announce: Option<ParkAnnounce> = None;
+        if !granted && inner.admission.in_flight() >= inner.max_in_flight {
+            let armed = ParkAnnounce::arm(Arc::clone(&inner.admission));
+            if inner.admission.in_flight() >= inner.max_in_flight {
+                announce = Some(armed);
+            }
+            // else: the slot came home while we were deciding -- the
+            // announce is withdrawn and the admission claims it itself.
+        }
+        if let Some(mut announce) = announce {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
+                inner.half_open_probe = false;
+            }
+            // Identity dedup: update THIS ticket's own queue entry.
+            if let Some(prev) = prior_state {
+                if let Some(slot) = inner
+                    .waiters
+                    .iter_mut()
+                    .find(|w| Arc::ptr_eq(&w.state, prev))
+                {
+                    // Swap the waker but drop the replaced one AFTER the
+                    // lock: dropping a `Waker` runs executor code.
+                    let old = core::mem::replace(&mut slot.waker, waker);
+                    *parked_out = Some(Arc::clone(prev));
+                    drop(inner);
+                    drop(old);
+                    return core::task::Poll::Pending;
+                }
+                // The entry is gone: an evictor retired it -> the honest
+                // verdict is `QueueFull`.
+                if prev.is_evicted() {
+                    drop(inner);
+                    return core::task::Poll::Ready(Err(EnterError::QueueFull));
+                }
+            }
+            // The waiter-queue ceiling. `0` means the queue is DISABLED:
+            // nobody may park, so a full bulkhead is refused NOW.
+            let q_cap = inner.queue_limit;
+            let queue_closed = q_cap == 0;
+            let mut evicted_waker: Option<core::task::Waker> = None;
+            let evict_oldest = !queue_closed
+                && inner.waiters.len() >= q_cap
+                && matches!(inner.overflow, OverflowPolicy::EvictOldest);
+            if queue_closed || inner.waiters.len() >= q_cap {
+                if evict_oldest {
+                    // Evict the oldest waiter WOKEN, never silently: its
+                    // next poll resolves to an honest `QueueFull`.
+                    evicted_waker = evict_oldest_waiter(&mut inner);
+                } else {
+                    let record = FaultRecord {
+                        context: 0,
+                        kind: FaultKind::BufferOverflow,
+                        node: inner.name.clone(),
+                        file: loc.file(),
+                        line: loc.line(),
+                        header,
+                        detail: Some(FaultDetail::Static("wait queue full")),
+                        stage: 0,
+                        stage_label: None,
+                        queue_wait_ms: wait_ms,
+                        elapsed_ms: 0,
+                        retry_count: 0,
+                    };
+                    let mut outcome = Self::record_locked(&mut inner, FaultKind::BufferOverflow, 3);
+                    drop(inner);
+                    self.publish_fault(&mut outcome, &record);
+                    Self::emit(outcome, record);
+                    return core::task::Poll::Ready(Err(EnterError::QueueFull));
+                }
+            }
+            // The handshake state is minted here, under the lock: the
+            // single unavoidable park allocation. It never runs on the
+            // admitted steady path.
+            let state = Arc::new(WaiterState::new());
+            *parked_out = Some(Arc::clone(&state));
+            *enqueued_at_ms = Some(now);
+            inner.waiters.push_back(ParkedWaiter { waker, state });
+            announce.disarm();
+            // Telemetry parity with the guard's async arm: the eviction
+            // goes through `record_locked` + the per-kind policy.
+            let evicted_record = evicted_waker.as_ref().map(|_| FaultRecord {
+                context: 0,
+                kind: FaultKind::EvictedOldest,
+                node: inner.name.clone(),
+                file: loc.file(),
+                line: loc.line(),
+                header,
+                detail: Some(FaultDetail::Static("oldest async waiter evicted")),
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: wait_ms,
+                elapsed_ms: 0,
+                retry_count: 0,
+            });
+            let evicted_outcome = evicted_record
+                .as_ref()
+                .map(|_| Self::record_locked(&mut inner, FaultKind::EvictedOldest, 4));
+            drop(inner);
+            if let (Some(record), Some(mut outcome)) = (evicted_record, evicted_outcome) {
+                self.publish_fault(&mut outcome, &record);
+                Self::emit(outcome, record);
+            }
+            if let Some(w) = evicted_waker {
+                w.wake();
+            }
+            return core::task::Poll::Pending;
+        }
+        // 3. Token bucket: at most rate_per_sec admissions per second.
+        if inner.rate_per_sec > 0 {
+            let rate = inner.rate_per_sec;
+            let (last_ms, tokens) = refill_tokens(inner.rate_last_ms, inner.rate_tokens, now, rate);
+            inner.rate_last_ms = last_ms;
+            inner.rate_tokens = tokens;
+            if inner.rate_tokens < 1.0 {
+                if inner.admission.breaker() == BreakerState::HalfOpen {
+                    inner.half_open_probe = false;
+                }
+                let node_name = inner.name.clone();
+                let mut outcome = Self::record_locked(&mut inner, FaultKind::RateLimited, 6);
+                drop(inner);
+                let record = FaultRecord {
+                    context: 0,
+                    kind: FaultKind::RateLimited,
+                    node: node_name,
+                    file: loc.file(),
+                    line: loc.line(),
+                    header,
+                    detail: None,
+                    stage: 0,
+                    stage_label: None,
+                    queue_wait_ms: wait_ms,
+                    elapsed_ms: 0,
+                    retry_count: 0,
+                };
+                self.publish_fault(&mut outcome, &record);
+                Self::emit(outcome, record);
+                return core::task::Poll::Ready(Err(EnterError::RateLimited));
+            }
+            inner.rate_tokens -= 1.0;
+        }
+        // 4. Commit slot: the occupancy lives in the lock-free book.
+        if !granted && !inner.admission.reserve(inner.max_in_flight) {
+            if inner.admission.breaker() == BreakerState::HalfOpen {
+                inner.half_open_probe = false;
+            }
+            let record = FaultRecord {
+                context: 0,
+                kind: FaultKind::BulkheadFull,
+                node: inner.name.clone(),
+                file: loc.file(),
+                line: loc.line(),
+                header,
+                detail: None,
+                stage: 0,
+                stage_label: None,
+                queue_wait_ms: wait_ms,
+                elapsed_ms: 0,
+                retry_count: 0,
+            };
+            let mut outcome = Self::record_locked(&mut inner, FaultKind::BulkheadFull, 3);
+            drop(inner);
+            self.publish_fault(&mut outcome, &record);
+            Self::emit(outcome, record);
+            return core::task::Poll::Ready(Err(EnterError::BulkheadFull));
+        }
+        if granted {
+            // The slot is ALREADY counted in the admission book: it moved
+            // from the settling holder to this waiter. Consume the
+            // reservation instead of claiming a second slot.
+            if let Some(state) = prior_state {
+                state.revoke();
+            }
+        }
+        inner.admission.commit_ticket(lane);
+        let is_probe = inner.admission.breaker() == BreakerState::HalfOpen && inner.half_open_probe;
+        drop(inner);
+        core::task::Poll::Ready(Ok(SlotPermit::armed(
+            Arc::clone(&self.inner),
+            header,
+            loc.file(),
+            loc.line(),
+            lane,
+            is_probe,
+            false,
+        )))
     }
 
     /// The arming record of a ticket admission (PHASE B: no lock held).
@@ -6842,11 +7205,7 @@ impl SnubberNode {
                     // its future so the woken task's re-poll resolves to
                     // an honest `QueueFull` instead of hanging as a
                     // zombie. Wake happens OUTSIDE the lock (PHASE B).
-                    if let Some(old) = inner.waiters.pop_front() {
-                        inner.admission.waiter_left();
-                        old.state.evict();
-                        evicted_waker = Some(old.waker);
-                    }
+                    evicted_waker = evict_oldest_waiter(&mut inner);
                     // `stats.evicted` is bumped by `record_locked` below
                     // (bump kind 4, parity with the sync arm) — do not
                     // double-count here.
@@ -7553,6 +7912,19 @@ fn lock_ledger(ledger: &NodeLedger) -> std::sync::MutexGuard<'_, NodeInner> {
     }
 }
 
+/// Bundled parameters of one TICKET admission poll: the future's
+/// identity and the waker bookkeeping.
+///
+/// The ticket carries no rollback slot: the queue's hand-off moves a
+/// SLOT, and the exits stay the ticket's.
+pub(crate) struct SlotAttempt<'a> {
+    pub loc: &'static core::panic::Location<'static>,
+    pub waker: &'a core::task::Waker,
+    pub parked_out: &'a mut Option<Arc<WaiterState>>,
+    pub prior_state: Option<&'a Arc<WaiterState>>,
+    pub enqueued_at_ms: &'a mut Option<u64>,
+}
+
 /// Bundled parameters of one `enter_async_attempt` poll: the future's
 /// identity, its rollback slot and the waker bookkeeping.
 pub(crate) struct AsyncAttempt<'a, F: FnOnce()> {
@@ -7727,6 +8099,20 @@ fn release_slot_inner(inner: &mut NodeInner, lane: usize) -> bool {
 /// Without a free slot (the bulkhead is still full) the wake stays a
 /// hint: the waiter re-parks, exactly as before.
 ///
+/// Retires the OLDEST waiter WITHOUT granting it anything.
+///
+/// The eviction arm is NOT a hand-off: the evicted waiter gets no slot,
+/// so its next poll resolves to an honest `QueueFull` instead of
+/// hanging as a zombie. The guard's async arm and the ticket's async arm
+/// share THIS pop, so the raw-pop count in the source stays at TWO (this
+/// one and the hand-off's): a new raw pop is how a waiter gets woken as a
+/// HINT, and a hint is how a queued task gets barged in front of (F34).
+fn evict_oldest_waiter(inner: &mut NodeInner) -> Option<core::task::Waker> {
+    let old = inner.waiters.pop_front()?;
+    inner.admission.waiter_left();
+    old.state.evict();
+    Some(old.waker)
+}
 /// Returns the waker to wake OUTSIDE the lock (PHASE B).
 fn hand_off_slot(inner: &mut NodeInner, transferred: bool) -> Option<core::task::Waker> {
     if !transferred {
@@ -8350,6 +8736,33 @@ pub struct SlotPermit {
 }
 
 impl SlotPermit {
+    /// Build an ARMED ticket (crate-internal: the admission paths).
+    ///
+    /// The constructor is crate-internal on purpose: the ticket's EXITS
+    /// are the public API, and a ticket that could be minted outside an
+    /// admission would let a caller own a slot the node never counted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn armed(
+        node: Arc<NodeLedger>,
+        header: TransactionHeader,
+        file: &'static str,
+        line: u32,
+        lane: usize,
+        is_probe: bool,
+        passthrough: bool,
+    ) -> Self {
+        Self {
+            node,
+            header,
+            file,
+            line,
+            lane,
+            state: TicketState::Armed,
+            is_probe,
+            passthrough,
+        }
+    }
+
     /// The admission coordinates of this ticket.
     #[must_use]
     pub fn header(&self) -> &TransactionHeader {

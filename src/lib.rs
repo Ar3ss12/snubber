@@ -317,7 +317,7 @@ pub use async_engine::{
     AsyncLease, AsyncResource, EnterFuture, GateError, LeaseChannel, LeaseDelivery, LeaseEvent,
     LeaseReceiver, LeaseSend, LeaseSender, ProfiledEnterFuture, RecvFuture, Refusal,
     ResourceChannel, ResourceHandover, ResourceReceiver, ResourceRecvFuture, ResourceSend,
-    ResourceSender, TeardownToken,
+    ResourceSender, SlotPermitFuture, TeardownToken,
 };
 
 #[cfg(feature = "std")]

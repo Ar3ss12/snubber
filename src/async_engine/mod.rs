@@ -11,7 +11,7 @@ pub mod pace;
 pub mod resource;
 pub mod settle;
 
-pub use entry::{EnterFuture, ProfiledEnterFuture};
+pub use entry::{EnterFuture, ProfiledEnterFuture, SlotPermitFuture};
 pub use gate::{backpressure_of, classify, retry_after_ms, AsyncGate, GateError, Refusal};
 pub use lease::{
     AsyncLease, LeaseChannel, LeaseDelivery, LeaseEvent, LeaseReceiver, LeaseSend, LeaseSender,
