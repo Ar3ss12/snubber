@@ -15,6 +15,33 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **A CONSTANT'S VALUE IS A WIRE, AND THE SURFACE GATE WAS BLIND TO IT.**
+  The gate scans the crate's public items, but it records a constant's NAME
+  and TYPE, never its VALUE -- so `SNAPSHOT_LEN: usize = 512` becoming `544`
+  looked untouched to it. It is not untouched: `encode()` returns
+  `[u8; SNAPSHOT_LEN]` and the size is IN the type, so a frame persisted
+  under the old size does not fit the new decoder. Measured on this host:
+  the frame was grown to 544 B (four live delivery counters inserted before
+  the node label) and the gate stayed GREEN -- a silent wire break in the
+  very gate whose job is to make a break DECLARED. The 14 wire-sized
+  constants are now compared against the baseline TAG BY VALUE, and a change
+  the api-breaks block does not NAME is RED
+  (`tests/api_surface.rs::the_wire_sized_constants_are_declared_when_they_change`).
+
+- **THE COLD FRAME IS FULL (508/508), and the growth was MEASURED, not
+  guessed.** The 512 B frame has no spare byte: the flight tape ends at
+  476, the node label fills 476..508, the CRC32 seal takes 508..512, and the
+  layout is compile-asserted. A new field in the cold frame is therefore a
+  VERSION BUMP (`SNAPSHOT_VERSION` 8 -> 9 rejects every older frame as
+  `BadVersion` -- the crate never half-parses), and the CRC32 seal -- ~97 %
+  of the encode cost, ~2.0 ns per byte -- is what a bigger frame costs:
+  512 B -> 544 B measured +5.2 % on encode and +7.1 % on decode. The live
+  reaper counters (`compensated_deliveries()`, `pending_teardowns()`) stay
+  NODE state on purpose: the cold scan is a picture of an instant, and the
+  scan that DOES see the live columns is `find_anomalies_for_node`
+  (Invariant 39). The contract is in the User Guide's "Format ceilings are
+  a contract".
+
 - **THE FAULT STORM: the degradation ceiling of the failure path, measured.**
   The contended bench COMMITS; a storm does not. An abort, a watchdog
   timeout or an implicit drop books a FAULT, and the booking takes the node
@@ -420,7 +447,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Test count
 
-The suite is now **883 passed / 0 failed / 7 ignored** (83 unit + 758
+The suite is now **884 passed / 0 failed / 7 ignored** (83 unit + 759
 integration in 100 files + 49 doc-tests).
 
 ## 0.10.0 — 2026-12-09

@@ -1279,6 +1279,14 @@ hand-written list is a CLAIM, not a proof.
 - The scanner does NOT decide whether a change is breaking -- the
   declaration channel argues that, exactly as it does for every other
   break. It only refuses to let a break pass UNDECLARED.
+- A CONSTANT'S VALUE is a wire, and the scanner could not see it: it
+  records a constant's NAME and TYPE, never its VALUE. So the frame size
+  (`SNAPSHOT_LEN: usize = 512`) becoming `544` looked untouched to the gate -- while
+  `encode()` returns `[u8; SNAPSHOT_LEN]` and the size is IN the type, so a
+  frame persisted under the old size does not even fit the new decoder.
+  The wire-sized constants (the snapshot's six, the token frame's six,
+  `SETTLED_RING_MAX`) are therefore compared against the baseline tag BY
+  VALUE, and a change the api-breaks block does not NAME is RED.
 - A parameter NAME is not a break: the signature carries the TYPES, so a
   renamed parameter does not move the surface. A scanner that cries wolf is
   a scanner that gets switched off.
@@ -1286,7 +1294,8 @@ hand-written list is a CLAIM, not a proof.
 Verification: `tests/api_surface.rs` (the gate; the scanner sees the class
 the semver tool cannot, on synthetic sources that change one thing at a
 time; the scanner finds the crate's public items; the scanner ignores
-parameter names). PROOF: `SNUBBER_API_BASELINE=v0.9.0 cargo test --test
+parameter names; the wire-sized constants are compared BY VALUE against the
+baseline tag). PROOF: `SNUBBER_API_BASELINE=v0.9.0 cargo test --test
 api_surface` runs the gate against the tag BEFORE the release that
 introduced the breaks and names all fifteen.
 ### Invariant 42: the reaper mailbox holds every death notice

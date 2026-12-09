@@ -3074,6 +3074,36 @@ seal (`TOKEN_CRC_OFFSET`) — in a 40 B body (`TOKEN_PAYLOAD_LEN` /
 250 ms default pool EOF grace (`DEFAULT_EOF_GRACE_MS`). Changing any of
 them is a wire-format version bump, not a patch.
 
+#### The 512 B frame is FULL, and FULL is not the same as FIXED
+
+`SNAPSHOT_LEN = 512` is not a rounded number: all 508 payload bytes are used
+(the flight tape 330..476, the node label 476..508, the CRC32 seal 508..512),
+and the crate compile-asserts the layout. A new field in the cold frame is
+therefore a VERSION BUMP, not a patch -- and the bump has three consequences
+an app must plan for:
+
+- **The size is in the type.** `encode()` returns `[u8; SNAPSHOT_LEN]` and
+  `decode()` takes `&[u8; SNAPSHOT_LEN]`. A frame persisted under the old size
+  does not fit the new decoder: the failure lands on the APP side
+  (`try_into()` -> "short frame"), not in the crate.
+- **The version moves with it.** `SNAPSHOT_VERSION` 8 -> 9 makes every older
+  frame decode as `BadVersion` -- the crate refuses to half-parse. A file
+  written before the upgrade is unreadable after it, on purpose.
+- **The cost is the CRC, not the copy.** Measured on this host: the CRC32
+  seal is ~97 % of the encode cost (the bitwise `crc32_ieee`, roughly two
+  nanoseconds per byte), and growing the frame from 512 B to 544 B (four live
+  delivery counters inserted before the node label) cost +5.2 % on encode and
+  +7.1 % on decode. The frame is cheap; the FILE FORMAT is the expensive part.
+
+**The live counters do not need the frame.** The reaper's live columns
+(`compensated_deliveries()`, `uncompensated_deliveries()`,
+`pending_teardowns()`) are NODE state, and the cold scan
+(`find_anomalies_for_snapshot`) is blind to them by construction: a frame is
+a picture of an instant, not a monitor. The narrow scan that DOES see them
+is `find_anomalies_for_node`, and the card that prints them is
+`write_triage_node` -- use those when a compensation breaks. The numbers a frame
+WOULD carry are already stale by the time the file is read.
+
 ## Multiplatform POSIX / Linux & Embedded Integration
 
 The crate maintains `#![forbid(unsafe_code)]` and zero external dependencies. Platform-specific system calls (`prctl`, `pidfd`, `clock_gettime`) belong in application code, behind the clean traits provided by `snubber`.

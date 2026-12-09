@@ -954,6 +954,115 @@ fn git_show(spec: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// The wire-sized CONSTANTS are a fourth class the surface gate could not
+/// see.
+///
+/// `parse_const` records a constant NAME and TYPE, never its VALUE -- so
+/// `SNAPSHOT_LEN: usize = 512` -> `= 544` looks untouched to the scan. But
+/// the frame size IS the wire: `encode()` returns `[u8; SNAPSHOT_LEN]`, the
+/// app persists exactly that many bytes, and the crate example re-reads the
+/// file into `[u8; SNAPSHOT_LEN]`. Measured 2026-12-09: the frame was grown
+/// from 512 B to 544 B (the four live delivery counters inserted before
+/// the node label)
+/// and this gate stayed GREEN -- a silent wire break, in the very gate whose
+/// job is to make a break DECLARED.
+///
+/// This test closes the class: every wire-sized constant is compared
+/// against the baseline TAG, and a change the CHANGELOG api-breaks block
+/// does not name is RED.
+#[test]
+fn the_wire_sized_constants_are_declared_when_they_change() {
+    let Some(tag) = latest_tag() else {
+        eprintln!(
+            "SKIP: no release tag reachable -- a packaged crate has no baseline to \
+             compare against. The gate runs in a checkout with tags (CI: \
+             fetch-depth: 0)."
+        );
+        return;
+    };
+
+    let mut checked = 0usize;
+    for (name, rel) in WIRE_SIZED_CONSTANTS {
+        let Ok(current_src) = std::fs::read_to_string(repo_root().join(rel)) else {
+            continue;
+        };
+        let Some(current) = const_value(&current_src, name) else {
+            continue;
+        };
+        let Some(baseline_src) = git_show(&format!("{tag}:{rel}")) else {
+            continue;
+        };
+        let Some(baseline) = const_value(&baseline_src, name) else {
+            // The constant is new or moved: the surface gate owns the
+            // removal, this one owns the VALUE.
+            continue;
+        };
+        checked += 1;
+        if baseline == current {
+            continue;
+        }
+        let declared = declared_breaks();
+        assert!(
+            declared.iter().any(|item| item.contains(name)),
+            "TRIPWIRE FIRED: the wire-sized constant `{name}` changed from {baseline} to \
+             {current} since {tag}, and the change is not declared in the CHANGELOG \
+             api-breaks block. A constant VALUE is the wire: `encode()` returns \
+             `[u8; {name}]`, so the change breaks every app that persisted the \
+             old frame (the size is in the type -- the old bytes do not even fit \
+             the new decoder). Declare it like any other break."
+        );
+    }
+    assert!(
+        checked >= 8,
+        "only {checked} wire-sized constants were compared -- the list or the \
+         baseline scan broke, and a green result here means nothing"
+    );
+}
+
+/// The literal value of a public constant, as the source spells it.
+fn const_value(src: &str, name: &str) -> Option<String> {
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("pub const ") {
+            continue;
+        }
+        let rest = trimmed.trim_start_matches("pub const ");
+        let Some((ident, tail)) = rest.split_once(':') else {
+            continue;
+        };
+        if ident.trim() != name {
+            continue;
+        }
+        let Some((_, value)) = tail.split_once('=') else {
+            continue;
+        };
+        return Some(value.trim().trim_end_matches(';').trim().to_string());
+    }
+    None
+}
+
+/// The constants that ARE a wire contract: their VALUE is the format, and
+/// the surface scanner records only their type.
+const WIRE_SIZED_CONSTANTS: &[(&str, &str)] = &[
+    // The 512 B cold snapshot frame.
+    ("SNAPSHOT_LEN", "src/diagnostics.rs"),
+    ("SNAPSHOT_VERSION", "src/diagnostics.rs"),
+    ("SNAPSHOT_CRC_RANGE", "src/diagnostics.rs"),
+    ("SNAPSHOT_TAPE_CAP", "src/diagnostics.rs"),
+    ("SNAPSHOT_TAPE_OFFSET", "src/diagnostics.rs"),
+    ("SNAPSHOT_LABEL_OFFSET", "src/diagnostics.rs"),
+    // The token wire.
+    ("TOKEN_PAYLOAD_LEN", "src/drain.rs"),
+    ("TOKEN_DATA_LEN", "src/drain.rs"),
+    ("TOKEN_CRC_OFFSET", "src/drain.rs"),
+    ("TOKEN_FRAME_AUTH_LEN", "src/drain.rs"),
+    ("TOKEN_BODY_AUTH_LEN", "src/drain.rs"),
+    ("TOKEN_MAGIC", "src/drain.rs"),
+    ("TOKEN_MAGIC_AUTH", "src/drain.rs"),
+    // The replay window.
+    ("SETTLED_RING_MAX", "src/drain.rs"),
+];
+
 /// The declared breaks of the CHANGELOG: the api-breaks block of the
 /// section under development (the topmost one) and of the section the
 /// manifest names.
