@@ -4,6 +4,71 @@ All notable changes to `snubber`. Benchmarks live in [BENCHMARKS.md](BENCHMARKS.
 the audit-batch fix tables live at the bottom of this file, and the
 current-state contracts live in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
+## Unreleased
+
+The release gate had a hole, and it was the kind that looks like a pass.
+`cargo-semver-checks` has NO lint for an inherent method's RETURN TYPE and
+none for a TYPE ALIAS: a diff that changes only those passes its 202
+checks, and the gate calls that "no breaking change". The last release
+declared its eight breaks BY HAND for exactly that reason -- a hand-written
+list is a CLAIM, not a proof.
+
+### Added
+
+- `tests/api_surface.rs` (4) -- the public SURFACE gate: the class
+  `cargo-semver-checks` cannot see. The scanner reads the crate's public
+  surface -- a function's PARAMETER and RETURN types, a where-clause BOUND,
+  a type alias' target, a public field's type, an enum variant's type, a
+  re-export -- and compares the working tree with the LAST RELEASE TAG (the
+  same baseline the semver gate uses). Every item that was REMOVED or
+  CHANGED must be NAMED in the declaration block of this file; an
+  undeclared break of this class is RED. The baseline is the RELEASE, not a
+  committed fingerprint, so the artifact cannot drift from the published
+  API and nobody has to remember to refresh it.
+  - `the_public_surface_break_since_the_last_release_is_declared` -- the
+    gate itself.
+  - `the_scanner_sees_the_class_the_semver_gate_cannot` -- the scanner is
+    pinned against synthetic sources that change ONE thing at a time (a
+    field type, a return type, an alias target) and must NOT see a renamed
+    PARAMETER: a parameter name is not a break, and a scanner that flags it
+    cries wolf.
+  - `the_surface_scanner_finds_the_public_items` -- a scanner that finds
+    nothing gates nothing (it must see more than 500 public items).
+  - `the_surface_scanner_ignores_parameter_names` -- the signature carries
+    the TYPES, not the names.
+  - PROOF: `SNUBBER_API_BASELINE=v0.9.0 cargo test --test api_surface`
+    runs the gate against the tag BEFORE the release that introduced the
+    breaks -- the diff the semver gate called "no breaking change" -- and
+    it names all fifteen of them.
+  - THE GATE FOUND A REAL OMISSION: run against `v0.9.0` the gate names
+    fifteen breaks, and one of them was NOT in the declaration block that
+    shipped -- `Supervisor::run_satellite_guard`, the SATELLITE twin of the
+    supervised guard, whose callback bound changed with the others. The
+    block above now names it and the prose names it: a break the machine
+    cannot see is a break a human must publish, and this one had slipped
+    through. The 0.10.0 release did ship the break -- the declaration is
+    corrected here, not rewritten.
+
+### Changed
+
+- The committed bench snapshot is refreshed: `docs/evidence/2026-12-09_bench_snapshot.md`
+  is now the artifact BENCHMARKS.md quotes (the `BENCH_ARTIFACT` constant in
+  `tests/doc_sync.rs`), and every `~<number>` in BENCHMARKS.md comes from it
+  again. The run measured the RELEASED tree with the HARNESS unchanged, so
+  the deltas are the HOST's, not the crate's -- and one of them is the
+  lesson of the batch: the cold verdict line (`diagnostic_line`, the FNV-1a
+  hash a user pastes into a bug report) read 2.24 us in the December
+  artifact and 325 ns now, with a byte-identical bench closure and a
+  byte-identical crate function. Criterion's own baseline agrees (-85.5 %),
+  so the December figure was NOT reproducible and is not claimed: a number
+  nobody re-measured is a CLAIM, not a measurement. The December artifact
+  stays committed as the record of that tree.
+
+### Test count
+
+The suite is now **853 passed / 0 failed / 7 ignored** (83 unit + 722
+integration in 98 files + 48 doc-tests).
+
 ## 0.10.0 — 2026-12-09
 
 The release path now exists in TWO flavors, and the two are held together by
@@ -274,7 +339,8 @@ is mechanical:
 - `PoolReap::token` is a `RescuedToken`, and
   `PoolLane::take_rescued_tokens` hands back a `Vec<RescuedToken>`.
 - The `on_dead_token` callback of `Supervisor::run_supervised_guard` (and
-  its lease/argv siblings) takes a `RescuedToken`.
+  its lease/argv/memory siblings, and the SATELLITE twin
+  `Supervisor::run_satellite_guard`) takes a `RescuedToken`.
 
 The release gate cannot see these breaks by itself: `cargo-semver-checks`
 has NO lint for an inherent method's return type and none for a type alias,
@@ -292,6 +358,7 @@ await_post_mortem_all
 PoolReap::token
 PoolLane::take_rescued_tokens
 Supervisor::run_supervised_guard
+Supervisor::run_satellite_guard
 -->
 
 ### Fixed: the release lanes never ran on Windows

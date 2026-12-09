@@ -360,6 +360,14 @@ The public verdict surface evolves additively and honestly:
   would itself be breaking. New telemetry goes into a new
   `#[non_exhaustive]` view (`RollbackPhase`), never into an existing
   struct.
+- The surface is CHECKED, not promised: `tests/api_surface.rs` diffs the
+  crate's public surface (the parameter and return types, a where-clause
+  bound, a type alias' target, a public field's type, an enum variant's
+  type, a re-export) against the LAST RELEASE TAG, and every removed or
+  changed item must be NAMED in the CHANGELOG's api-breaks block or the
+  suite is RED. The semver tool has no lint for a changed return type and
+  none for a type alias, so that class is the surface gate's own
+  (Invariant 41).
 - Foreign hooks never run under the node lock. `friction_fn` /
   `friction_fn_ptr` / `pressure_fn` handlers are stored as
   `Arc<dyn Fn + Send + Sync>`, cloned (one atomic increment) under the
@@ -1230,6 +1238,36 @@ rescue by default, an unknown commit does not poison the ring, the window
 is bounded, a captured authenticated frame re-arms the transaction, the
 pool lane forwards the fact and the policy).
 
+### Invariant 41: a public-surface break is DECLARED, not promised
+
+The semver gate has a hole, and the hole is where a break hides. There is
+no lint for an inherent method's RETURN TYPE and none for a TYPE ALIAS, so
+a diff that changes only those passes every check the tool makes, and the
+gate calls that "no breaking change". The declaration channel (the
+CHANGELOG's api-breaks block) is where such a break is argued -- but a
+hand-written list is a CLAIM, not a proof.
+
+- The crate's public SURFACE is scanned from the source: a function's
+  parameter and return types, a where-clause bound, a type alias' target,
+  a public field's type, an enum variant's type, a re-export.
+- The baseline is the LAST RELEASE TAG, not a committed fingerprint: the
+  artifact cannot drift from the published API, and nobody has to remember
+  to refresh it.
+- Every item that was REMOVED or CHANGED since that tag must be NAMED in
+  the declaration block. An undeclared break is RED.
+- The scanner does NOT decide whether a change is breaking -- the
+  declaration channel argues that, exactly as it does for every other
+  break. It only refuses to let a break pass UNDECLARED.
+- A parameter NAME is not a break: the signature carries the TYPES, so a
+  renamed parameter does not move the surface. A scanner that cries wolf is
+  a scanner that gets switched off.
+
+Verification: `tests/api_surface.rs` (the gate; the scanner sees the class
+the semver tool cannot, on synthetic sources that change one thing at a
+time; the scanner finds the crate's public items; the scanner ignores
+parameter names). PROOF: `SNUBBER_API_BASELINE=v0.9.0 cargo test --test
+api_surface` runs the gate against the tag BEFORE the release that
+introduced the breaks and names all fifteen.
 ## 2. Verification Protocol
 
 The continuous integration suite validates these invariants under sustained chaos testing:
@@ -1359,9 +1397,11 @@ flavor) and `tests/doc_sync.rs` classify as follows:
 | Gate 4 — forbidden-metaphors grep (src, benches, examples, tests) | AGENTS.md §14 documentation register | Tripwire | Style policy — there is no semantic oracle for "what reads as marketing" |
 | Gate 5 — core-only unit tests on the host + `thumbv7em-none-eabihf` compile + feature-shape anchors | The `no_std` layer, tests included, builds and passes without default features, and the library builds on bare metal | Oracle (the run and the compile) with tripwire anchors | The bare-metal build IS the gate; the host half runs the `#[cfg(test)]` blocks on both core shapes (`--no-default-features` and `--features alloc`), because those blocks compile against std in every default-feature run and a `Vec` in them failed only CI in 0.7.1. Missing toolchain = SKIP, and on CI SKIP = FAIL |
 | Gate 6 — `cargo-semver-checks` against the last release | Public API honors semver | Oracle | Real API diff against the published baseline; on CI SKIP = FAIL |
+| Gate 6b -- `tests/api_surface.rs` (the public SURFACE gate) | Every break of the class the semver tool cannot see is DECLARED | Oracle (the diff against the release tag) + declaration channel | `cargo-semver-checks` has no lint for an inherent method's return type and none for a type alias, so a diff that changes only those passes its 202 checks and the gate calls that "no breaking change" -- a hand-written list is a claim, not a proof. The scanner reads the crate's public surface (parameter and return types, where-clause bounds, alias targets, public field types, variant types, re-exports) and diffs it against the LAST RELEASE TAG; every removed or changed item must be named in the CHANGELOG's api-breaks block or the suite is RED. The baseline is the release, not a committed fingerprint, so the artifact cannot drift from the published API. A parameter name is not a break: the signature carries the TYPES, so a renamed parameter does not move the surface |
+
 | Gate 7 — `mem::forget` text scan | Guards are never leaked by `mem::forget` | Tripwire around the oracle (deny) | The clippy deny is the enforcement; the grep is redundancy for the lint's restrict-group blind spots |
 | `doc_sync` — headings, taglines, layer column, module paths, anchors | Public docs agree with each other and with the source layout | Tripwire | Text policy of prose docs; no oracle outside the text exists. Fails per doc, per heading |
-| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against the committed artifact `docs/evidence/2026-12-05_bench_snapshot_observer_rows.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
+| `doc_sync` — bench numbers | Measured latencies live in exactly one doc and equal the committed Criterion snapshot | Oracle against artifact | `test_bench_numbers_match_evidence_artifact` checks every `~<number>` citation in BENCHMARKS.md against the committed artifact `docs/evidence/2026-12-09_bench_snapshot.md` (round-or-truncate), and README.md / docs/USER_GUIDE.md fail the suite if they quote any latency figure — they link instead of copying numbers; the guide's API & cost quick reference is a signature/footprint dictionary whose measured cost cells were replaced with structural costs (0.6.11). `test_bench_rows_quote_their_own_measurement` pairs each BENCHMARKS.md row with the snapshot row it names and requires the number to come from THAT measurement: an existence check alone let `pool.expired_lanes` publish another row's 5.4 ns while its own sweep measured 516 ns (2026-10-30) |
 | `doc_sync` — release history | The User Guide describes the current state; release history lives only in CHANGELOG.md | Tripwire | `test_guide_has_no_release_history` rejects the history constructs in the guide — `Fixed in …` / `Fixed after …` headings, a version-labelled Extensibility heading, `v0.…` header teasers — because a guide that narrates past releases reads stale the day after release; the audit tables live in the CHANGELOG appendix (0.6.11) |
 | `doc_sync` — storm numbers | The BENCHMARKS.md termination-storm tables equal the committed harness reports | Oracle against artifact | `test_storm_tables_match_committed_reports` rebuilds, for each of the three 2026-10-31 reports (armed-hold, free-running, 8-lane saturation), the mode row, the per-lane bullet, the histogram-band line, the killer-counter line, the machine caption and the rescue-accounting fragment, and requires an exact line match against `docs/evidence/2026-10-31_multi_lineage_*_report.json`. Before quoting anything it checks each artifact against itself: `verdict: PASS`, `report_schema: 2`, release profile, `checks == lanes × 11/10 + 4/3` (11 per lane under `-ArmedHold`, 10 without the ambush-rate gate) with none red, one `armed_hold matches flag` gate per lane, one `resource window readable` gate per lane, kills/bands/killer counters/`tokens_rescued` conserved across lanes, `final_generation == kills + 1`, zero stale pids, `tokens_rescued == true_ambush` and `tokens_rescued + clean_settles == kills_completed`. The reader is scoped (one key inside one object) because `dispatch_us`, `samples` and `final_generation` appear once in the aggregate and once per lane — a first-occurrence reader answers an aggregate question with lane 0's number. The citation is pinned in both directions: BENCHMARKS.md must link every artifact it quotes and must not name the superseded 2026-10-27 or 2026-10-30 set as current evidence (both stay committed as the record of their tree). The CI-runner rows cite one named workflow run and are read from its workflow annotations — a runner's report is not a repository artifact, and the table says so in its own caption |
 | `doc_sync` — pool storm numbers | The three `supervisor_pool_stress*` rows equal their committed reports | Oracle against artifact | `test_pool_storm_tables_match_committed_reports` derives every pool row from `docs/evidence/2026-10-30_pool_*_stress_report.json` and re-checks the report's own accounting first: `ambush + escape + stillborn + deadlocks == reaped`, `rescued == ambush == tokens_seen`, `final_generation == reaped/lanes + 1` per lane, 0 `token_lane_mismatch`, 0 conservation breaks — plus the per-mode extras (lease: `lease_kills == reaped` and a monitor that actually ran, whose `monitor_checks` the prose quotes; mixed: `deadlock: true` with `deadlocks == reaped/lanes`, because an orphan leg is named rather than counted as a rescue). It then reads `docs/USER_GUIDE.md`: the guide must name the committed `2026-10-30_pool_` set and must not carry `wall_ms` or `monitor_checks` at all — a clock column copied into prose goes stale on the next run and nothing re-derives it, and the guide did cite the superseded debug set until 0.7.7 |
@@ -1444,7 +1484,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the thirty invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the forty-one invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

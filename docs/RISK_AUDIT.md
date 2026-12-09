@@ -339,6 +339,29 @@ clone).
 
 ---
 
+### 5.8 The release gate cannot see a changed RETURN TYPE -- FIXED (the surface gate)
+
+`cargo-semver-checks` has NO lint for an inherent method's return type and
+none for a type alias: a diff that changes only those passes its 202
+checks, and the gate calls that "no breaking change". A break published
+that way reaches the user as a source-level surprise -- no major bump, no
+migration note -- which is the one error a semver contract must never make.
+
+The class is now CHECKED, not remembered: `tests/api_surface.rs` scans the
+crate's public surface (the parameter and return types, a where-clause
+bound, a type alias' target, a public field's type, an enum variant's
+type, a re-export) and diffs it against the LAST RELEASE TAG. Every item
+that was removed or changed must be NAMED in the CHANGELOG's declaration
+block, or the suite is RED. The baseline is the release itself, so the
+check cannot drift from the published API.
+
+What it does NOT do: it does not decide whether a change is breaking --
+the declaration channel argues that, as it does for every other break. It
+only refuses to let a break pass undeclared. And a parameter NAME is not a
+break: the signature carries the types, so a renamed parameter does not
+move the surface.
+
+---
 ## What this batch changed
 
 | file | change |
@@ -355,6 +378,9 @@ clone).
 | `src/pool/lane.rs` | the lane forwards the replay fact and carries the policy |
 | `tests/misuse_replay.rs` | NEW: the replay fact, the strict policy, the bounded window, the captured frame |
 | `docs/INVARIANTS.md` | Invariant 40: a replay is a FACT the crate states, not a verdict it guesses |
+| `tests/api_surface.rs` | NEW: the public surface gate -- the class the semver tool cannot see, checked against the last release tag |
+| `docs/INVARIANTS.md` | Invariant 41: a public-surface break is DECLARED, not promised |
+
 
 The rules the batch follows: a number the crate CANNOT prove is not
 assumed -- it is booked as not-proven and said so; a limit that cannot be
