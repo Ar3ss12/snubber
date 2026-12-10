@@ -1033,6 +1033,26 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   trip latch's `fetch_or`/`swap` need a CAS, so the bridge needs
   `thumbv7em` (Cortex-M4/M7) or a `portable-atomic` shim.
 
+- **THE SOURCE GATE READ PROSE, AND THE PROSE WAS ONE EDIT AWAY FROM
+  WINNING.** The tripwire that keeps the ISR ring CAS-free scanned the
+  RAW source for the string `compare_exchange`, so a COMMENT that named
+  the call would have raised it -- and the module's own comment explains
+  WHY there is no CAS ("A CAS loop defended against two producers"), so
+  the next wording change to that sentence could have turned the gate
+  RED for a punctuation edit. The gate reads CODE now: comments and
+  string literals are stripped before the scan, and it looks for the
+  CALL spellings -- `compare_exchange` (which covers
+  `compare_exchange_weak`) and `fetch_update` -- never for the word
+  "CAS". The `pending()` order check reads the stripped source too, so
+  a comment cannot fake the read order either. Both directions are
+  pinned: a comment that names `compare_exchange` leaves the gate GREEN,
+  and a real call turns it RED and names the spelling it found.
+
+- **A STALE "one atomic op".** The `shed` saturation test's doc comment
+  still described the increment as ONE atomic operation; it has been a
+  load and a store since the CAS loop came out. It states the law now:
+  the counter never wraps.
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
@@ -1045,7 +1065,7 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **982 passed / 0 failed / 7 ignored** (86 unit + 852
+The suite is now **983 passed / 0 failed / 7 ignored** (86 unit + 853
 integration in 104 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

@@ -384,8 +384,8 @@ mod unit_tests {
         assert_eq!(bridge.shed_count(), 5);
     }
 
-    /// The saturating add is one atomic op: after the ceiling every extra
-    /// shed must leave the counter at `u16::MAX`, never wrap to 0.
+    /// The saturating add never wraps: after the ceiling every extra shed
+    /// must leave the counter at `u16::MAX`, never at 0.
     #[test]
     #[cfg_attr(miri, ignore)] // 65,535 pushes: plain counter math, no model value
     fn shed_saturates_at_the_ceiling_without_wrap() {
