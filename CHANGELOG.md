@@ -963,6 +963,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   the double spend — is now detected. The migration is one argument:
   `check_idempotent(body)` -> `check_idempotent(body, witness)`.
 
+- **`Protected`'s DOCSTRING NOW STATES THE PROMISE, AND THE ORDER RULE
+  MOVED INSIDE.** The public doc described the DECLARATION order of the
+  two fields ("the guard is declared FIRST") — a fact a caller cannot
+  see, since both fields are private. It states the guarantee the caller
+  can rely on now: the rollback runs BEFORE the resource is released, so
+  the resource is still alive while the rollback executes. The declaration
+  order itself is an internal `// INVARIANT:` note above the `guard`
+  field, and a tripwire test pins it: swap the two fields (a field sort
+  for alignment would do it) and `tests/guard.rs` goes RED — the
+  rollback would see a dead resource.
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
@@ -975,7 +986,7 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **976 passed / 0 failed / 7 ignored** (85 unit + 847
+The suite is now **977 passed / 0 failed / 7 ignored** (85 unit + 848
 integration in 102 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

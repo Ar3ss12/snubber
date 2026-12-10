@@ -254,10 +254,10 @@ fn commit_releases_resource_intact() {
 fn error_drops_resource_and_executes_rollback_once() {
     static ROLLBACKS_ON_DROP: AtomicU32 = AtomicU32::new(0);
     ROLLBACKS_ON_DROP.store(0, Ordering::SeqCst);
-    // Drop order witness: rollback must observe resource alive
-    // (guard field drops before wrapped resource field).
-    let state_marker = Arc::new(AtomicU32::new(0));
-    let probe = Arc::clone(&state_marker);
+    // The rollback must SEE the resource alive: the guard field drops first,
+    // so the resource is still there when the rollback runs.
+    let state_marker = Arc::new(AtomicU32::new(0)); // 1 = alive, 2 = dropped
+    let seen_by_rollback = Arc::new(AtomicU32::new(0));
     struct ResourceProbe {
         state: Arc<AtomicU32>,
     }
@@ -270,10 +270,13 @@ fn error_drops_resource_and_executes_rollback_once() {
         state: Arc::clone(&state_marker),
     };
     state_marker.store(1, Ordering::SeqCst); // active during transaction
+    let marker_in_rollback = Arc::clone(&state_marker);
+    let seen = Arc::clone(&seen_by_rollback);
     let guard = SnubberGuard::new(2, 2, move || {
         ROLLBACKS_ON_DROP.fetch_add(1, Ordering::SeqCst);
-        // Rollback runs while resource still lives: marker is 1.
-        probe.store(probe.load(Ordering::SeqCst), Ordering::SeqCst);
+        // A panic inside the rollback is SWALLOWED by the guard, so the
+        // observation is recorded here and the verdict is asserted outside.
+        seen.store(marker_in_rollback.load(Ordering::SeqCst), Ordering::SeqCst);
     });
     let mut p = Protected::new(res, guard);
     let _ = p.get_mut();
@@ -284,9 +287,55 @@ fn error_drops_resource_and_executes_rollback_once() {
         "exactly one rollback execution"
     );
     assert_eq!(
+        seen_by_rollback.load(Ordering::SeqCst),
+        1,
+        "the rollback must run while the resource is still alive"
+    );
+    assert_eq!(
         state_marker.load(Ordering::SeqCst),
         2,
         "resource dropped after guard rollback completed"
+    );
+}
+
+#[test]
+fn protected_runs_the_rollback_before_it_releases_the_resource() {
+    // The compiler cannot see the ORDER of the two fields of `Protected`:
+    // swap them (a field sort for alignment would do it) and the resource
+    // dies BEFORE the rollback runs. This log is the tripwire.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Event {
+        Rollback,
+        ResourceDropped,
+    }
+    let log: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct ResourceProbe {
+        log: Arc<Mutex<Vec<Event>>>,
+    }
+    impl Drop for ResourceProbe {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().push(Event::ResourceDropped);
+        }
+    }
+
+    let rollback_log = Arc::clone(&log);
+    let guard = SnubberGuard::new(9, 900, move || {
+        rollback_log.lock().unwrap().push(Event::Rollback);
+    });
+    let p = Protected::new(
+        ResourceProbe {
+            log: Arc::clone(&log),
+        },
+        guard,
+    );
+    drop(p);
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Event::Rollback, Event::ResourceDropped],
+        "the guard field must be declared BEFORE the resource field: \
+         drop glue drops the fields in declaration order"
     );
 }
 

@@ -7,10 +7,16 @@ use core::ops::{Deref, DerefMut};
 #[cfg(feature = "std")]
 pub use crate::node::SafeLockExt;
 
-/// The guard is declared FIRST: drop glue drops the fields in declaration
-/// order, so the rollback runs BEFORE the resource is released.
+/// A resource bound to a transaction: `commit()` takes it back, and every
+/// other exit rolls it back and drops it.
+///
+/// The rollback runs BEFORE the resource is released: the resource is still
+/// alive while the rollback executes.
 #[must_use = "Protected resource must be consumed via commit() to retrieve the inner value, or dropped/aborted to trigger rollback"]
 pub struct Protected<T, F: FnOnce()> {
+    // INVARIANT: the guard field is declared FIRST -- drop glue drops the
+    // fields in declaration order, so the rollback runs while the resource is
+    // alive. Swap the two fields and the resource dies before the rollback.
     guard: SnubberGuard<F>,
     resource: T,
 }
@@ -39,8 +45,6 @@ impl<T, F: FnOnce()> Protected<T, F> {
     /// Disarms the guard and takes the resource back.
     #[inline]
     pub fn commit(self) -> T {
-        // The guard FIRST: it disarms the rollback, so moving the resource
-        // out cannot run it.
         self.guard.commit();
         self.resource
     }
