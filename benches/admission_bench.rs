@@ -2,10 +2,10 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use snubber::pool::{namespace_task, task_lane, task_local, PoolConfig, WorkerPool};
 use snubber::{
     classify_stall_ceiling, find_anomalies_for_node, gateway, write_triage_node, AnomalyPolicy,
-    AsyncResource, BenignExits, ConflateSender, EpochGate, ExecutionEnvelope, FaultKind, IsrBridge,
-    IsrSignal, LeaseChannel, LeaseEvent, PipeDrain, Priority, ProcessToken, PulseWatch,
-    ResourceChannel, SnubberGuard, SnubberNode, StateDigest, TaskConduit, TransactionHeader,
-    WorkerPulse, OP_HEARTBEAT, OP_PULSE,
+    AsyncResource, BenignExits, BreakerPolicy, ConflateSender, EpochGate, ExecutionEnvelope,
+    FaultKind, IsrBridge, IsrSignal, LeaseChannel, LeaseEvent, PipeDrain, Priority, ProcessToken,
+    PulseWatch, ResourceChannel, SnubberGuard, SnubberNode, StateDigest, TaskConduit,
+    TransactionHeader, WorkerPulse, OP_HEARTBEAT, OP_PULSE,
 };
 use std::time::Duration;
 
@@ -1154,6 +1154,26 @@ fn bench_slot_ticket(c: &mut Criterion) {
         b.iter(|| {
             let ticket = benign.admit_slot().expect("admitted");
             drop(ticket);
+        });
+    });
+
+    // The BACKEND-FAILED settle: the fault path. The node books the
+    // fault -- the mutex, a `FaultRecord`, the failure streak, the
+    // policy table -- so this row is the price of a DOWNSTREAM failure:
+    // the exit the HTTP perimeter takes when the backend dies.
+    //
+    // The breaker is switched OFF on purpose (`BreakerPolicy::Off`): the
+    // row must measure the fault path, not the trip that follows it, and
+    // a node that tripped after three failures would refuse the next
+    // admission -- the row would then measure a REFUSAL.
+    let failing = SnubberNode::builder("bench/slot_ticket_fail")
+        .max_in_flight(1024)
+        .breaker(BreakerPolicy::Off)
+        .build();
+    g.bench_function("slot_ticket_fail_settle", |b| {
+        b.iter(|| {
+            let ticket = failing.admit_slot().expect("admitted");
+            ticket.fail(FaultKind::Timeout);
         });
     });
 

@@ -173,3 +173,129 @@ async fn main() {
     println!("listening on http://localhost:3000/charge");
     axum::serve(listener, app).await.expect("serve");
 }
+
+#[cfg(test)]
+mod tests {
+    //! The TEMPLATE's own contract, pinned.
+    //!
+    //! The crate's suite proves the primitives; these tests prove that
+    //! THIS template wires them the way the guide claims -- the header
+    //! units, the four exits and the handler flow. A template that drifts
+    //! away from its own documentation must fail here, not in production.
+
+    use super::*;
+
+    /// A perimeter node: the client leaving is declared benign.
+    fn perimeter() -> SnubberNode {
+        SnubberNode::builder("test/http")
+            .max_in_flight(8)
+            .benign_exits(BenignExits::ClientSide)
+            .build()
+    }
+
+    fn app(node: &SnubberNode) -> App {
+        App {
+            gate: AsyncGate::new(node.clone()).expect("the gate accepts this node"),
+        }
+    }
+
+    #[test]
+    fn the_retry_after_header_counts_in_seconds_and_the_ms_rides_next_to_it() {
+        let response = verdict(&EnterError::BulkheadFull);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        // RFC 9110: the integer in `Retry-After` is SECONDS. The crate
+        // advises 10 ms, so the header says 1 -- and the exact advice
+        // rides next to it, in the unit the crate actually speaks.
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
+        assert_eq!(response.headers().get(RETRY_AFTER_MS).unwrap(), "10");
+    }
+
+    #[test]
+    fn the_seconds_round_up_never_down() {
+        // A second of memory pressure is EXACTLY one second: rounding up
+        // must not turn 1000 ms into 2, and rounding down must not turn
+        // it into 0 (a client that comes back at once).
+        let response = verdict(&EnterError::MemoryPressure);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
+        assert_eq!(response.headers().get(RETRY_AFTER_MS).unwrap(), "1000");
+    }
+
+    #[test]
+    fn a_refusal_without_advice_carries_no_retry_after_header() {
+        // A stale epoch is `Ignore`: the answer is 200 and there is
+        // nothing to pace -- so no header at all.
+        let response = verdict(&EnterError::StaleEpoch);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(RETRY_AFTER).is_none());
+        assert!(response.headers().get(RETRY_AFTER_MS).is_none());
+    }
+
+    #[test]
+    fn the_open_breaker_is_a_503_and_a_bad_input_is_a_400() {
+        assert_eq!(
+            verdict(&EnterError::BreakerOpen).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            verdict(&EnterError::InvariantBreach("nope")).status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn the_handler_commits_the_ticket_and_gives_the_slot_back() {
+        let node = perimeter();
+        let response = charge(State(app(&node)), "7".to_string()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        assert!(String::from_utf8_lossy(&body).contains("charged 7"));
+        assert_eq!(
+            node.in_flight(),
+            0,
+            "the committed ticket gives the slot back"
+        );
+        assert_eq!(node.slot_committed(), 1);
+        assert_eq!(node.slot_failed(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_handler_fails_the_ticket_when_the_downstream_dies() {
+        let node = perimeter();
+        let response = charge(State(app(&node)), "0".to_string()).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(node.in_flight(), 0, "the failed ticket gives the slot back");
+        assert_eq!(node.slot_failed(), 1, "the backend failure is booked");
+        assert_eq!(node.slot_committed(), 0);
+        // The fault is a NODE fault: it is in the node's own ledger, and
+        // it feeds the failure streak that opens the breaker.
+        let stats = node.stats();
+        assert_eq!(stats.reported[FaultKind::Timeout.index()], 1);
+    }
+
+    #[tokio::test]
+    async fn a_bad_body_never_takes_a_slot() {
+        let node = perimeter();
+        let response = charge(State(app(&node)), "abc".to_string()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(node.in_flight(), 0);
+        assert_eq!(node.slot_started(), 0, "a bad request is never admitted");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_is_a_benign_exit_and_leaves_the_breaker_closed() {
+        // The template's central claim: on an HTTP edge the CLIENT is
+        // the one who leaves. Three cancelled requests must NOT open the
+        // breaker for the whole node.
+        let node = perimeter();
+        for _ in 0..3 {
+            let ticket = node.admit_slot().expect("admitted");
+            drop(ticket); // the client hung up: the bare Drop
+        }
+        assert_eq!(node.slot_benign_releases(), 3, "three benign exits");
+        assert_eq!(node.slot_failed(), 0, "no fault, no streak, no mutex");
+        assert_eq!(node.stats().breaker_trips, 0, "the breaker stays closed");
+        assert_eq!(node.in_flight(), 0);
+    }
+}

@@ -116,6 +116,45 @@ jobs:
       - name: Package Integrity (dry-run publish)
         run: cargo publish --dry-run --locked
 
+  # 1c. TEMPLATE SUITES: the two production templates under
+  # `templates/` are SEPARATE crates (the library stays zero-dependency),
+  # so the crate's own suite never compiled them. A template that drifted
+  # away from its own documentation was invisible to every gate: the axum
+  # template's `Retry-After` header carried MILLISECONDS in a field that
+  # RFC 9110 defines in seconds, and the lease template's
+  # `AsyncResource` was created after the `match` and taken back on the
+  # next line -- dead code, with a closer that never ran. These suites pin
+  # the templates' own contracts, so a regression is a RED lane instead of
+  # a copy-paste into production.
+  templates:
+    name: Production template suites (${{ matrix.os }})
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Template formatting (the templates are their own crates)
+        run: |
+          cargo fmt --check --manifest-path templates/axum_gate/Cargo.toml
+          cargo fmt --check --manifest-path templates/tokio_lease/Cargo.toml
+
+      - name: Template suite: the HTTP perimeter
+        run: cargo test --locked --manifest-path templates/axum_gate/Cargo.toml
+
+      - name: Template suite: the async transaction
+        run: cargo test --locked --manifest-path templates/tokio_lease/Cargo.toml
+
   # 1b. MSRV FLOOR: the library must build on the declared `rust-version`.
   # Deliberately NOT `-D warnings`: linting belongs to the stable quality
   # job, and rustc 1.70 reports cfg-dependent dead code that newer rustc

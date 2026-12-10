@@ -15,6 +15,38 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE TEMPLATES HAD NO TESTS, AND NO CI LANE EITHER.** The two
+  production templates are SEPARATE crates (the library stays
+  dependency-free), so the crate's own suite never compiled them: a
+  template that drifted away from its own documentation was invisible to
+  every gate. The axum template's `Retry-After` header carried
+  MILLISECONDS in a field RFC 9110 defines in seconds, and the lease
+  template's `AsyncResource` was created after the `match` and taken
+  back on the next line -- dead code, with a closer that never ran. Both
+  templates now carry a suite that pins the contract they TEACH (12
+  tests between them), and a new CI lane runs them on Linux and Windows.
+  - `templates/axum_gate/`: the header units (`Retry-After` in seconds,
+    `x-retry-after-ms` beside it), the rounding UP, the verdict per
+    refusal class, the handler's three answers (200 / 502 / 400), and the
+    DECLARED benign class -- three client-side exits must NOT open the
+    breaker.
+  - `templates/tokio_lease/`: the transaction moved into a testable
+    function, and the suite pins the three exits: the success commits and
+    the resource comes back, the honest error compensates IN PLACE and
+    fires NO death notice, and the dead stack hands the slot to the
+    reaper and the resource to the closer -- with the slot still HELD
+    until the compensation is acknowledged.
+
+- **THE PERIMETER'S THIRD EXIT WAS NEVER MEASURED.** The ticket's FAIL
+  path (the backend died) is the one exit that takes the node mutex --
+  the success settle and the DECLARED client-side exit are both
+  lock-free -- and the HTTP template now takes it, so it carries a row:
+  `slot ticket admit + fail (backend failed)`, measured at 144.5 ns in
+  one run of the `layer2_slot_ticket` group (the commit read 54.2 ns and
+  the benign drop 52.4 ns IN THE SAME RUN -- roughly 2.7x the success
+  settle). The row switches the breaker OFF (`BreakerPolicy::Off`): it
+  measures the fault path, not the trip that follows it.
+
 - **THE BREAKER'S OWN SWITCH: `BreakerPolicy::Off`, the ONE way to say
   "never isolate".** The breaker has THREE trip triggers, and each one
   answers to its OWN knob: the consecutive-failure STREAK

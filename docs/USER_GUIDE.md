@@ -141,6 +141,11 @@ books the fault, so a downstream that stays broken opens the breaker),
 `cancel()` when the client left, and the bare `Drop` -- which on a
 `ClientSide` node is the same benign exit, counted without a mutex.
 
+The file ends with the suite that pins that contract:
+`cargo test --manifest-path templates/axum_gate/Cargo.toml` runs it, and
+the CI lane runs it on every push -- a template that drifts away from
+this page turns a lane red instead of reaching production.
+
 ```rust
 //! Production template: an HTTP perimeter that sheds instead of dying.
 //!
@@ -340,6 +345,10 @@ The shutdown is the last part of the contract: `is_quiescent()` is the
 strict barrier (no live transaction AND no pending teardown), and the node
 goes only after it opens.
 
+The file ends with the suite that pins the three exits:
+`cargo test --manifest-path templates/tokio_lease/Cargo.toml` runs it, and
+the CI lane runs it on every push.
+
 ```rust
 //! Production template: one request, one transaction, one reaper.
 //!
@@ -366,7 +375,7 @@ goes only after it opens.
 //! cargo run --manifest-path templates/tokio_lease/Cargo.toml
 //! ```
 
-use snubber::{AsyncResource, LeaseChannel, ResourceChannel, SnubberNode};
+use snubber::{AsyncResource, LeaseChannel, ResourceChannel, ResourceSender, SnubberNode};
 use std::error::Error;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -403,6 +412,65 @@ async fn do_work(order_id: u64) -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         // The honest failure: the backend said no, and the stack is alive.
         _ => Err("the backend refused the order".into()),
+    }
+}
+
+/// ONE transaction: the slot is held for the whole work, and the resource
+/// is armed before the first await.
+///
+/// The transaction lives in this future ON PURPOSE: when the deadline
+/// kills the future, the transaction dies WITH it -- the guard fires its
+/// death notice to the reaper, and the armed resource falls to the closer.
+async fn run_transaction(
+    node: &SnubberNode,
+    res_tx: &ResourceSender<Outbox>,
+    order_id: u64,
+) -> Result<Outbox, Box<dyn Error + Send + Sync>> {
+    // The slot is held for the whole transaction.
+    let mut guard = node
+        .enter_async_auto(|| {
+            // The guard's OWN rollback: LOCAL cleanup only. The
+            // BUSINESS compensation (the refund) belongs to whoever
+            // OWNS this failure -- here, or in the reaper, but never
+            // both: two owners would mean two refunds for one dead
+            // transaction.
+        })
+        .await?;
+    guard.set_context(order_id);
+
+    // The resource is ARMED before the first await: if this frame dies
+    // mid-flight, the resource MOVES to the closer instead of dying on
+    // the stack that owned it.
+    let armed = AsyncResource::new(
+        Outbox {
+            lines: vec![format!("receipt-{order_id}")],
+        },
+        res_tx.clone(),
+    );
+
+    match do_work(order_id).await {
+        Ok(()) => {
+            // SUCCESS: the resource comes back to the caller and the
+            // transaction commits -- silently, no event, no compensation.
+            guard.commit();
+            Ok(armed.into_inner())
+        }
+        Err(err) => {
+            // The HONEST error: the stack is alive, so the compensation
+            // runs HERE, in place, with the slot still held.
+            //
+            // The resource is taken BACK first: the compensation and the
+            // closer must never own the same object, so it is closed here
+            // and the closer never sees it.
+            let mut outbox = armed.into_inner();
+            let _ = outbox.flush().await;
+            println!("[request] order {order_id}: compensated in place");
+            // The guard is disarmed AFTER the compensation: the
+            // compensation already ran, so NO death notice flies and the
+            // reaper has nothing left to do.
+            guard.settle_compensated();
+            Err(err)
+        }
     }
 }
 
@@ -451,68 +519,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // The request path.
     for order_id in 1..=3u64 {
-        // The TRANSACTION lives inside the work future: when the deadline
-        // kills the future, the transaction dies WITH it -- the guard
-        // fires its death notice to the reaper, and the armed resource
-        // falls to the closer.
-        let work = async {
-            // The slot is held for the whole transaction.
-            let mut guard = node
-                .enter_async_auto(|| {
-                    // The guard's OWN rollback: LOCAL cleanup only. The
-                    // BUSINESS compensation (the refund) belongs to
-                    // whoever OWNS this failure -- here, or in the
-                    // reaper, but never both: two owners would mean two
-                    // refunds for one dead transaction.
-                })
-                .await?;
-            guard.set_context(order_id);
-
-            // The resource is ARMED before the first await: if this frame
-            // dies mid-flight, the resource MOVES to the closer instead of
-            // dying on the stack that owned it.
-            let armed = AsyncResource::new(
-                Outbox {
-                    lines: vec![format!("receipt-{order_id}")],
-                },
-                res_tx.clone(),
-            );
-
-            match do_work(order_id).await {
-                Ok(()) => {
-                    // SUCCESS: the resource comes back to the caller and
-                    // the transaction commits -- silently, no event, no
-                    // compensation.
-                    guard.commit();
-                    Ok(armed.into_inner())
-                }
-                Err(err) => {
-                    // The HONEST error: the stack is alive, so the
-                    // compensation runs HERE, in place, with the slot
-                    // still held.
-                    //
-                    // The resource is taken BACK first: the compensation
-                    // and the closer must never own the same object, so
-                    // it is closed here and the closer never sees it.
-                    let mut outbox = armed.into_inner();
-                    let _ = outbox.flush().await;
-                    println!("[request] order {order_id}: compensated in place");
-                    // The guard is disarmed AFTER the compensation: the
-                    // compensation already ran, so NO death notice flies
-                    // and the reaper has nothing left to do.
-                    guard.settle_compensated();
-                    Err(err)
-                }
-            }
-        };
-
         // The deadline: a real request has a budget.
         let deadline = async {
             sleep(DEADLINE).await;
         };
 
         let outcome = tokio::select! {
-            result = work => result,
+            result = run_transaction(&node, &res_tx, order_id) => result,
             _ = deadline => Err("the deadline won".into()),
         };
 

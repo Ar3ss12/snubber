@@ -180,6 +180,22 @@ threads), 61.2 ns (crossbeam, 6 threads), 99.8 ns (snubber's fast path,
 9.6 % above the published row) and 179.0 ns (tokio) -- a busier host,
 which is why every new row quotes its neighbour FROM THE SAME RUN.
 
+**2026-12-10, the backend-failure exit.** The HTTP perimeter's THIRD exit
+was never measured: the ticket's FAIL path (the backend died) is the one
+exit that takes the node mutex -- the success settle and the DECLARED
+client-side exit are both lock-free. ONE run of the `layer2_slot_ticket`
+group on this host: `slot ticket admit + fail (backend failed)` reads
+144.5 ns against the commit's 54.2 ns and the benign drop's 52.4 ns IN
+THE SAME RUN -- roughly 2.7x the success settle, because the fault path
+books a `FaultRecord`, the failure streak and the policy table under the
+lock. The spread of that row is published with it: 143.5 ns at the median,
+147.5 ns at p90, 157.3 ns at p99 and at the worst batch.
+The breaker is switched OFF in that row (`BreakerPolicy::Off`): the row
+must measure the fault path, not the trip that follows it -- a node that
+tripped after three failures would refuse the next admission, and the row
+would measure a REFUSAL instead. No delta is claimed against the
+published commit and benign-drop rows: a published number does not move.
+
 ## The process-supervisor storm runs
 
 The termination-storm tables in `BENCHMARKS.md` come from runs of the
