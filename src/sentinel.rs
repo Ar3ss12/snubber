@@ -15,8 +15,8 @@ pub trait ProcessWitness: Send + Sync {
 
 /// Witness with no observation channel at all: `alive()` is always `None`.
 ///
-/// The honest default — a node wired without an OS adapter reports `Alive`
-/// forever instead of inventing a `Dead` verdict.
+/// The honest default — without an OS adapter, liveness checks never invent a
+/// `Dead` verdict (silence still yields `Silent` when the grace is armed).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoWitness;
 
@@ -51,16 +51,15 @@ pub enum SentinelVerdict {
     },
 }
 
-/// Tuning for [`Sentinel`]. The field is private so a later knob is not a
-/// breaking change.
+/// Configuration for [`Sentinel`] and [`classify_liveness`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentinelConfig {
     idle_grace_ms: u64,
 }
 
 impl SentinelConfig {
-    /// `idle_grace_ms = 0` disables the `Silent` verdict (same law as
-    /// `stall_ceiling_ms = 0`), leaving death detection only.
+    /// `idle_grace_ms = 0` disables the `Silent` verdict, leaving death
+    /// detection only.
     #[must_use]
     pub const fn new(idle_grace_ms: u64) -> Self {
         Self { idle_grace_ms }

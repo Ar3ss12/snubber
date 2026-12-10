@@ -941,6 +941,19 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   doc-tests): it is the record of that release, and the method that produced
   it is fixed here.
 
+- **THE SENTINEL DOCSTRINGS SAID WHAT THE CODE DOES NOT DO.** `NoWitness`
+  promised it "reports `Alive` forever instead of inventing a `Dead`
+  verdict" -- but with `idle_grace_ms > 0` and a late token,
+  `classify_liveness` returns `Silent`, not `Alive` (the law is pinned by
+  `tests/sentinel.rs::cannot_observe_never_mints_dead`). The docstring says
+  what the code does: without an OS adapter, liveness checks never invent a
+  `Dead` verdict, and silence still yields `Silent` when the grace is
+  armed. `SentinelConfig` justified its privacy ("the field is private so a
+  later knob is not a breaking change") -- the type says what it is. And
+  `SentinelConfig::new` pointed at `stall_ceiling_ms = 0`, a name from
+  `src/clock.rs`: a core module must not be tied to another module's
+  internal knob.
+
 ### Breaking changes
 
 - `AsyncResource::into_inner` returns `Option<T>` instead of `T`.
