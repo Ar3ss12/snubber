@@ -18,10 +18,12 @@ The exporter (`scripts/bench.sh`, its PowerShell twin
 `scripts/bench.ps1`) reads the Criterion trees under
 `target/criterion/*/new/estimates.json` and renders two tables: the mean
 point estimate of every row and the SPREAD of the same run (the median,
-the p90, the p99 and the worst batch). Both exporters carry the same
-81-entry label map, so a published row reads as an operation rather than
-a Criterion key. To re-print the table from an existing Criterion tree
-without running the benches again, use `scripts/bench.sh --skip-run`.
+the p90, the p99 and the worst batch). The mean table carries every row; the
+spread table publishes only the rows whose tail matters, so the two tables
+are NOT the same size. Both exporters carry the same 83-entry label map, so
+a published row reads as an operation rather than a Criterion key. To
+re-print the table from an existing Criterion tree without running the
+benches again, use `scripts/bench.sh --skip-run`.
 
 A PUBLISHED NUMBER DOES NOT MOVE. The tables are snapshots of full runs,
 not a live feed: they move with the hardware, the compiler and the load,

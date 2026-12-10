@@ -12,7 +12,7 @@
 > safe state through `Drop`, and the supervising process receives an exact
 > post-mortem diagnosis of the failure.
 
-Zero deps · `#![forbid(unsafe_code)]` · MSRV 1.70 · one crate from `core`-only bare metal to multi-threaded `std`.
+Zero deps · `#![forbid(unsafe_code)]` · MSRV 1.70 · one crate from CAS-capable bare metal to multi-threaded `std`.
 
 ---
 
@@ -202,8 +202,12 @@ Every file in [`examples/`](examples) runs with `cargo run --example <name>`.
 
 `std` and `alloc` are additive features; without `std` the crate is `core`-only
 (`#![cfg_attr(not(feature = "std"), no_std)]`). CI builds **both** `core` and
-`core + alloc` for `thumbv7em-none-eabihf`. `core`-only targets get the guard,
-epoch gate, pulse, ISR bridge, clock, envelope, policy, drain scanner, memory
+`core + alloc` for `thumbv7em-none-eabihf`. Bare metal needs a 32-bit
+compare-and-swap — the pulse and the ISR latch are RMW atomics — so
+`thumbv7em` (Cortex-M4/M7) qualifies and a bare Cortex-M0 (`thumbv6m`)
+does not: without a `portable-atomic` shim the crate does not build there.
+`core`-only targets get the guard, epoch gate, pulse, ISR bridge, clock,
+envelope, policy, drain scanner, memory
 watch, handle watch and the flight tape; `alloc` upgrades those layers in place
 rather than adding one. The `std`
 side owns OS threads, pipes and process trees — `SnubberNode`, the async engine,

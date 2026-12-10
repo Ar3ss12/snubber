@@ -392,7 +392,7 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   into a firmware crate. It is `static BRIDGE` now.
 - **THE README COUNTED A MATRIX THAT NO LONGER EXISTS.** The Performance
   section still said "Full 68-operation Criterion matrix"; the matrix
-  holds 82 rows now.
+  holds 86 rows now.
 
 - **THE COMPARISON TABLE PUT A SYNC PRIMITIVE BESIDE AN ASYNC ONE.** The
   comparison against tokio and tower published a SYNCHRONOUS ticket
@@ -1030,17 +1030,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   lines of a captured `cargo test` run -- but a captured run can print a
   suite's tests more than once: `tests/rotation.rs` printed its 13 tests
   THREE times in one run, so the parsed sum read 965 tests where the suite
-  has 947. The gate now counts the REGISTERED tests through
+  has 953. The gate now counts the REGISTERED tests through
   `cargo test -- --list` (the ignored lanes through the same list with
   `--ignored`), so the number is enumerated once instead of summed out of a
-  log. The floor moved 700 -> 900: the crate carries 947 registered tests
-  (89 unit + 807 integration in 105 files + 51 doc-tests), 940 of them green
-  and 7 ignored, so a `cfg` slip that drops more than 47 tests fails here.
+  log. The floor moved 700 -> 900: the crate carries 953 registered tests
+  (89 unit + 813 integration in 105 files + 51 doc-tests), 946 of them green
+  and 7 ignored, so a `cfg` slip that drops more than 53 tests fails here.
 
 - **AND THE PUBLISHED NUMBER COUNTED THE DOC-TESTS TWICE.** The documented
   figure was the `--list` total PLUS the doc-test total -- but
   `cargo test -- --list` already lists the doc-tests, under their own
-  `Doc-tests` header. The suite has 947 registered tests, 940 green and 7
+  `Doc-tests` header. The suite has 953 registered tests, 946 green and 7
   ignored; the count below now says so. The 0.10.0 section keeps the figure
   it published (849), which carries the same double-count (801 real + 48
   doc-tests): it is the record of that release, and the method that produced
@@ -1086,6 +1086,44 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   identity, and the saved estimates under `target/criterion/` still carry
   them, exactly like the erased API's `contended_erased_holding_threads_6`
   key carries a name that is gone.
+
+### Fixed
+
+- **THE DOCS PUBLISHED ROW COUNTS THAT NOBODY COUNTED.** `BENCHMARKS.md`
+  said "The tables hold 82 rows EACH -- the mean and the spread"; the
+  matrix holds 86 rows and the spread table 30, and the two tables were
+  NEVER the same size -- the spread table publishes the rows whose tail
+  matters. The claim was born wrong: the commit that added the spread
+  table wrote "74 rows in EACH" over an 81-row matrix and a 22-row spread.
+  `PROVENANCE.md` called the exporters' label map "81-entry" over an
+  83-entry map, and this file repeated "82 rows". The numbers are the
+  counted ones now, and `doc_sync` counts both tables and both maps: a
+  row added without the prose following is RED.
+- **THE USER GUIDE QUOTED MEASURED FIGURES WHILE THE BENCH FILE SAID IT
+  QUOTED NONE.** The guide published the CRC32 split ("~97 % of the
+  encode cost", "two nanoseconds per byte") and two more spelled-out
+  costs; the oracle beside it could only see a TILDE latency, so a
+  percentage, a cost in words and a bare "5 µs" all walked through it.
+  The guide links to BENCHMARKS.md instead, and the oracle now sees the
+  three shapes it could not.
+- **THE SPREAD INTRO SAID "96 ns AND 96 ns".** Two identical numbers,
+  born with the spread table and never fixed -- the oracle read only the
+  prose UNDER the table. The intro quotes the fast path's median and its
+  p99 (91.3 ns against 102.0 ns) and the contended row's p99 (185.0 ns),
+  and the intro is read by the same oracle as the table.
+- **THE BARE-METAL PROMISE WAS WIDER THAN THE BUILD.** The README promised
+  "core-only bare metal" and the guide named only the ISR bridge as the
+  CAS-bound part. MEASURED: `cargo check --no-default-features --target
+  thumbv6m-none-eabi` fails with three E0599 -- `src/clock.rs` (the
+  pulse's `fetch_add`) and `src/isr.rs` (`fetch_or`, `swap`) -- so
+  the WHOLE crate needs a 32-bit CAS, not just the bridge. The crate now
+  says so at build time (`compile_error!`), and both docs name the
+  target that cannot build and the shim that makes it build.
+- **THE ARMED TABLE'S CEILING HAD NO CONSEQUENCE IN THE DOCS.** The 65th
+  concurrent un-settled transaction on ONE pipe is REFUSED, counted
+  (`arm_overflow()`) and LOSES its rescue -- the code said it, the guide
+  and the invariants did not. Both say it now, and a tripwire keeps them
+  saying it.
 
 ### Breaking changes
 
@@ -1236,7 +1274,7 @@ RankedEntry::snapshot_v1
 
 ### Test count
 
-The suite is now **940 passed / 0 failed / 7 ignored** (89 unit + 807
+The suite is now **946 passed / 0 failed / 7 ignored** (89 unit + 813
 integration in 105 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

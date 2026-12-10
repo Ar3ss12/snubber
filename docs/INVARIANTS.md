@@ -252,8 +252,10 @@ outlives every transaction.
   `snubber::ARMED_SLOTS_MAX`), so a second arm can no longer replace the
   first — a lost arm is a lost rescue, silently. `take_armed_all()` hands
   back all of them, oldest first; an arm beyond the ceiling is REFUSED and
-  counted (`arm_overflow()`). `task` ids must stay unique per un-settled
-  transaction because the frame carries no generation.
+  counted (`arm_overflow()`) — and that transaction LOSES its rescue, so
+  the ceiling bounds one pipe's concurrent un-settled transactions. `task` ids
+  must stay unique per un-settled transaction because the frame carries no
+  generation.
   Tripwires: `a_commit_settles_only_the_arm_it_names`,
   `sequential_arms_settle_on_their_own_commit`,
   `a_lone_commit_neither_arms_nor_settles`,

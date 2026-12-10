@@ -75,6 +75,19 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![deny(missing_docs)]
 
+// The crate needs a target with 32-bit compare-and-swap: the pulse's
+// `fetch_add` and the ISR latch's `fetch_or`/`swap` are RMW operations.
+// A bare Cortex-M0 (`thumbv6m`) has no CAS, so the crate does NOT build
+// there -- `cargo check --target thumbv6m-none-eabi` fails on exactly those
+// three methods. Say it once, at build time, instead of leaving the reader
+// with three E0599s and a guess.
+#[cfg(not(target_has_atomic = "32"))]
+compile_error!(
+    "snubber needs a target with 32-bit compare-and-swap (thumbv7em / Cortex-M4+, \
+     or a portable-atomic shim on Cortex-M0): the pulse and the ISR latch are RMW \
+     atomics. See docs/USER_GUIDE.md, Layer 1.5."
+);
+
 #[cfg(feature = "alloc")]
 extern crate alloc;
 

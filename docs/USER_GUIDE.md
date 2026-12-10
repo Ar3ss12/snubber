@@ -604,7 +604,7 @@ risky_operation()?; // `?` or panic here → hardware released
 guard.commit();     // success: disarm the rollback
 ```
 
-How it works: the guard owns your rollback closure. `commit()` disarms it (success path). If the scope exits any other way, `Drop` runs the closure. This relies on stack unwinding — the normal Rust panic and `?` path — so it costs single-digit nanoseconds when nothing fails (including the drop of every owned field; measured figures: [BENCHMARKS.md](../BENCHMARKS.md)).
+How it works: the guard owns your rollback closure. `commit()` disarms it (success path). If the scope exits any other way, `Drop` runs the closure. This relies on stack unwinding — the normal Rust panic and `?` path — so it costs almost nothing when nothing fails (including the drop of every owned field; measured figures: [BENCHMARKS.md](../BENCHMARKS.md)).
 
 **Runnable:** `tests/misuse_guard_lifecycle.rs` — the guard settles exactly once: a forgotten guard keeps its slot (a visible stuck state, never a silent free slot), a commit runs no rollback, an implicit drop runs it once, a timeout settles once (and is not counted as a drop), and every started transaction is accounted for exactly once.
 
@@ -856,9 +856,12 @@ pushes a packed `IsrSignal` (`opcode:8 | reason:8 | value:16` in one
 `AtomicU32`); the main loop pops and steers. `head`/`tail` are
 `AtomicU8` — byte atomics, no CAS, no `cpsid i` (the ring's counters and
 its `shed` counter need none). The TRIP LATCH is different: `trip_word`
-is an `AtomicU32` whose `fetch_or`/`swap` need a CAS, so the bridge
-needs `thumbv7em` (Cortex-M4/M7) or a `portable-atomic` shim — a bare
-Cortex-M0 (`thumbv6m`) has neither.
+is an `AtomicU32` whose `fetch_or`/`swap` need a CAS — and so does
+the crate's pulse (`WorkerPulse::kick`). The WHOLE crate therefore needs a
+target with 32-bit CAS: `thumbv7em` (Cortex-M4/M7) or a `portable-atomic`
+shim. A bare Cortex-M0 (`thumbv6m`) has neither, and the crate does NOT
+build there — `cargo check --target thumbv6m-none-eabi` fails on exactly
+those three RMW methods.
 
 ```rust
 use snubber::{IsrBridge, IsrSignal, OP_EMERGENCY_TRIP, OP_PULSE};
@@ -1154,7 +1157,7 @@ thread (current stack, under ~50 ms)**:
 ```rust
 // Saving config to disk: took the slot → wrote in 2 ms → freed it.
 config_node.scoped(|| save_settings_to_file())?;
-// Updating shared coordinates: 5 µs — in, update, out.
+// Updating shared coordinates: in, update, out.
 state_node.scoped(|| update_shared_memory())?;
 ```
 
@@ -1299,7 +1302,7 @@ let (_event, profile) = guard.commit_profiled();
 
 Durations are microseconds, saturating at `u32::MAX` (`PROFILE_SATURATED`).
 `enter_profiled_with_clock(wall, cpu, rollback)` injects `fn() -> u64`
-nanosecond clocks, so tests can drive a static `AtomicU64` and get exact
+high-resolution clocks, so tests can drive a static `AtomicU64` and get exact
 numbers. `profile.write_summary(&mut out)` renders the ascii breakdown
 into any `core::fmt::Write`.
 
@@ -1534,8 +1537,8 @@ so a queue never hides a wedged consumer.
 ### 2. Async Settle Across `.await` (`settle_async`)
 `TrackedGuard` holds **no mutex across `.await` points**. The lock is taken only for the
 admission/completion bookkeeping — the same short critical sections behind the measured
-`node.enter_auto` / `commit` latencies in the benchmark table (tens of nanoseconds on the
-bench machine, unbenchmarked in isolation):
+`node.enter_auto` / `commit` latencies (see [BENCHMARKS.md](../BENCHMARKS.md); the
+settle is not benched in isolation):
 
 ```rust
 // Runs the future across .await, commits if Ok, aborts and rolls back if Err:
@@ -2464,7 +2467,7 @@ When a process is vaporized instantly (`kill -9`, `Stop-Process -Force`, `std::p
 1. **Generation Clock (`GenerationClock`):** The supervisor starts workers with `gen=N`. If the worker dies, the supervisor increments to `gen=N+1`. Any delayed zombie packets from the dead worker are cut off at the gate.
 2. **Framed Pipe Intercom (`ProcessToken`):** The worker emits framed 44-byte packets (`b"SNUB"` sync magic + a 40-byte body: `u64` task, `u32` opcode, 28-byte payload). The last four payload bytes carry a **frame seal** — a CRC32 over the rest of the body — so only a sealed frame is a token: text that happens to carry the magic is dropped, never armed.
 3. **PipeDrain:** The supervisor drains the stream continuously in a background reader with sliding-window sync, filtering out arbitrary `println!` noise. A frame that fails the seal is dropped and counted (`seal_failures()`); a legacy frame from an older child is accepted and counted (`legacy_frames()`). The same parser is reachable without a reader thread — `drain_sync` (blocking `Read`) and `feed` + `finish` (caller-pushed chunks) — and the liveness clock is injectable (`ClockFn`).
-4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a table of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are both rescued: `take_armed_all()` hands back every open transaction, oldest first. The rescue now carries what the drain knows: it hands back a `RescuedToken` — the token plus `replayed`, the mark that says the frame re-armed an already settled task id (see the threat model above). The app decides what that means for it: skip the compensation, or run it (it is idempotent by contract).
+4. **Emergency Rescue on EOF:** If the worker is killed mid-transaction while holding an armed token, the pipe closes (`EOF`), and the supervisor immediately executes the registered emergency hardware release outside the dead process. A commit (`OP_COMMIT`) settles only the arm whose `task` it names, so a commit belonging to another transaction cannot erase a pending rescue. The drain keeps a table of armed tokens (ceiling `snubber::ARMED_SLOTS_MAX`), so two transactions armed on one pipe at the same time are both rescued: `take_armed_all()` hands back every open transaction, oldest first. The ceiling is a bound with a consequence: the 65th concurrent un-settled transaction on ONE pipe is REFUSED — it is counted (`arm_overflow()`) and it LOSES its rescue, so a worker's concurrency on one pipe must stay below the ceiling. The rescue now carries what the drain knows: it hands back a `RescuedToken` — the token plus `replayed`, the mark that says the frame re-armed an already settled task id (see the threat model above). The app decides what that means for it: skip the compensation, or run it (it is idempotent by contract).
 5. **Authorization:** a rescued token is executed by the lane it names. A child that emits a token for another lineage's resource is refused, counted (`foreign_tokens()`) and kept (`take_refused_tokens()`) — never executed by a supervisor that does not own the hardware. With a shared or writable channel, the frames themselves can be signed: the authenticated wire carries a keyed tag (`SNUK`, 48 B) instead of the public CRC. See 4.4 below. The namespace says whose hardware; the opcode says what the parent would do with it, and only the pool layer can police that (`PoolLane::allow_rollback_opcodes`). The single-lineage path (`run_supervised_guard_with_grace(..., on_dead_token)`) has no lanes — there the callback itself must check that the opcode is one the app allows, because a token inside the app's own namespace can still name an action it must not run.
 
 ### Single-Line Supervised Wire-Up:
@@ -3328,7 +3331,7 @@ The matrix is **min / median / max**, **jitter** (`max - min`) and
 **bursts** — non-overlapping runs of `burst_len` consecutive samples
 strictly above the median. `FastPrng` (xorshift32) makes the payload
 sequence reproducible from the seed; `run_with_clock` accepts an injected
-nanosecond clock, so tests assert exact microseconds.
+high-resolution clock, so tests assert exact microseconds.
 `run_boundary_harness(samples, seed, work)` is the one-shot default plan
 (64 samples, 4 warm-up, burst 3, payload 0).
 
@@ -3726,11 +3729,12 @@ an app must plan for:
 - **The version moves with it.** `SNAPSHOT_VERSION` 8 -> 9 makes every older
   frame decode as `BadVersion` -- the crate refuses to half-parse. A file
   written before the upgrade is unreadable after it, on purpose.
-- **The cost is the CRC, not the copy.** Measured on this host: the CRC32
-  seal is ~97 % of the encode cost (the bitwise `crc32_ieee`, roughly two
-  nanoseconds per byte), and growing the frame from 512 B to 544 B (four live
-  delivery counters inserted before the node label) cost +5.2 % on encode and
-  +7.1 % on decode. The frame is cheap; the file format is the expensive part.
+- **The cost is the CRC, not the copy.** The seal is the crate's own bitwise
+  `crc32_ieee` -- no table, no `unsafe` -- and one CRC pass over the frame
+  dominates both the encode and the decode. The measured split and the cost
+  of growing the frame live in [BENCHMARKS.md](../BENCHMARKS.md); this guide
+  carries no figures of its own. The frame is cheap; the file format is the
+  expensive part.
 
 **The reaper's counters split by kind, and only one kind is a gauge.**
 `pending_teardowns()` and `in_flight()` are gauges -- they rise and fall, so
@@ -3918,7 +3922,7 @@ the chapter map above.
 | `Backpressure::jittered(pct, salt)` + `jitter_ms(base, pct, salt)` | 2 / core | pure integer math (SplitMix64 finalizer), no RNG, no clock | Spreads retries inside a symmetric ±`pct`% band |
 | `AimdLimit::new(init, min, max, step, keep_pct)` + `on_success` / `on_pressure` | 2 / core | 16 B, two integer ops per window | Ceiling that finds the sustainable limit: `+step` per clean window, keep `pct`% per pressure window, floored at `min` |
 | `GatewaySender<T>` / `GatewayHost<T>` | 2 / std | sender `Clone` | Channel gateway endpoints from `gateway(capacity)`: signed depth books, HWM/LWM throttle |
-| `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue every transaction that was open at death — a second arm can no longer erase the first one's pending rescue |
+| `PipeDrain::take_armed_all()` / `ARMED_SLOTS_MAX` | 4 / std | one table per pipe, ≤ 64 entries | Rescue every transaction that was open at death — a second arm can no longer erase the first one's pending rescue; the 65th concurrent arm on one pipe is REFUSED and counted (`arm_overflow()`) and loses its rescue |
 | `REFUSED_SLOTS_MAX` (64) | 4 / std | const, published ceiling | The refused-token list of one lane: the newest 64 are kept, the rest are dropped and counted (`PoolLane::refused_overflow()`) — a child that floods the pipe cannot eat the supervisor's memory |
 | `TOKEN_DATA_LEN` (24) / `TOKEN_CRC_OFFSET` (24) | 4 / core | const, compile-asserted | The payload is 24 B of app data + a 4 B frame seal (CRC32 over the body) |
 | `TOKEN_MAGIC` / `SNAPSHOT_MAGIC` | 4 + 5 / core | `[u8; 4]` (`SNUB` / `SNAP`) | Two wire formats, two magics: the 44-byte token frame and the 512-byte snapshot header must never be mistaken for each other |

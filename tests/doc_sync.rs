@@ -4914,3 +4914,312 @@ fn test_a_planned_abort_still_owes_its_compensation() {
         "TRIPWIRE FIRED: the planned abort row of the scoped_async table must say that the notice STILL FLIES: {scoped}"
     );
 }
+/// The bench tables carry row counts, and the prose states them. The count
+/// drifted twice (74 -> 82 -> 86) while the prose kept claiming that BOTH
+/// tables held the same number of rows -- they never did: the spread table
+/// publishes a SUBSET, the rows whose tail matters.
+///
+/// This oracle counts both tables and reads the two numbers out of the
+/// prose. A row added to either table without the prose following is RED
+/// here; a prose number nobody counts is RED too.
+#[test]
+fn test_the_bench_row_counts_match_the_prose() {
+    let doc = read_doc("BENCHMARKS.md");
+
+    fn table_rows(doc: &str, heading: &str) -> Vec<String> {
+        let start = doc
+            .find(heading)
+            .unwrap_or_else(|| panic!("BENCHMARKS.md has no {heading} section"));
+        let mut rows = Vec::new();
+        let mut in_table = false;
+        for line in doc[start + heading.len()..].lines() {
+            if line.starts_with('|') {
+                if !in_table {
+                    in_table = true;
+                    continue;
+                }
+                if line.starts_with("|---") {
+                    continue;
+                }
+                rows.push(line.to_string());
+            } else if in_table {
+                break;
+            }
+        }
+        rows
+    }
+
+    let matrix = table_rows(&doc, "## Full operation matrix");
+    let spread = table_rows(&doc, "## Spread of each run");
+    assert!(
+        matrix.len() >= 40,
+        "the matrix table carried only {} rows -- the table shape broke and a green result here means nothing",
+        matrix.len()
+    );
+    assert!(
+        spread.len() >= 10,
+        "the spread table carried only {} rows -- the table shape broke and a green result here means nothing",
+        spread.len()
+    );
+
+    let claimed = |anchor: &str| -> usize {
+        let at = doc
+            .find(anchor)
+            .unwrap_or_else(|| panic!("BENCHMARKS.md lost the sentence {anchor}"));
+        let tail = &doc[at + anchor.len()..];
+        let end = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        tail[..end]
+            .parse()
+            .unwrap_or_else(|_| panic!("BENCHMARKS.md states no row count after {anchor}"))
+    };
+
+    let matrix_claim = claimed("The matrix holds ");
+    let spread_claim = claimed("spread table further down holds ");
+    assert_eq!(
+        matrix_claim,
+        matrix.len(),
+        "TRIPWIRE FIRED: BENCHMARKS.md says the matrix holds {matrix_claim} rows; it holds {}",
+        matrix.len()
+    );
+    assert_eq!(
+        spread_claim,
+        spread.len(),
+        "TRIPWIRE FIRED: BENCHMARKS.md says the spread table holds {spread_claim} rows; it holds {}",
+        spread.len()
+    );
+}
+
+/// PROVENANCE.md publishes how many entries the exporters' label map
+/// carries. The map grew (52 -> 64 -> 81 -> 83) and the prose kept the
+/// old number, so the two maps are read here: they must agree with EACH
+/// OTHER, key for key, and with the number PROVENANCE publishes.
+#[test]
+fn test_the_exporter_label_maps_match_the_provenance_count() {
+    let sh = exporter_labels(&read_doc("scripts/bench.sh"), "labels = {", ":");
+    let ps = exporter_labels(&read_doc("scripts/bench.ps1"), "$labels = @{", "=");
+    assert!(
+        sh.len() >= 40,
+        "the .sh label map carried only {} entries -- the parser broke and a green result here means nothing",
+        sh.len()
+    );
+    assert_eq!(
+        sh.len(),
+        ps.len(),
+        "TRIPWIRE FIRED: the two exporters carry label maps of different sizes ({} and {}) -- one platform would publish a row the other cannot name",
+        sh.len(),
+        ps.len()
+    );
+    let sh_keys: Vec<&str> = sh.iter().map(|(key, _)| key.as_str()).collect();
+    let ps_keys: Vec<&str> = ps.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        sh_keys, ps_keys,
+        "TRIPWIRE FIRED: the two exporters carry DIFFERENT label maps -- one row would print under two names"
+    );
+
+    let provenance = read_doc("PROVENANCE.md");
+    let at = provenance
+        .find("-entry label map")
+        .unwrap_or_else(|| panic!("PROVENANCE.md lost the label-map sentence"));
+    let head = &provenance[..at];
+    let digits: String = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let claimed: usize = digits
+        .chars()
+        .rev()
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("PROVENANCE.md states no label-map count"));
+    assert_eq!(
+        claimed,
+        sh.len(),
+        "TRIPWIRE FIRED: PROVENANCE.md says the exporters carry {claimed} labels; the map holds {}",
+        sh.len()
+    );
+}
+
+/// The rule is "README.md and docs/USER_GUIDE.md quote no numbers" -- and
+/// the oracle beside it could only see a TILDE latency (~92 ns). A
+/// measured PERCENTAGE (the CRC32 seal is ~97 % of the encode cost), a
+/// cost spelled out in words (single-digit nanoseconds, two nanoseconds per
+/// byte) and a BARE latency (5 µs) all walked through it: the guide
+/// published measured figures while the bench file said it quoted none.
+///
+/// A structural ZERO (0 ns (generics)) is allowed: it claims no
+/// measurement, and the quick reference needs it. A bare PERCENTAGE (0%
+/// CPU, a 70 % ambush gate) is allowed too: the tilde marks a measurement,
+/// a bare number is a policy constant.
+#[test]
+fn test_readme_and_guide_quote_no_measured_figure() {
+    for doc in ["README.md", "docs/USER_GUIDE.md"] {
+        let text = read_doc(doc);
+        assert!(
+            !text.to_lowercase().contains("nanosecond"),
+            "TRIPWIRE FIRED: {doc} spells a time figure out in words -- measured figures live in BENCHMARKS.md; link to it instead"
+        );
+        for (index, _) in text.match_indices('~') {
+            let tail = &text[index + 1..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                continue;
+            }
+            let rest = tail[digits.len()..].trim_start();
+            if rest.starts_with('%') {
+                panic!(
+                    "TRIPWIRE FIRED: {doc} quotes the measured percentage ~{digits} % -- measured figures live in BENCHMARKS.md; link to it instead"
+                );
+            }
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for index in 0..chars.len() {
+            if !chars[index].is_ascii_digit() {
+                continue;
+            }
+            let mut end = index;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            let number: String = chars[index..end].iter().collect();
+            let mut probe = end;
+            while probe < chars.len() && chars[probe] == ' ' {
+                probe += 1;
+            }
+            let unit: String = chars[probe..(probe + 2).min(chars.len())].iter().collect();
+            if !matches!(unit.as_str(), "ns" | "us" | "\u{b5}s") {
+                continue;
+            }
+            if matches!(chars.get(probe + 2), Some(c) if c.is_alphanumeric()) {
+                continue;
+            }
+            assert!(
+                number.trim_start_matches('0').is_empty(),
+                "TRIPWIRE FIRED: {doc} quotes the latency {number} {unit} -- measured figures live in BENCHMARKS.md; link to it instead"
+            );
+        }
+    }
+}
+
+/// The prose ABOVE the spread table told its own story: it said "the
+/// difference between 96 ns and 96 ns" -- two identical numbers, in a
+/// sentence no oracle could see, because the spread oracle read only the
+/// prose UNDER the table. The intro gets the same rule now: every latency
+/// figure it quotes must be a figure of the spread table.
+#[test]
+fn test_the_spread_intro_quotes_the_spread_table() {
+    if evidence_absent(BENCH_ARTIFACT) {
+        return;
+    }
+    let artifact_text = read_doc(BENCH_ARTIFACT);
+    let doc = read_doc("BENCHMARKS.md");
+
+    const HEADER: &str = "| Operation | Median | p90 | p99 | Worst batch | Notes |";
+    let Some(start) = artifact_text.find(HEADER) else {
+        panic!("TRIPWIRE FIRED: the bench artifact carries no spread table");
+    };
+    let after_header = start + HEADER.len();
+    let tail = match artifact_text[after_header..].find('\n') {
+        Some(offset) => &artifact_text[after_header + offset + 1..],
+        None => "",
+    };
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for line in tail.lines() {
+        if line.starts_with("|---") {
+            continue;
+        }
+        if !line.starts_with("| ") {
+            break;
+        }
+        rows.push(
+            artifact_measurements(line)
+                .into_iter()
+                .map(|(value, _, _)| value)
+                .collect(),
+        );
+    }
+    assert!(
+        rows.len() >= 40,
+        "the artifact spread table carried only {} rows -- the table shape broke and a green result here means nothing",
+        rows.len()
+    );
+
+    let section = doc
+        .find("## Spread of each run")
+        .expect("TRIPWIRE FIRED: BENCHMARKS.md has no Spread section");
+    let section = &doc[section..];
+    let table_at = section
+        .find("\n| ")
+        .expect("TRIPWIRE FIRED: the Spread section carries no table");
+    let intro = &section[..table_at];
+    let figures = ns_figures(intro);
+    assert!(
+        !figures.is_empty(),
+        "TRIPWIRE FIRED: the intro above the spread table quotes no latency figure -- this oracle would go vacuously green"
+    );
+    for figure in figures {
+        assert!(
+            rows.iter()
+                .any(|row| row.iter().any(|value| (value - figure).abs() < 1e-9)),
+            "TRIPWIRE FIRED: the intro above the spread table quotes {figure} ns, a figure of NO row of the spread table in {BENCH_ARTIFACT} -- the paragraph and the table below it tell two stories about the same run"
+        );
+    }
+}
+
+/// The bare-metal promise is a PLATFORM BOUNDARY: the crate needs a
+/// 32-bit CAS (the pulse's fetch_add and the ISR latch's fetch_or/swap),
+/// so a bare Cortex-M0 (thumbv6m) does not build at all -- not even the
+/// bridge alone. The README used to promise "core-only bare metal" with
+/// no CAS named, and the guide named only the ISR bridge. Both must keep
+/// the boundary.
+#[test]
+fn test_the_bare_metal_cas_boundary_is_stated() {
+    let readme = read_doc("README.md");
+    let guide = read_doc("docs/USER_GUIDE.md");
+    for (name, text) in [("README.md", &readme), ("docs/USER_GUIDE.md", &guide)] {
+        assert!(
+            text.contains("thumbv6m"),
+            "TRIPWIRE FIRED: {name} must NAME the target that cannot build the crate -- a bare Cortex-M0 has no CAS, so the crate does not build there"
+        );
+        assert!(
+            text.contains("portable-atomic"),
+            "TRIPWIRE FIRED: {name} must name the shim that makes that target build"
+        );
+    }
+    assert!(
+        readme.contains("compare-and-swap"),
+        "TRIPWIRE FIRED: the README must name the REQUIREMENT (32-bit compare-and-swap), not only the target"
+    );
+    assert!(
+        guide.contains("32-bit CAS"),
+        "TRIPWIRE FIRED: the guide must say the WHOLE crate needs the CAS, not only the ISR bridge"
+    );
+}
+
+/// The armed table's ceiling is a BOUND with a consequence: the 65th
+/// concurrent un-settled transaction on one pipe is refused, counted, and
+/// LOSES its rescue. Both the guide and the invariants must say so -- a
+/// reader who knows only "the table holds 64" cannot see the transaction
+/// that never gets rescued.
+#[test]
+fn test_the_armed_ceiling_states_its_consequence() {
+    for (name, text) in [
+        ("docs/USER_GUIDE.md", &read_doc("docs/USER_GUIDE.md")),
+        ("docs/INVARIANTS.md", &read_doc("docs/INVARIANTS.md")),
+    ] {
+        assert!(
+            text.contains("ARMED_SLOTS_MAX"),
+            "TRIPWIRE FIRED: {name} must name the armed table's ceiling"
+        );
+        assert!(
+            text.contains("arm_overflow()"),
+            "TRIPWIRE FIRED: {name} must name the counter that reports a refused arm"
+        );
+        assert!(
+            text.to_lowercase().contains("loses its rescue"),
+            "TRIPWIRE FIRED: {name} must state the CONSEQUENCE of the ceiling: a refused arm loses that transaction's rescue"
+        );
+    }
+}

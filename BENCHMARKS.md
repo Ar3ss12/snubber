@@ -15,13 +15,14 @@ To re-print the table from an existing Criterion tree without running the
 benches again, use `scripts/bench.sh --skip-run`.
 
 WHAT THESE NUMBERS ARE. Each table below is a snapshot of a full run, not a
-live feed: a published number does not move. The tables hold 82 rows EACH --
-the mean and the spread -- and they are THREE runs of the same harness on
-the same host: 78 rows from the released 0.10.0 tree, the three
-perimeter-ticket rows from a later run of the same harness (the ticket did
-not exist in that release), and the ticket's BACKEND-FAILURE row from a
-third run (the exit the perimeter takes when the downstream dies). No
-delta is claimed between the runs.
+live feed: a published number does not move. The matrix holds 86 rows; the
+spread table further down holds 30 of the run's rows -- the ones whose tail
+matters. The rows come from THREE runs of the same harness on the same
+host: the released 0.10.0 tree, a later run of the same harness that added
+the perimeter-ticket rows (the ticket did not exist in that release), and a
+third run that measured the ticket's BACKEND-FAILURE row (the exit the
+perimeter takes when the downstream dies). PROVENANCE.md carries the
+run-by-run breakdown. No delta is claimed between the runs.
 
 PROVENANCE. [PROVENANCE.md](PROVENANCE.md) is the evidence behind these
 numbers: how each run was produced, what moved between runs and why, and
@@ -106,8 +107,8 @@ snapshot row it names: an existence check alone let
 | `pool.expired_lanes(lease)` (4 lanes) | Layer 4 (`std`, cold) | **~515 ns** | One sweep over four silent pipes: `expired()` and `idle_ms()` each take the lane state lock, so an expired lane costs two locks and two clock reads, and four pushes grow the result `Vec` through three allocations — 128 ns per lane. No child process is touched. This row read 5.4 ns until 2026-10-30: that was `SnubberGuard::new` + `commit`'s number, borrowed by a doc that only checked the value existed somewhere |
 | `run_supervised_guard_with_memory` | Layer 4 (`std`) | structural: 1 sampler call / 10 ms tick | Soft logs `MEMORY_DRAIN`; hard `kill()` without draining (`DeathCause::MemoryLimit`) |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | Layer 2 (`std`, opt-in) | structural: 1 `Box` + 1 clock/stage | Stage wall/CPU breakdown; default `enter*` reads no profile clock |
-| `snapshot.encode()` | Layer 5 (`core`) | **~1.12 µs** | 512-byte zero-allocation snapshot CRC32 codec |
-| `snapshot.decode()` | Layer 5 (`core`) | **~1.10 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both |
+| `snapshot.encode()` | Layer 5 (`core`) | **~1.12 µs** | 512-byte zero-allocation snapshot CRC32 codec; the CRC32 seal is ~97 % of the encode cost (the bitwise `crc32_ieee`, about two nanoseconds per byte) |
+| `snapshot.decode()` | Layer 5 (`core`) | **~1.10 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both; growing the frame from 512 B to 544 B (four live delivery counters inserted before the node label) cost +5.2 % on encode and +7.1 % on decode |
 | `snapshot.diff (counter deltas)` | Layer 5 (`core`) | **~23.3 ns** | `before.diff(&after)` over a full snapshot pair: pure `Copy` integer subtract-and-saturate, no allocation |
 | `write_triage(card)` | Layer 5 (`std`, cold) | **~661 ns** | One ASCII verdict card into a `String` (`fmt::Write`), the same call the exit triage file makes |
 | `write_triage_node(card + live columns)` | Layer 5 (`std`, cold) | **~827 ns** | The live triage card: the ASCII verdict card PLUS the node's own columns (compensated / uncompensated deliveries, unfinished teardowns) -- CRIT when the protection broke |
@@ -148,7 +149,7 @@ distribution of the SAME run -- the median, the p90, the p99 and the worst
 batch -- over the 50 criterion BATCHES (each one an average over many
 iterations), not over raw single iterations. That is the honest limit of
 what a criterion run can say about a tail, and it is still the difference
-between 96 ns and 96 ns, and 180 ns on the bad core.
+between 91.3 ns and 102.0 ns on the fast path, and 185.0 ns on the bad core.
 
 The rows are the ones whose TAIL matters: the admission paths, the
 contended group, the async park, the lease hand-off and the cold
