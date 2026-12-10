@@ -954,6 +954,30 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   `src/clock.rs`: a core module must not be tied to another module's
   internal knob.
 
+- **THE RANK MODULE SAID FOUR WORDS WHERE IT IS TWO.** `RankedEntry`'s
+  docstring called it "four words wide" (32 B); the struct is a `u8` and a
+  reference -- 16 B, two words on a 64-bit target -- and `Option<RankedEntry>`
+  is 16 B too, because the reference's null niche carries the tag. The size
+  now lives in a compile-time assertion (MEASURED: the build goes RED with
+  "RankedEntry is two words wide" the moment the expectation is wrong), so
+  the prose cannot rot: the docstring keeps the law (`Copy`, so iteration
+  borrows) and the build keeps the measurement. Two `#[cfg(feature =
+  "std")]` attributes on the module's imports are gone -- the module is
+  `std`-only in `lib.rs`, and `core::fmt` exists in `no_std` anyway -- and
+  the test module's `#[allow]` now names only the lint it suppresses
+  (`clippy::unwrap_used`; the tests call `unwrap()` and nothing else).
+
+- **`snapshot_v1()` KEEPS ITS NAME IN 0.10.x; THE LIST FOR 0.11 NAMES THE
+  RENAME.** The type is `Snapshot` again (the `SnapshotV1` rename is declared
+  in this section), but four public methods still carry the old token:
+  `SnubberNode::snapshot_v1`, `SnubberNode::snapshot_v1_in`,
+  `RankedNode::snapshot_v1` and `RankedEntry::snapshot_v1`. The 0.10.x line
+  keeps the name, so the rename is recorded instead of done: `snapshot()`
+  and `snapshot_in(generation)` for 0.11 / 1.0, with the api-breaks block
+  naming them (the surface gate compares the working tree against the last
+  release tag, so an undeclared rename is RED) and the guide, the
+  benchmarks, the examples and the benches travelling with the same token.
+
 ### Breaking changes
 
 - `AsyncResource::into_inner` returns `Option<T>` instead of `T`.

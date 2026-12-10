@@ -6,10 +6,8 @@
 //! while a `rank: u8` argument is a number any caller can get wrong and no
 //! test can see.
 
-#[cfg(feature = "std")]
 use core::fmt;
 
-#[cfg(feature = "std")]
 use crate::{NodeName, Snapshot, SnubberNode, SnubberStats};
 
 /// One node with a compile-time stop order (higher `RANK` stops first).
@@ -69,13 +67,23 @@ impl<'a, const RANK: u8> RankedNode<'a, RANK> {
 
 /// One set member: a node plus the rank its type carried on the way in.
 ///
-/// `Copy`, four words wide — the set is a fixed array of these, so ordered
-/// iteration borrows entries, never clones them.
+/// `Copy`, so ordered iteration borrows entries, never clones them.
 #[derive(Clone, Copy)]
 pub struct RankedEntry<'a> {
     rank: u8,
     node: &'a SnubberNode,
 }
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<RankedEntry<'static>>() == 2 * core::mem::size_of::<usize>(),
+        "RankedEntry is two words wide"
+    );
+    assert!(
+        core::mem::size_of::<Option<RankedEntry<'static>>>() == 2 * core::mem::size_of::<usize>(),
+        "Option<RankedEntry> rides the pointer niche -- the set stays dense"
+    );
+};
 
 impl fmt::Debug for RankedEntry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -249,7 +257,7 @@ impl<'a, const CAP: usize> RankedSet<'a, CAP> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
