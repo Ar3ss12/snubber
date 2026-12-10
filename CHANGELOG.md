@@ -250,6 +250,56 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE COMPARISON TABLE PUT A SYNC PRIMITIVE BESIDE AN ASYNC ONE.** The
+  comparison against tokio and tower published a SYNCHRONOUS ticket
+  admit (53.0 ns) in the row next to tokio's ASYNCHRONOUS semaphore
+  acquire (182.1 ns) -- not a fight, a category error -- while the main
+  matrix carried only the ticket's PARKING shape (park / wake / admit).
+  Two rows are now missing no more.
+  - `snubber_slot_ticket_admit_async` (the READY poll through a
+    runtime: the future plus the executor hop, exactly what tokio's row
+    measures) and `snubber_slot_ticket_threads_6` (the ticket under six
+    threads) are rows of the comparison harness now.
+  - `slot_ticket_admit_async_ready_poll` joins the crate's own harness:
+    the ticket's ready admission through the future, the twin of the
+    guard's 146 ns ready poll, without the rollback body and without the
+    boxed transaction.
+  - WHAT THE RUN SAYS (one run of the comparison harness): the async
+    ticket reads 261.6 ns against tokio's 179.0 ns -- the ticket LOSES
+    that row, because both pay the same executor hop and the ticket's own
+    ready poll (118.2 ns) is already close to tokio's whole acquire. The
+    async admission is NOT where the perimeter wins; the DECLARED exit
+    is (the success settle and the client-side exit read the same ~53
+    ns). Under six threads the ticket reads 135.3 ns against the guard's
+    own contended commit (164.2 ns in the same run): the ticket is
+    CHEAPER. The published rows did not move -- every new row quotes its
+    neighbour from the SAME run.
+- **THE CONTENDED PROSE COMPARED TWO DIFFERENT ADMISSION SHAPES.** The
+  160.6 ns contended row is the EXPLICIT-EPOCH entry; the 92.3 ns
+  uncontended row is the FAST PATH. Their ratio (1.74x) was a number
+  about nothing. The epoch's own twin is the ~102 ns epoch row (1.57x),
+  and the fast path's own pair is 158.7 ns against 91.1 ns (1.74x). The
+  fault-storm rows (which ARE `enter_auto` rows) now name the fast
+  path's contended cycle (159.0 ns), not the epoch row.
+- **THE HTTP PERIMETER TEMPLATE WAS A GUARD, NOT A TICKET.** The axum
+  template admitted with `admit_auto` and a rollback body -- the exact
+  shape the crate's own perimeter doctrine rejects: on an HTTP edge the
+  client is the one who leaves, and a client that hangs up is ordinary
+  traffic, not a server fault. The template and the guide's section now
+  admit a SLOT TICKET with `BenignExits::ClientSide` declared on the
+  node, so a cancelled request is counted in the ticket's own column
+  (no fault, no streak, no mutex) instead of opening the breaker.
+- **THE TEMPLATE'S `Retry-After` HEADER WAS IN MILLISECONDS.** The
+  header is in SECONDS (RFC 9110), so a 1000 ms advice was published as
+  "1000" -- a thousand seconds, not one. The value is converted now,
+  rounding UP (a client that comes back too early is a client that comes
+  back too early).
+- **THE STREAMING RECIPE DID NOT COMPILE.** The 4.6c snippet declared
+  `const buf: usize` and then reused `buf` for the mutable array, so
+  `state.chunks(buf)` passed the ARRAY where the chunk size belongs.
+  The constant is `CHUNK` now, the snippet uses the crate's own
+  `crc32_ieee`, and it was compiled and run before it was published.
+
 - **THE HOOK'S SNAPSHOT SAID "0 REJECTIONS" ON A NODE THAT HAD REFUSED
   EVERY ADMISSION.** The memory-refusal column is counted BEFORE the
   mutex -- that is the whole point of the column: a pressured node sheds

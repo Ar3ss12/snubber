@@ -118,9 +118,16 @@ your application's; the crate's API is the `snubber::` one.
 
 The gate admits the request, and every refusal becomes a status the client
 can act on: 429 with a `Retry-After` when the bulkhead is full, 503 when
-the breaker is open, 400 when the input is rejected. The slot is held for
-the whole request, and the rollback runs if the handler unwinds before the
-commit.
+the breaker is open, 400 when the input is rejected.
+
+The perimeter admits a **slot ticket**, not a guard. On an HTTP edge the
+client is the one who leaves, and a client that hangs up is ordinary
+traffic, not a server fault -- so the node DECLARES the benign exit class
+(`BenignExits::ClientSide`): a request cancelled mid-flight is counted in
+the ticket's own column, with no fault, no streak and no mutex, while the
+default stays fail-closed. The ticket carries no rollback body: the
+downstream call is the application's own business, and an HTTP request
+that unwinds has nothing to undo in the node.
 
 ```rust
 use axum::extract::State;
@@ -128,7 +135,9 @@ use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use snubber::{classify, retry_after_ms, AsyncGate, EnterError, Refusal, SnubberNode};
+use snubber::{
+    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, Refusal, SnubberNode,
+};
 
 #[derive(Clone)]
 struct App {
@@ -146,15 +155,15 @@ async fn charge(State(app): State<App>, body: String) -> Response {
         }
     };
 
-    // The admission: one slot for the whole request. `Err` carries the
-    // reason; `classify` turns it into an HTTP verdict.
-    let guard = match app.gate.admit_auto(|| rollback(order_id)) {
-        Ok(guard) => guard,
+    // The admission: one slot for the whole request, as a TICKET. `Err`
+    // carries the reason; `classify` turns it into an HTTP verdict.
+    let ticket = match app.gate.admit_slot_async().await {
+        Ok(ticket) => ticket,
         Err(err) => return verdict(&err),
     };
 
     // ... the real work would run here ...
-    guard.commit();
+    ticket.commit();
     (StatusCode::OK, format!("charged {order_id}")).into_response()
 }
 
@@ -164,11 +173,18 @@ fn verdict(err: &EnterError) -> Response {
     match classify(err) {
         Refusal::Backoff => {
             // Capacity is full: tell the client when to come back.
-            let wait = retry_after_ms(err);
+            // `Retry-After` is in SECONDS (RFC 9110) and the crate's
+            // advice is in milliseconds -- so convert, rounding UP: a
+            // client that comes back too early is a client that comes
+            // back too early.
+            let wait_ms = retry_after_ms(err);
+            let wait_s = wait_ms.saturating_add(999) / 1000;
             let mut response =
                 (StatusCode::TOO_MANY_REQUESTS, "the server is at capacity").into_response();
-            if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
-                response.headers_mut().insert(RETRY_AFTER, value);
+            if wait_s > 0 {
+                if let Ok(value) = HeaderValue::from_str(&wait_s.to_string()) {
+                    response.headers_mut().insert(RETRY_AFTER, value);
+                }
             }
             response
         }
@@ -186,16 +202,14 @@ fn verdict(err: &EnterError) -> Response {
     }
 }
 
-/// The rollback: it runs if the request unwinds before the commit.
-fn rollback(order_id: u64) {
-    println!("[charge] rolling back order {order_id}");
-}
-
 #[tokio::main]
 async fn main() {
     // One node owns the bulkhead, the breaker and the admission.
     let node = SnubberNode::builder("http")
         .max_in_flight(64)
+        // The client leaving is not a fault on this node: the perimeter
+        // DECLARES the benign exit class.
+        .benign_exits(BenignExits::ClientSide)
         .build();
     let gate = AsyncGate::new(node).expect("the gate accepts this node");
 
@@ -2716,17 +2730,19 @@ takes ~100 ms plus `sync_all`; the level crossing is not a countdown.
 #### Streaming recipe (bounded heap)
 
 ```rust
-const buf: usize = 64 * 1024;
+use std::path::Path;
+
+const CHUNK: usize = 64 * 1024;
 
 fn write_checkpoint(path: &Path, state: &[u8]) -> std::io::Result<u32> {
     let tmp = path.with_extension("tmp");
     use std::io::Write;
     let mut file = std::fs::File::create(&tmp)?;
-    let mut buf = [0u8; buf]; // stack, reused for every chunk
+    let mut buf = [0u8; CHUNK]; // stack, reused for every chunk
     let mut crc = 0u32;
-    for chunk in state.chunks(buf) {
+    for chunk in state.chunks(CHUNK) {
         buf[..chunk.len()].copy_from_slice(chunk);
-        crc = crc32(crc, &buf[..chunk.len()]);
+        crc = snubber::crc32_ieee(&buf[..chunk.len()]);
         file.write_all(&buf[..chunk.len()])?;
     }
     file.sync_all()?;          // durability before the seal
@@ -3596,6 +3612,8 @@ the chapter map above.
 | `contended_gateway_mpsc_threads_6` (6 producers + drain) | 2 / std contended | 6-thread saturation | Bounded multi-producer write under parallel core flood |
 | `cross_thread_isr_bridge_push_pop` (two threads) | 1.5 / core | two-thread handoff, no affinity pinning | Lock-free SPSC ring between two OS threads (honest two-thread handoff latency, not an L1-hot loop; the benchmark pins neither thread to a core) |
 | `node.enter_async_auto` | 3 / std | 0% CPU waker park | Async admission under bounded concurrency |
+| `slot_ticket_admit_async_ready_poll` | 3 / std | one attempt poll, no allocation on the ready path | The ticket's ready admission through the future: the twin of the guard's ready poll, without the rollback body and without the boxed transaction |
+| `snubber_slot_ticket_threads_6` (6 threads) | 2 / std contended | 6-thread saturation | The perimeter ticket under the SAME shared admission word the guard uses -- the same book, a lighter settle |
 | `node.in_flight()` | 2 / std | one atomic load | The live occupancy: armed guards plus outstanding reservations, read lock-free (no ledger lock) — the depth gauge beside `node.lane_in_flight()` |
 | `guard.commit()` (the success settle) | 2 / std | 3 atomic RMWs, no mutex | The slot, the `committed` column and the failure streak settle in the one atomic book |
 | `SnubberNodeBuilder::admission_horizon(n)` + `node.admission_horizon()` | 2 / std | one field, one read | The sync backpressure gauge, its own knob: at `n` live admissions the node records one `BufferOverflow` telemetry event (the admission still proceeds, no policy action runs) |

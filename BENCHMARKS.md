@@ -76,6 +76,7 @@ snapshot row it names: an existence check alone let
 | `enter_async_auto` (ready poll) | Layer 3 (`std`) | **~146 ns** | Full admission through the future; the ready path allocates nothing |
 | `enter_async_auto` park/wake/admit roundtrip | Layer 3 (`std`) | **~575 ns** | Same-thread park (queue push + identity flag) -> slot release wake -> admitting re-poll; no executor, not a cross-core roundtrip |
 | `admit_slot_async` park/wake/admit | Layer 3 (`std`) | **~388.4 ns** | The ticket's parking hand-off: a full bulkhead parks the waiter (0 % CPU) and the hand-off is a RESERVATION, so a fresh arrival cannot barge in front of a queued ticket |
+| `admit_slot_async` (ready poll) | Layer 3 (`std`) | **~118 ns** | The ticket's ready admission through the future: construction + one attempt poll + the lock-free settle. The twin of `enter_async_auto`'s 146 ns ready poll, without the rollback body and without the boxed transaction -- so the ticket is ~20 % cheaper than the guard on the same path. NO executor hop here (the crate's own harness), exactly like the guard's row above |
 | `LeaseChannel::send + try_recv (death notice)` | Layer 3 (`std`) | **~43 ns** | The DEATH NOTICE: the guard fires the event ITSELF on a non-commit exit, after the settle and with no lock held; a full mailbox is booked as `BufferOverflow`, never a silent loss |
 | `AsyncResource drop -> mailbox hand-off` | Layer 3 (`std`) | **~62 ns** | The hand-off a cancelled scope cannot do: the resource MOVES into a bounded typed mailbox on `Drop` and the reaper owns it from there -- the hand-off never blocks, and a full mailbox COUNTS the loss |
 | `static_node.enter + commit` | Layer 2 (`std`) | **~99 ns** | Compile-time capacity assert + bulkhead + auto-commit; the same band as `node.enter`, so the const check costs nothing at run time |
@@ -209,7 +210,7 @@ Measured with 6 concurrent OS threads under contention (no CPU affinity pinning)
 | `contended_gateway_mpsc_threads_6` | 6 threads | **~180.2 ns** | Bounded multi-producer channel write under parallel thread load |
 | `cross_thread_isr_bridge_push_pop` | 2 threads | **~32.9 ns** | Lock-free SPSC ring: cache-line handoff between threads |
 
-The table above IS the 2026-12-09 run; the contended group moves between runs by design (the 2026-12-04 settle pass read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns for the same five rows on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 6.23M admissions/sec under 6-thread contention (one contended admission every 160.6 ns); the uncontended fast-path admission row above is 1.74 times cheaper (160.6 ns against 92.3 ns), and the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now.
+The table above IS the 2026-12-09 run; the contended group moves between runs by design (the 2026-12-04 settle pass read 304.2 / 295.3 / 335.4 / 182.0 / 36.7 ns for the same five rows on the same host), so quote full-run artifacts, not smoke checks. A saturated node admits 6.23M admissions/sec under 6-thread contention (one contended admission every 160.6 ns). That row is the EXPLICIT-EPOCH entry (`contended_node_enter_threads_6`), so its own uncontended twin is the ~101.6 ns epoch row -- 1.58x -- while the FAST PATH's own pair is 158.7 ns against 91.1 ns in the comparison harness (1.74x). Either way the remaining gap is the cache line the six threads share, not a lock: the admission AND the successful settle are both lock-free now. (The two shapes are NOT interchangeable: comparing the epoch's contended row against the fast path's uncontended one would be a ratio between two different admission shapes, and the number would mean nothing.)
 
 ## Fault storm
 
@@ -223,11 +224,11 @@ the same, the SETTLE is what changes.
 |---|---|---|
 | `node.enter_auto + abort (uncontended)` | **~149.4 ns** | 1.62x the uncontended commit (92.3 ns): a fault settle, not a commit |
 | `node.enter_auto + implicit drop (uncontended)` | **~201.1 ns** | 2.18x the uncontended commit: the drop books a fault KIND, the abort books none |
-| `node.enter_auto + abort (6 threads)` | **~325.4 ns** | 2.03x the contended commit (160.6 ns) -- the rest is the convoy on the node mutex |
-| `node.enter_auto + implicit drop (6 threads)` | **~550.8 ns** | 3.43x the contended commit; p99 700.2 ns against the happy path's 185.0 ns |
+| `node.enter_auto + abort (6 threads)` | **~325.4 ns** | 2.05x the contended commit (159.0 ns -- `contended_node_scoped_threads_6`, the FAST PATH's own contended cycle, the shape these rows share) -- the rest is the convoy on the node mutex |
+| `node.enter_auto + implicit drop (6 threads)` | **~550.8 ns** | 3.46x the contended commit (159.0 ns); p99 700.2 ns against the happy path's 185.0 ns |
 
 The shape of the curve: the uncontended fault settle is 1.62x a commit, and
-the SAME work under six threads is 2.03x a CONTENDED commit. The settle
+the SAME work under six threads is 2.05x a CONTENDED commit. The settle
 does not get slower by itself -- it gets slower because every failure in
 the storm books its fault under the SAME mutex. The tail says it louder
 than the mean: the implicit-drop storm reads p99 700.2 ns against the
@@ -271,6 +272,7 @@ these are the same thing.
 | `snubber slot ticket admit + commit` | **~53.0 ns** | The HTTP perimeter's ticket: ONE compare-exchange claims the slot and the success settle is lock-free -- no mutex, no allocation, no rollback body. The occupancy is SHARED with the guard's book, so `in_flight()` stays exact for both primitives |
 | `snubber slot ticket admit + benign drop (client left)` | **~52.6 ns** | The DECLARED exit class: the perimeter declares client-side exits, so an uncommitted ticket is ONE lock-free counter -- no streak, no fault record, no mutex. The default stays fail-closed |
 | `tokio::sync::Semaphore acquire (async)` | **~182.1 ns** | The number INCLUDES the future and the executor hop -- what the API costs an application: 2.0x snubber's auto path |
+| `snubber slot ticket admit_async (ready poll)` | **~261.6 ns** | The async entry through a runtime: the future PLUS the executor hop -- exactly what the tokio row above measures, so the two rows are a fight between two async futures in one measurement. The bulkhead is roomy, so the first poll ADMITS (a ready poll, not the queue). Measured in the SAME run as the tokio row: 179.0 ns -- the ticket LOSES that row (1.46x), because both pay the same executor hop and the ticket's own ready poll is 118.2 ns (the crate's own harness) |
 | `crossbeam-channel bounded send + try_recv` | **~19.4 ns** | A bounded MPSC channel: send plus a try_recv, no reader thread |
 | `std::sync::mpsc::sync_channel send + try_recv` | **~20.7 ns** | The same roundtrip through the standard library's channel |
 | `flume bounded send + try_recv` | **~28.0 ns** | The same roundtrip through flume |
@@ -279,6 +281,7 @@ these are the same thing.
 | `parking_lot::Mutex lock + unlock (6 threads)` | **~44.2 ns** | 4.4x its own uncontended cost -- that gap IS serialization: every operation waits for the others |
 | `crossbeam-channel bounded send (6 threads)` | **~92.2 ns** | Six producers into one bounded queue, drained by a reader thread |
 | `snubber node.enter_auto + commit (6 threads)` | **~158.7 ns** | Six transactions at once, each holding its own slot until it commits or rolls back: 1.74x its own uncontended cost, against the mutex's 4.4x -- a bulkhead DEGRADES GRACEFULLY because it admits instead of serializing |
+| `snubber slot ticket admit + commit (6 threads)` | **~135.3 ns** | The perimeter's shared admission word under six threads: the ticket is CHEAPER than the guard's own contended commit (164.2 ns in the same run) -- the same word, a lighter settle, and a bulkhead that admits instead of serializing |
 
 Read the two halves together. The ATOMIC COUNTER (9.2 ns) is the floor:
 no guard, no policy, no rollback, no telemetry -- and snubber's lock-free
@@ -298,21 +301,48 @@ reads 160.6 ns for the EXPLICIT-EPOCH entry under six threads (median
 two runs. The epoch rows in the table above are the UNCONTENDED ones this
 harness measured (101.7 ns against 91.1 ns, 11.6 % above the fast path).
 
-THE TICKET ROWS ARE A SECOND RUN. The slot ticket did not exist when the
-other rows were measured, so its two rows come from a LATER run of the
-SAME harness on the SAME host, with the same criterion profile, in the
-same process. The other rows keep the numbers they were published with --
+THE TICKET ROWS ARE A LATER RUN. The slot ticket did not exist when the
+other rows were measured, so its rows come from LATER runs of the SAME
+harness on the SAME host, with the same criterion profile, in the same
+process. The other rows keep the numbers they were published with --
 a published number does not move -- and no delta is claimed between the
 two runs. The rows BOTH runs measured are the noise band a reader carries
 across the two: the parking_lot mutex under six threads read 44.2 ns in
 the first run and 41.1 ns in the second (7.0 % below), the crossbeam
 channel under six threads 92.2 ns and 88.7 ns (3.8 % below), and
 snubber's own fast path 91.1 ns and 91.5 ns (0.4 % above). The ticket's
-two rows are read against their neighbours as a SHAPE, not as a ratio:
+rows are read against their neighbours as a SHAPE, not as a ratio:
 the DECLARED client-side exit reads 52.6 ns where the admit reads 53.0 ns
 -- the benign exit is NOT the more expensive one, because it books no
 fault kind, no record and no streak -- and both sit BELOW the guard's own
-admission.
+admission. The 2026-12-10 run that added the async and the contended
+ticket rows read the same neighbours at 39.7 ns (parking_lot, 6 threads),
+61.2 ns (crossbeam, 6 threads), 99.8 ns (snubber's fast path, 9.6 % ABOVE
+the published row) and 179.0 ns (tokio's semaphore) -- a busier host, and
+the reason every new row quotes its neighbour FROM THE SAME RUN instead
+of from the table above.
+
+**THE ASYNC FIGHT IS NOW HONEST.** The comparison used to put a SYNC
+ticket admit (53.0 ns) next to tokio's ASYNC semaphore acquire
+(182.1 ns): a synchronous primitive beside an asynchronous one, which is
+not a fight but a category error. The async ticket's READY poll is its
+own row now -- the future plus the executor hop, exactly what tokio's
+row measures. In one run the ticket read 261.6 ns and tokio 179.0 ns.
+**The ticket loses that row**, and the reason is worth naming: both pay
+the SAME executor hop, and what is left -- the ticket's own ready poll
+-- is 118.2 ns (the crate's own harness), already close to tokio's whole
+acquire. The async admission is NOT where the perimeter wins.
+
+**THE PERIMETER'S WIN IS THE DECLARED EXIT.** The sync ticket's two rows
+are the point: the SUCCESS settle and the DECLARED client-side exit read
+the SAME (~53 ns), because the benign exit books no fault kind, no
+`FaultRecord` and no streak -- a client that hangs up costs one
+lock-free counter instead of a mutex and a record. A semaphore has no
+such exit class to declare: a dropped permit is a dropped permit.
+
+**AND UNDER SIX THREADS THE TICKET IS CHEAPER THAN THE GUARD:** 135.3 ns
+against the guard's own contended commit (164.2 ns in the same run). The
+perimeter's word IS the guard's word; the settle is lighter.
 ## Multi-Lineage Termination Storm (out-of-process rescue)
 
 `scripts/stress_multi_lineage.ps1` runs N supervisors in parallel, each with its own worker, pid file, pipe and raw Win32 killer. One supervisor = one lineage: isolation needs no library changes, because each lane runs in its own working directory (`-LaneRoot`) and the worker publishes the RELATIVE path `target/supervised_worker.pid`, so the pid file is private to the lane. `-ArmedHold` parks the worker armed and publishes its pid only after the arm frame, so an ambush-rate gate cannot be satisfied by shooting processes that never armed. `scripts/stress_multi_lineage.py` is the same harness for Linux and macOS: `SIGKILL` instead of `TerminateProcess`, process identity from `/proc/<pid>/stat` starttime (Linux) or `ps -o lstart` (macOS), so a recycled pid is never mistaken for the live worker. Python 3 standard library only, no dependencies. Both harnesses emit one report schema — `report_schema: 2`, same keys in the same order — and `test_storm_harnesses_publish_one_report_schema` pins that parity, because one oracle has to read a Windows artifact and a POSIX artifact without branching on which harness wrote it.

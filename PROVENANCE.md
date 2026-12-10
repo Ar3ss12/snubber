@@ -14,7 +14,7 @@ and this file is stale.
 One harness, one host, one profile: `cargo bench --locked --bench
 admission_bench` on an AMD Ryzen 5 4600H, release build, Criterion with
 800 ms warmup, 2 s measurement and 50 samples, an isolated node per bench.
-The exporter (`scripts/bench.sh`, `scripts/bench.sh`s PowerShell twin
+The exporter (`scripts/bench.sh`, its PowerShell twin
 `scripts/bench.ps1`) reads the Criterion trees under
 `target/criterion/*/new/estimates.json` and renders two tables: the mean
 point estimate of every row and the SPREAD of the same run (the median,
@@ -161,6 +161,24 @@ comparison harness measures the ticket separately, against the primitives
 an application would otherwise reach for; those two rows come from that
 harness's own run, and its run-to-run drift on this host reaches 7 % on a
 contended mutex row.
+
+**2026-12-10, the async and contended ticket rows.** The comparison harness
+gained two rows, because the comparison it published was not a fight: a
+SYNC ticket admit sat next to tokio's ASYNC semaphore acquire, and the
+main matrix carried only the ticket's PARKING shape (park / wake / admit).
+The async ticket's READY poll (the future plus the executor hop, exactly
+what tokio's row measures) and the ticket under six threads are now rows
+of their own. What the run says, from ONE run of the comparison harness:
+the async ticket read 261.6 ns against tokio's 179.0 ns -- the ticket LOSES
+that row, because both pay the same executor hop and the ticket's own
+ready poll (118.2 ns, measured by the crate's own harness, whose ready
+poll for the guard twin reads 147.3 ns) is already close to tokio's whole
+acquire. Under six threads the ticket read 135.3 ns against the guard's
+own contended commit (164.2 ns in the same run): the ticket is CHEAPER.
+The same run read the published neighbours at 39.7 ns (parking_lot, 6
+threads), 61.2 ns (crossbeam, 6 threads), 99.8 ns (snubber's fast path,
+9.6 % above the published row) and 179.0 ns (tokio) -- a busier host,
+which is why every new row quotes its neighbour FROM THE SAME RUN.
 
 ## The process-supervisor storm runs
 

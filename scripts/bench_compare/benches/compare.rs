@@ -83,6 +83,29 @@ fn bench_admission(c: &mut Criterion) {
         });
     });
 
+    // The same ticket through the ASYNC entry: the future plus the executor
+    // hop -- EXACTLY what the tokio row below measures, so the two rows are
+    // a fight between two async futures in one measurement, not a sync
+    // primitive next to an async one.
+    //
+    // The bulkhead is roomy, so the first poll ADMITS (a READY poll): this
+    // is the ticket's admission cost, not the queue's. The parking shape
+    // (park / wake / admit) is a row of the crate's own harness.
+    g.bench_function("snubber_slot_ticket_admit_async", |b| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let node = SnubberNode::builder("compare/slot_ticket_async")
+            .max_in_flight(65536)
+            .build();
+        b.iter(|| {
+            runtime.block_on(async {
+                let ticket = node.admit_slot_async().await.expect("admitted");
+                ticket.commit();
+            });
+        });
+    });
+
     // The floor: ONE atomic counter, no policy, no guard, no rollback.
     g.bench_function("atomic_counter_cas", |b| {
         let counter = AtomicUsize::new(0);
@@ -195,6 +218,43 @@ fn bench_contended(c: &mut Criterion) {
                         for _ in 0..per_thread {
                             let guard = n.enter_auto(|| {}).expect("admitted");
                             black_box(guard.commit());
+                        }
+                    }));
+                }
+                let start = std::time::Instant::now();
+                barrier.wait();
+                for handle in handles {
+                    handle.join().expect("worker panicked");
+                }
+                start.elapsed()
+            });
+        });
+    }
+
+    {
+        // The TICKET under the same six threads: what does the shared
+        // AtomicU64 of the HTTP perimeter cost when several Tokio workers
+        // hit it at once? The occupancy is SHARED with the guard's book, so
+        // this row is directly comparable with the guard's contended row.
+        let node = Arc::new(
+            SnubberNode::builder("compare/contended_ticket")
+                .max_in_flight(65536)
+                .build(),
+        );
+        g.bench_function("snubber_slot_ticket_threads_6", |b| {
+            let node = Arc::clone(&node);
+            b.iter_custom(|iters| {
+                let per_thread = (iters as usize / concurrency).max(1);
+                let barrier = Arc::new(Barrier::new(concurrency + 1));
+                let mut handles = Vec::with_capacity(concurrency);
+                for _ in 0..concurrency {
+                    let n = Arc::clone(&node);
+                    let br = Arc::clone(&barrier);
+                    handles.push(std::thread::spawn(move || {
+                        br.wait();
+                        for _ in 0..per_thread {
+                            let ticket = n.admit_slot().expect("admitted");
+                            ticket.commit();
                         }
                     }));
                 }

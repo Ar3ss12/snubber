@@ -182,6 +182,7 @@ const COVERED: &[&str] = &[
     "async_park_wake_admit_roundtrip",
     "slot_ticket_admit_commit",
     "slot_ticket_admit_benign_drop",
+    "slot_ticket_admit_async_ready_poll",
     "slot_ticket_park_wake_admit",
     "lease_send_recv",
     "resource_handoff",

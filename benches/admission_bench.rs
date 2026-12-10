@@ -1194,6 +1194,23 @@ fn bench_async_waiters(c: &mut Criterion) {
         });
     });
 
+    // The TICKET's ready poll: the future construction + one attempt poll +
+    // the lock-free settle. The twin of `async_enter_ready_poll` above --
+    // the same shape without the rollback body and without the boxed
+    // transaction -- so the two rows answer "what does the perimeter
+    // primitive cost" and not "what does the executor cost".
+    g.bench_function("slot_ticket_admit_async_ready_poll", |b| {
+        b.iter(|| {
+            let mut fut = node.admit_slot_async();
+            let waker = noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match core::pin::Pin::new(&mut fut).poll(&mut cx) {
+                std::task::Poll::Ready(Ok(ticket)) => ticket.commit(),
+                _ => panic!("free slot must admit synchronously"),
+            }
+        });
+    });
+
     // Park/wake/admit roundtrip: the slot is held, so the future parks
     // (queue push + identity flag), the slot drops (wake), then the
     // re-poll admits. Measures the waiter-queue machinery end to end.

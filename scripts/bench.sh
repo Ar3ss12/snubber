@@ -118,6 +118,7 @@ labels = {
     "slot_ticket_admit_commit": "slot ticket admit + commit",
     "slot_ticket_admit_benign_drop": "slot ticket admit + benign drop (client left)",
     "slot_ticket_park_wake_admit": "admit_slot_async park/wake/admit",
+    "slot_ticket_admit_async_ready_poll": "admit_slot_async (ready poll)",
     "gateway_roundtrip_send_recv": "gateway send -> recv roundtrip",
     "gateway_send_throttled_latch": "gateway send (HWM/LWM throttled)",
     "conduit_check_directive": "TaskConduit::check_directive",

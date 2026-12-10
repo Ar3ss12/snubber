@@ -1,8 +1,14 @@
 //! Production template: an HTTP perimeter that sheds instead of dying.
 //!
-//! The handler admits the request through the gate, maps every refusal to
-//! an HTTP verdict (429, 503, 400) and holds the slot for the whole
-//! request.
+//! The handler admits the request through the gate as a SLOT TICKET,
+//! maps every refusal to an HTTP verdict (429, 503, 400) and holds the
+//! slot for the whole request.
+//!
+//! The node DECLARES the benign exit class: on an HTTP edge the client
+//! is the one who leaves, and a client that hangs up is ordinary
+//! traffic, not a server fault. So a request cancelled mid-flight is
+//! counted in the ticket's own column -- no fault, no streak, no mutex
+//! -- while the default stays fail-closed.
 //!
 //! Run:
 //! ```powershell
@@ -14,7 +20,9 @@ use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use snubber::{classify, retry_after_ms, AsyncGate, EnterError, Refusal, SnubberNode};
+use snubber::{
+    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, Refusal, SnubberNode,
+};
 
 #[derive(Clone)]
 struct App {
@@ -32,15 +40,15 @@ async fn charge(State(app): State<App>, body: String) -> Response {
         }
     };
 
-    // The admission: one slot for the whole request. `Err` carries the
-    // reason; `classify` turns it into an HTTP verdict.
-    let guard = match app.gate.admit_auto(|| rollback(order_id)) {
-        Ok(guard) => guard,
+    // The admission: one slot for the whole request, as a TICKET. `Err`
+    // carries the reason; `classify` turns it into an HTTP verdict.
+    let ticket = match app.gate.admit_slot_async().await {
+        Ok(ticket) => ticket,
         Err(err) => return verdict(&err),
     };
 
     // ... the real work would run here ...
-    guard.commit();
+    ticket.commit();
     (StatusCode::OK, format!("charged {order_id}")).into_response()
 }
 
@@ -50,11 +58,18 @@ fn verdict(err: &EnterError) -> Response {
     match classify(err) {
         Refusal::Backoff => {
             // Capacity is full: tell the client when to come back.
-            let wait = retry_after_ms(err);
+            // `Retry-After` is in SECONDS (RFC 9110) and the crate's
+            // advice is in milliseconds -- so convert, rounding UP: a
+            // client that comes back too early is a client that comes
+            // back too early.
+            let wait_ms = retry_after_ms(err);
+            let wait_s = wait_ms.saturating_add(999) / 1000;
             let mut response =
                 (StatusCode::TOO_MANY_REQUESTS, "the server is at capacity").into_response();
-            if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
-                response.headers_mut().insert(RETRY_AFTER, value);
+            if wait_s > 0 {
+                if let Ok(value) = HeaderValue::from_str(&wait_s.to_string()) {
+                    response.headers_mut().insert(RETRY_AFTER, value);
+                }
             }
             response
         }
@@ -72,16 +87,14 @@ fn verdict(err: &EnterError) -> Response {
     }
 }
 
-/// The rollback: it runs if the request unwinds before the commit.
-fn rollback(order_id: u64) {
-    println!("[charge] rolling back order {order_id}");
-}
-
 #[tokio::main]
 async fn main() {
     // One node owns the bulkhead, the breaker and the admission.
     let node = SnubberNode::builder("http")
         .max_in_flight(64)
+        // The client leaving is not a fault on this node: the perimeter
+        // DECLARES the benign exit class.
+        .benign_exits(BenignExits::ClientSide)
         .build();
     let gate = AsyncGate::new(node).expect("the gate accepts this node");
 
