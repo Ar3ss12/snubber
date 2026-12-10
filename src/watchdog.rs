@@ -1,23 +1,15 @@
-//! watchdog.rs — the panic boundary: a panic inside foreign code must not
-//! abort the cleanups that follow it.
+//! watchdog.rs — panic isolation for foreign hooks and lock-free rollback-stall polling.
 //!
-//! Open-call: the node mutex is released BEFORE `isolate_once` runs, so a
-//! panic cannot poison the ledger. In `std` the isolation costs one
-//! `catch_unwind`; in `no_std` there is no unwinder and the contract
-//! requires foreign code to stay non-panicking.
-//!
-//! The module also carries `poll_rollback` / `poll_rollback_all`: the
-//! outside-the-lock observer that names a rollback body which never
-//! returned.
+//! The node releases its mutex BEFORE `isolate_once` runs (open-call), so a
+//! panic cannot poison the ledger; under `std` the boundary is `catch_unwind`,
+//! under `no_std` foreign closures must not panic.
+
 #[cfg(feature = "std")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// Executes a foreign closure behind an isolated panic boundary.
+/// Runs `cmd` behind a panic boundary (`catch_unwind` on `std`; direct call on `no_std`).
 ///
-/// Returns `true` if the closure completed successfully, or `false`
-/// if execution panicked and was intercepted.
-///
-/// Guarantees that stack unwinding does not propagate past this call under `std`.
+/// Returns `true` on normal return, `false` if an unwind was caught.
 #[inline]
 pub fn isolate_once<F: FnOnce()>(cmd: F) -> bool {
     #[cfg(feature = "std")]
@@ -31,43 +23,28 @@ pub fn isolate_once<F: FnOnce()>(cmd: F) -> bool {
     }
 }
 
-/// A rollback body that has outlived an observer's budget.
+/// Active rollback body that exceeded a watcher's budget.
 ///
-/// Minted by [`poll_rollback`], never booked by the node itself: the node
-/// records its OWN overruns ([`crate::FaultKind::RollbackStall`]) only when
-/// a body RETURNS, so a body that never returns produces no such record.
-/// This verdict is what remains observable while the body is still running.
-/// It names ONE transaction: the oldest live body, with that body's age.
-///
-/// `epoch` and `task_id` name the OLDEST live body, and `elapsed_ms` is
-/// THAT body's age: the identity and the age always belong to the same
-/// transaction, so a verdict can never mix two bodies (the pre-0.7.7
-/// mirror kept `epoch`/`task_id` as node-global scalars and could report
-/// a hung body's age next to a newer body's id). The oldest live body is
-/// the one a watcher is measuring — the only one whose age can exceed
-/// the budget while its identity is still true.
+/// Lock-free observation only: unlike [`crate::FaultKind::RollbackStall`]
+/// (recorded when a slow body returns), this names a body that is still running.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct RollbackStall {
-    /// Epoch of the oldest live rollback body.
+    /// Admission epoch of the stalled rollback body.
     pub epoch: u64,
-    /// Task id of the oldest live rollback body.
+    /// Task id of the stalled rollback body.
     pub task_id: u64,
-    /// Age of that same body when this verdict was read, ms.
+    /// Age of that body when observed, in milliseconds.
     pub elapsed_ms: u64,
-    /// Budget the observer asked about, ms.
+    /// Threshold used for this check, in milliseconds.
     pub budget_ms: u64,
 }
 
-/// Names a rollback body that has run past a threshold the CALLER sets.
+/// Checks if the oldest live rollback body exceeded `budget_ms` (lock-free, no alloc).
 ///
-/// The 0.6 shape, kept because a public signature is a contract: the budget
-/// is a parameter, `0` means "not armed here". It cannot manufacture age —
-/// the node's clock must still be armed, otherwise `elapsed_ms` stays `0`
-/// and nothing is ever named. Prefer [`poll_rollback_node`] from a
-/// supervisor tick: a caller-side constant is exactly the number that drifts
-/// away from the builder.
+/// Returns `None` when `budget_ms == 0` or the node's own `rollback_budget_ms` is unset.
+/// Prefer [`poll_rollback_node`] unless the observer intentionally uses a stricter SLA.
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback(node: &crate::SnubberNode, budget_ms: u64) -> Option<RollbackStall> {
@@ -86,52 +63,19 @@ pub fn poll_rollback(node: &crate::SnubberNode, budget_ms: u64) -> Option<Rollba
     })
 }
 
-/// Names a rollback body that has run past the budget THE NODE WAS BUILT
-/// WITH, from outside the node lock.
-///
-/// This is the form to call from a supervisor tick: the threshold is read
-/// from the node ([`crate::SnubberNode::rollback_budget_ms`]) on the same
-/// pass that reads the phase, so a watcher cannot outlive a builder change
-/// and time a body against a number the node never armed. A node built
-/// without `rollback_budget_ms` has no threshold — `None`, never an
-/// invented age.
-///
-/// A pure read: no lock, no thread, no allocation. Nothing is booked into
-/// [`crate::SnubberStats`] or the flight ring — observing a stall must not
-/// change the books. Use [`poll_rollback`] only when the caller's threshold
-/// deliberately differs from the builder's.
-///
-/// This names the OLDEST live body only. When a node runs several
-/// rollback bodies at once (`max_in_flight > 1`), the full list of the
-/// bodies that are really late is [`poll_rollback_all`] /
-/// [`poll_rollback_all_node`].
+/// Checks if the oldest live rollback body exceeded the node's `rollback_budget_ms`
+/// (lock-free, no alloc).
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback_node(node: &crate::SnubberNode) -> Option<RollbackStall> {
     poll_rollback(node, node.rollback_budget_ms())
 }
 
-/// Names EVERY live rollback body that outlived the CALLER's threshold.
+/// Returns every live rollback body exceeding `budget_ms`, oldest first (lock-free).
 ///
-/// The multi-body counterpart of [`poll_rollback`]: a node with
-/// `max_in_flight > 1` can run several rollback bodies at once, and each
-/// of them owns its own identity and its own clock stamp. The verdicts
-/// come back OLDEST first (the worst offender first), and every one of
-/// them names the body it measures — an age and an identity always
-/// belong to the same transaction.
-///
-/// The list is EMPTY when no body is over the threshold, and that is
-/// exactly when [`poll_rollback_node`] returns `None`: the single
-/// verdict is the OLDEST entry of this list.
-///
-/// The list is COMPLETE for every body the bulkhead can hold (the
-/// registry is sized for `max_in_flight + 4` bodies). A body beyond the
-/// registry's capacity is not in the list — [`crate::SnubberNode::
-/// rollback_phase`] counts those in `untracked`, so a reader that needs
-/// the full picture reads both.
-///
-/// Allocates only when a body is over the threshold (an empty list costs
-/// no allocation); no lock, no thread, and it books nothing.
+/// A body beyond the registry's capacity (`max_in_flight + 4`, up to
+/// `ROLLBACK_BODY_SLOTS_MAX`) is not in the list -- `node.rollback_phase()`
+/// counts those in `untracked`. Allocates when any rollback body is active.
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback_all(node: &crate::SnubberNode, budget_ms: u64) -> Vec<RollbackStall> {
@@ -150,15 +94,7 @@ pub fn poll_rollback_all(node: &crate::SnubberNode, budget_ms: u64) -> Vec<Rollb
         .collect()
 }
 
-/// Names every live rollback body that outlived the budget THE NODE WAS
-/// BUILT WITH.
-///
-/// The supervisor-tick form of [`poll_rollback_all`]: the threshold
-/// comes from the node ([`crate::SnubberNode::rollback_budget_ms`]), so a
-/// watcher cannot time a body against a number the node never armed.
-///
-/// The list is empty when no body is over the budget — and that is
-/// exactly when [`poll_rollback_node`] returns `None`.
+/// Returns every live rollback body exceeding the node's `rollback_budget_ms`, oldest first.
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback_all_node(node: &crate::SnubberNode) -> Vec<RollbackStall> {

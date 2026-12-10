@@ -974,6 +974,15 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   the two fields (a field sort for alignment would do it) and
   `tests/guard.rs` goes RED — the rollback would see a dead resource.
 
+- **`watchdog`'s DOCSTRINGS NOW STATE WHAT THE CODE DOES.** Two of them
+  were wrong. `RollbackStall`'s `epoch`/`task_id` were documented as
+  "the oldest live rollback body" — but `poll_rollback_all` names EVERY
+  overdue body, not only the oldest. And `poll_rollback_all` claimed it
+  allocates "only when a body is over the threshold" — while
+  `node.rollback_bodies()` allocates a `Vec` whenever ANY body is
+  active, even if none is over the threshold. The module is also a third
+  of its former size (166 -> 102 lines; the same laws, each stated once).
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
