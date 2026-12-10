@@ -10,8 +10,9 @@ pub use crate::node::SafeLockExt;
 /// A resource bound to a transaction: `commit()` takes it back, and every
 /// other exit rolls it back and drops it.
 ///
-/// The rollback runs BEFORE the resource is released: the resource is still
-/// alive while the rollback executes.
+/// THE ORDER IS PART OF THE CONTRACT: the rollback runs BEFORE the
+/// resource is released — so the resource's own teardown sees the state
+/// the rollback left behind.
 #[must_use = "Protected resource must be consumed via commit() to retrieve the inner value, or dropped/aborted to trigger rollback"]
 pub struct Protected<T, F: FnOnce()> {
     // Drop order: guard first; verified by drop-order test.
