@@ -983,6 +983,19 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   active, even if none is over the threshold. The module is also a third
   of its former size (166 -> 102 lines; the same laws, each stated once).
 
+- **THE STALL OBSERVER NO LONGER WALKS THE REGISTRY ON AN UNARMED NODE.**
+  `poll_rollback_all` asked `node.rollback_bodies()` on every call, and
+  that call allocates a `Vec` whenever ANY rollback body is active. But a
+  node built WITHOUT `rollback_budget_ms` carries no clock stamp, so
+  every body's `elapsed_ms` is `0` and none can ever be over the
+  threshold -- the list was empty by construction, and the observer
+  allocated a `Vec` to prove it. It now returns empty up front when the
+  node's clock is unarmed, exactly like `poll_rollback` does. The
+  RESULT is unchanged (the list was empty either way); the walk and the
+  allocation are gone. Pinned by `tests/rollback_observer.rs`, which
+  counts allocations: MEASURED, with the guard removed the observer
+  allocates twice on an unarmed node (`left: 2, right: 0`).
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
@@ -995,8 +1008,8 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **977 passed / 0 failed / 7 ignored** (85 unit + 848
-integration in 102 files + 51 doc-tests).
+The suite is now **979 passed / 0 failed / 7 ignored** (85 unit + 850
+integration in 103 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

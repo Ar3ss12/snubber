@@ -75,11 +75,13 @@ pub fn poll_rollback_node(node: &crate::SnubberNode) -> Option<RollbackStall> {
 ///
 /// A body beyond the registry's capacity (`max_in_flight + 4`, up to
 /// `ROLLBACK_BODY_SLOTS_MAX`) is not in the list -- `node.rollback_phase()`
-/// counts those in `untracked`. Allocates when any rollback body is active.
+/// counts those in `untracked`. Allocates only when the clock is armed AND
+/// a body is active: an unarmed node carries no stamp, so no body can be
+/// late and the observer returns empty without walking the registry.
 #[cfg(feature = "std")]
 #[inline]
 pub fn poll_rollback_all(node: &crate::SnubberNode, budget_ms: u64) -> Vec<RollbackStall> {
-    if budget_ms == 0 {
+    if budget_ms == 0 || node.rollback_budget_ms() == 0 {
         return Vec::new();
     }
     node.rollback_bodies()
