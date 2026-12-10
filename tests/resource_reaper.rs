@@ -68,7 +68,7 @@ fn a_committed_resource_never_reaches_the_reaper() {
     let armed = AsyncResource::new(42u32, tx);
     assert!(armed.is_armed());
     let back = armed.into_inner();
-    assert_eq!(back, 42, "the caller owns it again");
+    assert_eq!(back, Some(42), "the caller owns it again");
     assert!(rx.is_empty());
     assert!(rx.try_recv().is_none(), "the reaper never saw it");
 }

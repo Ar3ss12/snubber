@@ -614,7 +614,12 @@ fn parse_fn(signature: &str) -> Option<(String, String)> {
             let param = param.trim();
             match param.find(':') {
                 Some(colon) => normalize(&param[colon + 1..]),
-                None => normalize(param),
+                // A `mut self` is not a caller-visible change: the caller
+                // passes the same value either way, and only the
+                // implementation sees the binding. Strip the marker, or
+                // the scanner would cry wolf on every `mut self` that
+                // stops needing the binding.
+                None => normalize(param.strip_prefix("mut ").unwrap_or(param)),
             }
         })
         .collect();

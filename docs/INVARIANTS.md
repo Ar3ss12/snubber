@@ -1035,8 +1035,10 @@ ASYNC teardown cannot be closed on a dead stack -- there is no `.await`
 there.
 
 - `AsyncResource<T>` holds the resource in an `Option<T>`: the owner can
-  TAKE it back (`into_inner`), and on `Drop` the resource is MOVED into
-  a bounded typed mailbox that the reaper task owns.
+  TAKE it back (`into_inner` -- which hands back an `Option<T>` too: the
+  crate does not hand out a value it cannot prove), and on `Drop` the
+  resource is MOVED into a bounded typed mailbox that the reaper task
+  owns.
 - The hand-off never blocks. A full mailbox COUNTS the loss
   (`dropped_full()`); the resource that could not be handed over dies
   HERE, on the dead stack -- counted, not silent.

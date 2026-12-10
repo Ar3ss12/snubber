@@ -842,7 +842,46 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   per variant, so `?` works in a `Box<dyn Error>` and a handler can print
   the refusal it got.
 
+### Fixed
+
+- **THE LAST AUTOCLICKER: TWELVE lint suppressions, and ELEVEN of them
+  were real.** The crate denies `unwrap`, `expect` and `panic!`
+  crate-wide, so every production site that needed one carried an
+  `#[allow]` -- a suppression the compiler cannot check. Twelve sites
+  carried one, and ELEVEN of them hid something:
+  - the settle arms took the guard out of an `Option` and unwrapped it,
+    so a DOUBLE SETTLE panicked in the caller's hands; they now HANDLE
+    the "already settled" case (an event, not a panic);
+  - the admission paths built the same guard by hand and unwrapped a
+    rollback slot that was never filled; the guard now takes its
+    rollback body "as it is";
+  - `Protected` kept its guard and its resource behind two `Option`s
+    that the type system already proved; both are plain fields now, and
+    the drop order (rollback, then the resource) is the FIELD order --
+    the invariant is in the type, not in a runtime check that has to
+    panic when it fails;
+  - the perimeter ticket's arming was seven positional arguments wide, so
+    a probe flag and a passthrough flag could be swapped by accident; it
+    is one bundle now (`TicketArming`).
+  - The TWELFTH was `AsyncResource::into_inner`, and it could not be
+    cut without changing the public shape. The resource lives in an
+    `Option<T>` because the hand-off on `Drop` has to MOVE it out, and
+    a move out of a type that has a `Drop` impl is only possible
+    through an `Option`; a method that returns `T` therefore has to
+    unwrap, and the crate denies unwrapping. So the crate stopped
+    pretending and the method returns an `Option<T>` -- see the
+    breaking change below.
+
 ### Breaking changes
+
+- `AsyncResource::into_inner` returns `Option<T>` instead of `T`.
+  The empty arm is unreachable by construction (`new` fills the slot,
+  and only `into_inner` and `Drop` take it -- both consume `self`),
+  but the crate does not hand out a value it cannot prove. The
+  migration is mechanical: `let x = armed.into_inner();` becomes
+  `let Some(x) = armed.into_inner() else { ... };`, and the empty arm
+  is a branch the caller writes once, in the code that decides what an
+  empty slot means.
 
 - The cold snapshot type is RENAMED: `SnapshotV1` is now `Snapshot`. The `V1`
   was the type's first name, not the frame's version -- the frame has been at
@@ -861,6 +900,7 @@ SnapshotV1
 SlotPermit
 LeasePermit
 LeaseDelivery::permit
+AsyncResource::into_inner
 -->
 
 ### Test count

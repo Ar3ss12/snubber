@@ -509,15 +509,19 @@ impl<T> AsyncResource<T> {
     /// This is the SUCCESS path (the transaction committed, the resource
     /// is still needed) and the IN-PLACE COMPENSATION path (the
     /// compensation closed it right here, on a live stack).
+    ///
+    /// The answer is an `Option`: the slot is filled by construction
+    /// (`new` puts the resource in, and only `into_inner` and `Drop`
+    /// take it out -- both of which consume `self`), so `None` cannot
+    /// happen. But a value the crate CANNOT prove is not handed out as
+    /// if it could: the honest shape is an `Option`, and the caller
+    /// decides what an empty slot means.
     #[must_use]
-    pub fn into_inner(mut self) -> T {
-        // The slot is `Some` by construction: `new` fills it, and only
-        // `into_inner` and `Drop` take it, and both consume `self`.
-        #[allow(clippy::expect_used)]
-        let resource = self.slot.take().expect("async resource invariant");
-        // The sink goes with it: this resource will never be handed over.
-        self.sink.take();
-        resource
+    pub fn into_inner(mut self) -> Option<T> {
+        // The sink goes with it: this resource will never be handed over,
+        // so the sender dies here (with `self`) and the reaper sees the
+        // channel end.
+        self.slot.take()
     }
 
     /// Is the resource still here (not yet committed, not yet handed over)?

@@ -657,6 +657,23 @@ impl<F: FnOnce()> SnubberGuard<F> {
         self.header
     }
 
+    /// Arm a guard with an ALREADY-TAKEN rollback slot.
+    ///
+    /// The async admission carries the body through an `Option` (the
+    /// future may park before the admission lands), and the take can
+    /// only fail if the future was polled AFTER it returned Ready -- a
+    /// caller bug, and one the Future contract lets a library answer
+    /// however it likes. This constructor takes the slot AS IT IS: an
+    /// empty slot means the guard has NO body to run, and the guard's
+    /// Drop then runs nothing -- no panic in the admission path.
+    #[inline]
+    pub(crate) const fn new_with_slot(epoch: u64, task_id: u64, rollback: Option<F>) -> Self {
+        Self {
+            header: TransactionHeader::new(epoch, task_id),
+            rollback,
+        }
+    }
+
     /// Emit the `Ack` event for this transaction (locks resources).
     pub fn ack<T>(&self) -> SnubberEvent<T> {
         SnubberEvent::Ack {

@@ -4922,12 +4922,14 @@ impl SnubberNode {
             self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
             return Ok(SlotPermit::armed(
                 Arc::clone(&self.inner),
-                header,
-                loc.file(),
-                loc.line(),
-                lane,
-                false,
-                true,
+                TicketArming {
+                    header,
+                    file: loc.file(),
+                    line: loc.line(),
+                    lane,
+                    is_probe: false,
+                    passthrough: true,
+                },
             ));
         }
         // Memory pressure refuses BEFORE the mutex (same law as the
@@ -4957,12 +4959,14 @@ impl SnubberNode {
         {
             return Ok(SlotPermit::armed(
                 Arc::clone(&self.inner),
-                header,
-                loc.file(),
-                loc.line(),
-                lane,
-                false,
-                false,
+                TicketArming {
+                    header,
+                    file: loc.file(),
+                    line: loc.line(),
+                    lane,
+                    is_probe: false,
+                    passthrough: false,
+                },
             ));
         }
         // The clock is read BEFORE the mutex: the token bucket must not
@@ -5061,12 +5065,14 @@ impl SnubberNode {
         drop(inner);
         Ok(SlotPermit::armed(
             Arc::clone(&self.inner),
-            header,
-            loc.file(),
-            loc.line(),
-            lane,
-            was_half_open,
-            false,
+            TicketArming {
+                header,
+                file: loc.file(),
+                line: loc.line(),
+                lane,
+                is_probe: was_half_open,
+                passthrough: false,
+            },
         ))
     }
 
@@ -5120,12 +5126,14 @@ impl SnubberNode {
             self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
             return core::task::Poll::Ready(Ok(SlotPermit::armed(
                 Arc::clone(&self.inner),
-                header,
-                loc.file(),
-                loc.line(),
-                lane,
-                false,
-                true,
+                TicketArming {
+                    header,
+                    file: loc.file(),
+                    line: loc.line(),
+                    lane,
+                    is_probe: false,
+                    passthrough: true,
+                },
             )));
         }
         // Memory pressure: never park a waker behind a draining node.
@@ -5149,12 +5157,14 @@ impl SnubberNode {
         {
             return core::task::Poll::Ready(Ok(SlotPermit::armed(
                 Arc::clone(&self.inner),
-                header,
-                loc.file(),
-                loc.line(),
-                lane,
-                false,
-                false,
+                TicketArming {
+                    header,
+                    file: loc.file(),
+                    line: loc.line(),
+                    lane,
+                    is_probe: false,
+                    passthrough: false,
+                },
             )));
         }
         let now = now_ms();
@@ -5427,12 +5437,14 @@ impl SnubberNode {
         drop(inner);
         core::task::Poll::Ready(Ok(SlotPermit::armed(
             Arc::clone(&self.inner),
-            header,
-            loc.file(),
-            loc.line(),
-            lane,
-            is_probe,
-            false,
+            TicketArming {
+                header,
+                file: loc.file(),
+                line: loc.line(),
+                lane,
+                is_probe,
+                passthrough: false,
+            },
         )))
     }
 
@@ -6280,7 +6292,7 @@ impl SnubberNode {
         // captures without running the body), return a dummy guard that
         // never touches slots/breaker/EpochGate. BEFORE any lock.
         if self.passthrough {
-            return Ok(self.enter_passthrough_dummy(arming, rollback));
+            return Ok(self.enter_passthrough_dummy(arming, Some(rollback)));
         }
         // Memory pressure refuses BEFORE the mutex: one relaxed flag bump,
         // no lock contention with a watchdog that may be snapshotting.
@@ -6822,10 +6834,14 @@ impl SnubberNode {
     fn enter_passthrough_dummy<F: FnOnce()>(
         &self,
         arming: FaultRecord,
-        rollback: F,
+        rollback: Option<F>,
     ) -> TrackedGuard<F> {
         self.passthrough_admissions.fetch_add(1, Ordering::Relaxed);
-        let _ = rollback;
+        // The user's rollback is freed UNINVOKED: dropping the `Option`
+        // runs the closure's captures, never its body -- the foreign
+        // resource stays dirty by construction. An empty slot (the
+        // impossible case) frees nothing, which is the same outcome.
+        drop(rollback);
         TrackedGuard {
             node: self.inner.clone(),
             guard: None,
@@ -7027,11 +7043,12 @@ impl SnubberNode {
         // Consumes the rollback UNINVOKED (`take` + `let _` frees captures
         // without running the body). No lock, no queue, no EpochGate.
         if self.passthrough {
-            // Admission always arms a rollback slot; `None` here is a logic
-            // bug in this crate, not a runtime condition. The panic-free
-            // alternative would drop a live rollback unexecuted.
-            #[allow(clippy::expect_used)]
-            let rb = rollback.take().expect("rollback present on admission");
+            // The body travels through an Option (the future may park
+            // before the admission lands), and the take can only fail if
+            // the future was polled AFTER it returned Ready -- a caller
+            // bug. The body is freed UNINVOKED here either way, so an
+            // empty slot is handled, not panicked.
+            let rb = rollback.take();
             let arming = FaultRecord {
                 context: 0,
                 kind: FaultKind::ImplicitDrop,
@@ -7090,11 +7107,14 @@ impl SnubberNode {
                 elapsed_ms: 0,
                 retry_count: 0,
             };
-            // Admission always arms a rollback slot; `None` here is a
-            // logic bug in this crate, not a runtime condition.
-            #[allow(clippy::expect_used)]
-            let rb = rollback.take().expect("rollback present on admission");
-            let guard = super::SnubberGuard::new(epoch, task_id, rb);
+            // The body travels through an Option (the future may park before
+            // the admission lands), and the take can only fail if the
+            // future was polled AFTER it returned Ready -- a caller bug.
+            // The guard takes the slot AS IT IS: the v0.1 guard runs the
+            // body only if the slot holds one, so an empty slot means
+            // "no body to run" instead of a panic in the admission path.
+            let rb = rollback.take();
+            let guard = super::SnubberGuard::new_with_slot(epoch, task_id, rb);
             return core::task::Poll::Ready(Ok(TrackedGuard {
                 guard: Some(guard),
                 node: self.inner.clone(),
@@ -7524,12 +7544,15 @@ impl SnubberNode {
         let node_name = inner.name.clone();
         drop(inner);
 
-        // The lock is released; admission armed this slot, so `None` is a
-        // logic bug. Panicking here runs `record_locked`'s implicit-drop
-        // accounting instead of stranding the rollback closure uncalled.
-        #[allow(clippy::expect_used)]
-        let rb = rollback.take().expect("rollback present on admission");
-        let guard = super::SnubberGuard::new(epoch, task_id, rb);
+        // The lock is released; the body travels through an Option (the
+        // future may park before the admission lands), and the take can
+        // only fail if the future was polled AFTER it returned Ready -- a
+        // caller bug. The guard takes the slot AS IT IS: the v0.1 guard
+        // runs the body only if the slot holds one, so an empty slot
+        // means "no body to run" instead of stranding the closure
+        // uncalled AND panicking on the way out.
+        let rb = rollback.take();
+        let guard = super::SnubberGuard::new_with_slot(epoch, task_id, rb);
         let arming = FaultRecord {
             context: 0,
             kind: FaultKind::ImplicitDrop,
@@ -8818,6 +8841,29 @@ enum TicketState {
     Cancelled,
 }
 
+/// The HTTP-perimeter slot ticket: one slot, one request, four exits./// The arming coordinates of a ticket: everything the constructor needs
+/// that is not the node itself.
+///
+/// The ticket's constructor takes the NODE plus this bundle, so the
+/// arming facts travel as ONE value instead of seven positional
+/// arguments -- a call site that swapped `is_probe` and `passthrough`
+/// would compile, and that is exactly the bug a bundle makes impossible.
+pub(crate) struct TicketArming {
+    /// The minted admission coordinates (the forensics of the exit).
+    pub(crate) header: TransactionHeader,
+    /// The admission site (the forensics of the exit).
+    pub(crate) file: &'static str,
+    /// The admission line.
+    pub(crate) line: u32,
+    /// The priority lane the slot was counted in.
+    pub(crate) lane: usize,
+    /// This ticket IS the half-open probe: its settle closes (or
+    /// re-opens) the breaker.
+    pub(crate) is_probe: bool,
+    /// A pass-through node: the ticket books nothing.
+    pub(crate) passthrough: bool,
+}
+
 /// The HTTP-perimeter slot ticket: one slot, one request, four exits.
 ///
 /// A ticket is the DUMB primitive: it owns a bulkhead slot for the length
@@ -8873,25 +8919,16 @@ impl SlotPermit {
     /// The constructor is crate-internal on purpose: the ticket's EXITS
     /// are the public API, and a ticket that could be minted outside an
     /// admission would let a caller own a slot the node never counted.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn armed(
-        node: Arc<NodeLedger>,
-        header: TransactionHeader,
-        file: &'static str,
-        line: u32,
-        lane: usize,
-        is_probe: bool,
-        passthrough: bool,
-    ) -> Self {
+    pub(crate) fn armed(node: Arc<NodeLedger>, arming: TicketArming) -> Self {
         Self {
             node,
-            header,
-            file,
-            line,
-            lane,
+            header: arming.header,
+            file: arming.file,
+            line: arming.line,
+            lane: arming.lane,
             state: TicketState::Armed,
-            is_probe,
-            passthrough,
+            is_probe: arming.is_probe,
+            passthrough: arming.passthrough,
         }
     }
 
@@ -9713,11 +9750,18 @@ impl<F: FnOnce()> TrackedGuard<F> {
             self.release_profile();
             return event;
         }
-        // The `settled` early-return above guarantees the slot is `Some`
-        // exactly once; an `if let` here would silently swallow a double
-        // settle of the async state machine instead of flagging the bug.
-        #[allow(clippy::expect_used)]
-        let guard = self.guard.take().expect("guard already settled");
+        // The settle arms consume `self`, so the slot is `Some` exactly
+        // once: a second settle cannot be called from outside. The branch
+        // is HANDLED, the way the v0.1 guard handles its own empty slot:
+        // a library must not die on an invariant it can PROVE holds. The
+        // first settle already released the slot; this one says the
+        // transaction was settled twice.
+        let Some(guard) = self.guard.take() else {
+            return SnubberEvent::Aborted {
+                header: self.arming.header,
+                reason: "already settled",
+            };
+        };
         let event = guard.commit();
         self.settled = true;
         let node = self.node.clone();
@@ -9955,9 +9999,15 @@ impl<F: FnOnce()> TrackedGuard<F> {
             self.release_profile();
             return event;
         }
-        // Same single-settle invariant as the commit arm above.
-        #[allow(clippy::expect_used)]
-        let guard = self.guard.take().expect("guard already settled");
+        // Same single-settle invariant as the commit arm above: handled,
+        // not panicked. The first settle already ran the body and booked
+        // the abort; this one says so instead of dying.
+        let Some(guard) = self.guard.take() else {
+            return SnubberEvent::Aborted {
+                header: self.arming.header,
+                reason: "already settled",
+            };
+        };
         // Phase window: the body runs here, OUTSIDE the ledger lock
         // (Invariant 6). Scoped to the body: the settle below is
         // lock-guarded bookkeeping, not user code — `active` may fall a
@@ -10136,9 +10186,15 @@ impl<F: FnOnce()> TrackedGuard<F> {
         }
         // Same single-settle invariant as the commit and abort arms: the
         // slot is `Some` exactly once, and a double settle is a bug worth
-        // hearing about, not a silent no-op.
-        #[allow(clippy::expect_used)]
-        let guard = self.guard.take().expect("guard already settled");
+        // hearing about, not a silent no-op. "Hearing about it" is the
+        // EVENT, not a panic: the crate does not die on an invariant it
+        // can prove, and the first settle already brought the slot home.
+        let Some(guard) = self.guard.take() else {
+            return SnubberEvent::Aborted {
+                header: self.arming.header,
+                reason: "already settled",
+            };
+        };
         // Disarm: the body is DROPPED, never run. The compensation already
         // happened in place -- running the body now would be a second
         // compensation for one failure.

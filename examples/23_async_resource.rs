@@ -78,7 +78,13 @@ fn main() {
     {
         let armed = AsyncResource::new(AppSocket::new(false), rtx.clone());
         assert!(armed.is_armed(), "the resource is armed for the hand-off");
-        let socket = armed.into_inner();
+        // `into_inner` returns an `Option`: the crate does not hand
+        // out a value it cannot prove. The slot is filled by
+        // construction, so the empty arm cannot be reached.
+        let socket = match armed.into_inner() {
+            Some(socket) => socket,
+            None => panic!("the armed resource is always there"),
+        };
         assert!(
             !socket.closed,
             "the caller owns it now: it never reached the reaper"

@@ -101,7 +101,14 @@ async fn run_transaction(
             // SUCCESS: the resource comes back to the caller and the
             // transaction commits -- silently, no event, no compensation.
             guard.commit();
-            Ok(armed.into_inner())
+            // `into_inner` returns an `Option`: the crate does not
+            // hand out a value it cannot prove. The armed slot is filled
+            // by construction, so the empty arm cannot be reached.
+            let resource = match armed.into_inner() {
+                Some(resource) => resource,
+                None => panic!("the armed resource is always there"),
+            };
+            Ok(resource)
         }
         Err(err) => {
             // The HONEST error: the stack is alive, so the compensation
@@ -110,7 +117,13 @@ async fn run_transaction(
             // The resource is taken BACK first: the compensation and the
             // closer must never own the same object, so it is closed here
             // and the closer never sees it.
-            let mut outbox = armed.into_inner();
+            // The resource is taken BACK first, and the crate says
+            // what it can prove: the armed slot is filled by
+            // construction, so the empty arm cannot be reached.
+            let mut outbox = match armed.into_inner() {
+                Some(outbox) => outbox,
+                None => panic!("the armed resource is always there"),
+            };
             let _ = outbox.flush().await;
             println!("[request] order {order_id}: compensated in place");
             // The guard is disarmed AFTER the compensation: the

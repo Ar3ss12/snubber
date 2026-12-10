@@ -50,79 +50,63 @@ impl<T> SafeLockExt<T> for std::sync::Mutex<T> {
 /// Extracting `T` by value requires explicit completion via [`commit`](Self::commit).
 #[must_use = "Protected resource must be consumed via commit() to retrieve the inner value, or dropped/aborted to trigger rollback"]
 pub struct Protected<T, F: FnOnce()> {
-    guard: Option<SnubberGuard<F>>,
-    resource: Option<T>,
+    /// The guard. It is declared FIRST on purpose: the drop glue drops
+    /// the fields in declaration order, so the rollback runs BEFORE the
+    /// resource is released -- a rollback closure is allowed to read the
+    /// protected resource, and taking it first handed the closure a
+    /// freed value.
+    guard: SnubberGuard<F>,
+    /// The resource. It is NOT behind an `Option`: `new` fills the
+    /// slot and only the consuming methods (`commit`, `abort`) move
+    /// it out, so the slot holds structurally -- the invariant is in the
+    /// type, not in a runtime check that has to panic when it fails.
+    resource: T,
 }
 
 impl<T, F: FnOnce()> Protected<T, F> {
     /// Binds a resource to an armed transactional guard.
     #[inline]
     pub fn new(resource: T, guard: SnubberGuard<F>) -> Self {
-        Self {
-            guard: Some(guard),
-            resource: Some(resource),
-        }
+        Self { guard, resource }
     }
 
     /// Access the underlying resource (read-only).
     #[inline]
     #[must_use]
-    // INVARIANT: only `get`/`get_mut`/`commit` consume `resource`, each at
-    // most once per instance, so the `Some` holds structurally.
-    #[allow(clippy::expect_used)]
     pub fn get(&self) -> &T {
-        // INVARIANT: Guaranteed Some by Protected::new(); only consumed by commit() or Drop.
-        self.resource
-            .as_ref()
-            .expect("protected resource invariant")
+        &self.resource
     }
 
     /// Access the underlying resource (read-write).
     #[inline]
     #[must_use]
-    // Same structural invariant as `get`: the slot is taken only by
-    // `commit`/`Drop`, which consume `self`.
-    #[allow(clippy::expect_used)]
     pub fn get_mut(&mut self) -> &mut T {
-        // INVARIANT: Guaranteed Some by Protected::new(); only consumed by commit() or Drop.
-        self.resource
-            .as_mut()
-            .expect("protected resource invariant")
+        &mut self.resource
     }
 
     /// Disarms the guard and extracts the inner resource upon clean completion.
     ///
     /// This is the sole method to reclaim ownership of `T`.
     #[inline]
-    // Same structural invariant as `get`: `new` fills both slots and only
-    // this method or `Drop` takes `resource`.
-    #[allow(clippy::expect_used)]
-    pub fn commit(mut self) -> T {
-        if let Some(guard) = self.guard.take() {
-            guard.commit();
-        }
-        // INVARIANT: Guaranteed Some by Protected::new(); only consumed by commit() or Drop.
-        self.resource.take().expect("protected resource invariant")
+    pub fn commit(self) -> T {
+        // The guard is committed FIRST: its rollback is disarmed, never
+        // run. The resource comes back by value -- and because neither
+        // field is behind an `Option`, nothing here has to CHECK that
+        // the slot holds: the type says it does.
+        self.guard.commit();
+        self.resource
     }
 
     /// Explicitly aborts the transaction, triggers rollback, and discards the resource.
     ///
     /// Preserves the authentic transaction header from the underlying guard.
     #[inline]
-    // INVARIANT: `new` fills the slot and only `abort`/`commit`/`Drop` take
-    // it; all three consume `self`, so the slot holds a guard.
-    #[allow(clippy::expect_used)]
-    pub fn abort(mut self, reason: &'static str) -> super::SnubberEvent<()> {
-        // Rollback FIRST, resource second — same order as `Drop`. A rollback
-        // closure is allowed to read the protected resource; taking it
-        // before the guard ran handed the closure a freed value.
-        let event = self
-            .guard
-            .take()
-            .expect("protected guard invariant")
-            .abort(reason);
-        self.resource.take();
-        event
+    pub fn abort(self, reason: &'static str) -> super::SnubberEvent<()> {
+        // Rollback FIRST, resource second — the drop glue drops the
+        // fields in declaration order, and the guard is declared first.
+        // A rollback closure is allowed to read the protected resource;
+        // taking it before the guard ran handed the closure a freed value.
+        self.guard.abort(reason)
     }
 }
 
@@ -139,16 +123,5 @@ impl<T, F: FnOnce()> DerefMut for Protected<T, F> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.get_mut()
-    }
-}
-
-impl<T, F: FnOnce()> Drop for Protected<T, F> {
-    #[inline]
-    fn drop(&mut self) {
-        // Rollback triggers first while resource memory remains allocated.
-        if let Some(guard) = self.guard.take() {
-            drop(guard);
-        }
-        self.resource.take();
     }
 }
