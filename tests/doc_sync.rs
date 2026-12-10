@@ -1996,6 +1996,47 @@ fn test_declared_api_breaks_are_in_the_changelog() {
     }
 }
 
+/// The API gate must declare the diff it MEASURES.
+///
+/// Gate 6 diffs the working tree against the last release TAG, so the
+/// declaration it compares against is the CHANGELOG section NEWER than that
+/// tag -- the section under development. The gate used to read the section
+/// NAMED BY THE MANIFEST, and since the manifest still carries the RELEASED
+/// version, it compared the 0.9.0 -> 0.10.0 declaration against the 0.10.0
+/// -> working tree diff: every PENDING break read as undeclared and every
+/// PUBLISHED break as stale, and the gate was RED on a tree that broke
+/// nothing since the last release.
+///
+/// Both flavors must carry the rule: they are twins, and a rule in one and
+/// not the other is drift nobody sees until the OTHER OS runs it.
+#[test]
+fn test_the_api_gate_declares_against_the_section_under_development() {
+    for path in ["scripts/check_api_diff.ps1", "scripts/check_api_diff.sh"] {
+        let src = read_doc(path);
+        assert!(
+            src.contains("section under development"),
+            "TRIPWIRE FIRED: {path} does not name the section under development as \
+             the declaration channel -- the gate must declare the diff it \
+             MEASURES (baseline tag -> working tree), not the section the \
+             manifest names"
+        );
+        assert!(
+            src.contains("newer than"),
+            "TRIPWIRE FIRED: {path} does not scope the declaration to the \
+             sections NEWER than the baseline tag -- the released section \
+             describes an OLDER diff, and every one of its names reads as \
+             stale"
+        );
+        assert!(
+            src.contains("IN THE SOURCE"),
+            "TRIPWIRE FIRED: {path} does not exempt a declared name that is \
+             still in the source -- cargo-semver-checks has NO lint for a \
+             changed return type, and a RENAME is declared on BOTH sides, so \
+             flagging those made the gate red on a CORRECT declaration"
+        );
+    }
+}
+
 /// The 0.8 rename is a ONE-WAY door: the removed names must not crawl
 /// back into the living docs. A guide that teaches `probe_erased_auto`
 /// again teaches the exact trap the release removed -- a probe guard that

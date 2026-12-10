@@ -282,6 +282,19 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE API GATE DECLARED THE WRONG DIFF.** Gate 6 diffs the working tree
+  against the last release TAG, but it read the api-breaks declaration from
+  the section NAMED BY THE MANIFEST -- and the manifest still carries the
+  RELEASED version. So it compared the 0.9.0 -> 0.10.0 declaration against
+  the 0.10.0 -> working tree diff: every PENDING break read as undeclared,
+  every PUBLISHED break read as stale, and the gate was RED on a tree that
+  broke nothing since the last release. The gate now reads the declaration
+  of the diff it MEASURES -- the CHANGELOG section NEWER than the baseline
+  tag, i.e. the section under development -- in BOTH flavors, and the stale
+  rule no longer fires on a name the verifier CANNOT report
+  (`cargo-semver-checks` has no lint for a changed return type, and a RENAME
+  is declared on BOTH sides): a declared name that is still IN THE SOURCE
+  is a live declaration. A tripwire pins the rule in both scripts.
 - **THE STREAMING CHECKPOINT SEALED ONLY THE LAST CHUNK.** The §4.6c
   recipe sealed a body chunk by chunk with the ONE-SHOT `crc32_ieee`,
   which RESETS the checksum on every call: a checkpoint over one chunk
@@ -940,7 +953,7 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **924 passed / 0 failed / 7 ignored** (85 unit + 795
+The suite is now **925 passed / 0 failed / 7 ignored** (85 unit + 796
 integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09

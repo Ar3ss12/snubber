@@ -19,12 +19,37 @@ $RepoRoot = Resolve-Path "$ScriptDir\.."
 $CiFlag = if ($env:CI) { $env:CI.ToLowerInvariant() } else { "" }
 $InCi = ($CiFlag -eq "true" -or $CiFlag -eq "1")
 
-# Names declared by the `<!-- api-breaks ... -->` block inside the
-# `## <version>` section of CHANGELOG.md: one token per line, `#` comments and
-# blank lines skipped. This is the published declaration (CI checks out the
-# repository and sees it); api-breaks\<version>.txt is a local audit copy.
-# Parity with check_api_diff.sh `declared_breaks_block`.
-function Get-DeclaredBreaks([string]$Version) {
+# The api-breaks declaration describes the diff between the BASELINE (the
+# release tag) and the working tree. That diff belongs to the CHANGELOG
+# section NEWER than the baseline: the section under development
+# ("## Unreleased", or a version section newer than the tag).
+#
+# Reading the section NAMED BY THE MANIFEST was wrong. The manifest still
+# says 0.10.0, so the gate read the RELEASED 0.10.0 block -- a declaration of
+# the 0.9.0 -> 0.10.0 diff -- and compared it against the 0.10.0 -> working
+# tree diff. Two different diffs: every PENDING break read as undeclared and
+# every PUBLISHED break read as stale, and the gate was red on a tree that
+# broke nothing since the last release.
+# Parity with check_api_diff.sh `declared_breaks_since`.
+function Get-SectionVersion([string]$Header) {
+    $Token = ($Header -split '\s+')[0]
+    return $Token
+}
+
+# `Unreleased` is newer than every tag; a version section counts only when
+# it is STRICTLY newer than the baseline (the baseline's own section
+# describes the diff that is already IN the baseline).
+function Test-VersionNewerThan([string]$Version, [string]$Baseline) {
+    if ($Version -eq "Unreleased") { return $true }
+    if ($Baseline -eq "Unreleased") { return $false }
+    try {
+        return ([version]$Version -gt [version]$Baseline)
+    } catch {
+        return $false
+    }
+}
+
+function Get-DeclaredBreaks([string]$BaselineVersion) {
     $Changelog = Join-Path $RepoRoot "CHANGELOG.md"
     if (Test-Path $Changelog) {
         $Inside = $false
@@ -34,26 +59,37 @@ function Get-DeclaredBreaks([string]$Version) {
         # the marker inline, and an unanchored match would read the rest of
         # the section as tokens looking for a terminator.
         foreach ($Line in (Get-Content $Changelog)) {
-            if (-not $Inside) {
-                if ($Line.StartsWith("## $Version")) { $Inside = $true }
+            if ($Line -match '^##\s+(.+)$') {
+                $Inside = Test-VersionNewerThan (Get-SectionVersion $Matches[1]) $BaselineVersion
+                $Block = $false
                 continue
             }
-            if ($Line -match '^## ') { break }
+            if (-not $Inside) { continue }
             if (-not $Block) {
                 if ($Line -match '^\s*<!--\s*api-breaks') { $Block = $true }
                 continue
             }
-            if ($Line -match '^\s*-->') { break }
+            if ($Line -match '^\s*-->') { $Block = $false; continue }
             $Token = $Line.Trim()
             if ($Token -and -not $Token.StartsWith('#')) { $Tokens += $Token }
         }
         if ($Tokens.Count -gt 0) { return $Tokens }
     }
-    $BreaksFile = Join-Path $RepoRoot "api-breaks\$Version.txt"
-    if (Test-Path $BreaksFile) {
-        return @(Get-Content $BreaksFile |
-            Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' } |
-            ForEach-Object { $_.Trim() })
+    # The local audit copy: the manifest of the version under development --
+    # the SMALLEST version newer than the baseline (the owner prepares it
+    # ahead of the release, so its version is not in Cargo.toml yet).
+    $BreaksDir = Join-Path $RepoRoot "api-breaks"
+    if (Test-Path $BreaksDir) {
+        $Candidates = @(Get-ChildItem $BreaksDir -Filter "*.txt" | ForEach-Object {
+            $V = $_.BaseName
+            if ($V -match '^\d+\.\d+' -and (Test-VersionNewerThan $V $BaselineVersion)) { $V }
+        } | Sort-Object { [version]$_ })
+        if ($Candidates.Count -gt 0) {
+            $BreaksFile = Join-Path $BreaksDir "$($Candidates[0]).txt"
+            return @(Get-Content $BreaksFile |
+                Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' } |
+                ForEach-Object { $_.Trim() })
+        }
     }
     return @()
 }
@@ -130,6 +166,11 @@ if ($BaselineCommit -and $BaselineCommit -eq $HeadCommit) {
     }
 }
 
+# The declaration channel is the CHANGELOG section NEWER than the baseline
+# tag: the diff this gate measures is baseline -> working tree.
+$BaselineVersion = $Baseline -replace '^v', ''
+$DeclChannel = "the CHANGELOG.md section under development (newer than $BaselineVersion)"
+
 $Crate = (Select-String -Path "$RepoRoot\Cargo.toml" -Pattern '^name\s*=\s*"(.+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 # `--release-type auto` classifies a 0.x -> 0.y bump as MAJOR and then
@@ -174,7 +215,19 @@ try {
         # published channel (CI can see it), api-breaks\<version>.txt a local
         # audit copy; an undeclared break is red, a stale entry is red, and
         # tests/doc_sync.rs ties each name to the CHANGELOG PROSE.
-        $BreaksFile = Join-Path $RepoRoot "api-breaks\$CurrentVersion.txt"
+        # The local audit copy: the manifest of the version under development
+        # -- the SMALLEST version newer than the baseline (the owner prepares
+        # it ahead of the release, so its version is not in Cargo.toml yet).
+        $LocalVersion = $CurrentVersion
+        $BreaksDir = Join-Path $RepoRoot "api-breaks"
+        if (Test-Path $BreaksDir) {
+            $Candidates = @(Get-ChildItem $BreaksDir -Filter "*.txt" | ForEach-Object {
+                $V = $_.BaseName
+                if ($V -match '^\d+\.\d+' -and (Test-VersionNewerThan $V $BaselineVersion)) { $V }
+            } | Sort-Object { [version]$_ })
+            if ($Candidates.Count -gt 0) { $LocalVersion = $Candidates[0] }
+        }
+        $BreaksFile = Join-Path $RepoRoot "api-breaks\$LocalVersion.txt"
         # Every "Failed in:" entry counts, not only those whose item kind is a
         # bare lowercase word: a removed inherent method is printed as
         # `HandleWatch::leaks, previously in file ...` with no kind prefix, and
@@ -200,12 +253,12 @@ try {
             Write-Host " verdict: cargo-semver-checks reported a semver violation (exit $SemverExit) and no affected item could be parsed"
             exit 1
         }
-        $Declared = @(Get-DeclaredBreaks $CurrentVersion)
+        $Declared = @(Get-DeclaredBreaks $BaselineVersion)
         if ($Declared.Count -eq 0) {
             Write-Host " verdict: breaking change vs $Baseline with no declared breaks -- add the names below to the"
-            Write-Host "         ``<!-- api-breaks ... -->`` block in the CHANGELOG.md $CurrentVersion section"
+            Write-Host "         ``<!-- api-breaks ... -->`` block in $DeclChannel"
             if (Test-Path $BreaksFile) {
-                Write-Host "         (api-breaks\$CurrentVersion.txt exists but declares nothing)"
+                Write-Host "         (api-breaks\$LocalVersion.txt exists but declares nothing)"
             }
             $Reported | ForEach-Object { Write-Host "   undeclared: $_" }
             exit 1
@@ -215,20 +268,38 @@ try {
             $hit = $false
             foreach ($token in $Declared) { if ($item.Contains($token)) { $hit = $true } }
             if (-not $hit) {
-                Write-Host " FAIL (undeclared API break: $item -- add it to the <!-- api-breaks --> block in CHANGELOG.md $CurrentVersion)"
+                Write-Host " FAIL (undeclared API break: $item -- add it to the <!-- api-breaks --> block in $DeclChannel)"
                 $Undeclared = $true
             }
+        }
+        # A declared name is STALE only when the diff does not break it AND
+        # the crate no longer HAS it. cargo-semver-checks has NO lint for a
+        # changed return type and none for a changed public field type (the
+        # class api_surface owns), and a RENAME is declared on BOTH sides --
+        # the new name is not a removal. Flagging those made the gate red on a
+        # CORRECT declaration, so a name that is still IN THE SOURCE counts as
+        # live. A name that is neither reported nor in the source is the stale
+        # one: the item is gone and nothing broke.
+        $SrcText = ""
+        $SrcDir = Join-Path $RepoRoot "src"
+        if (Test-Path $SrcDir) {
+            $SrcText = ((Get-ChildItem $SrcDir -Recurse -Filter "*.rs" |
+                ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n")
         }
         foreach ($token in $Declared) {
             $hit = $false
             foreach ($item in $Reported) { if ($item.Contains($token)) { $hit = $true } }
             if (-not $hit) {
-                Write-Host " FAIL (the api-breaks declaration names '$token' but the diff no longer breaks it -- prune it from CHANGELOG.md $CurrentVersion)"
+                $Last = ($token -split '::')[-1]
+                if ($Last -and $SrcText.Contains($Last)) { $hit = $true }
+            }
+            if (-not $hit) {
+                Write-Host " FAIL (the api-breaks declaration names '$token' but the diff no longer breaks it -- prune it from $DeclChannel)"
                 $Undeclared = $true
             }
         }
         if ($Undeclared) { exit 1 }
-        Write-Host " verdict: $($Reported.Count) affected item(s) vs $Baseline, all declared in the CHANGELOG.md $CurrentVersion api-breaks block"
+        Write-Host " verdict: $($Reported.Count) affected item(s) vs $Baseline, all declared in $DeclChannel"
         exit 0
     }
     Write-Host " FAIL (verifier could not run: cargo-semver-checks exit $SemverExit -- tool/toolchain error, not an API verdict)" -ForegroundColor Red

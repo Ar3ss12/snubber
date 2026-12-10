@@ -24,29 +24,85 @@ in_ci() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Names declared by the `<!-- api-breaks ... -->` block inside the
-# `## <version>` section of CHANGELOG.md: one token per line, `#` comments and
-# blank lines skipped. This is the published declaration (CI checks out the
-# repository and sees it); api-breaks/<version>.txt is a local audit copy.
+# Strictly greater, numerically (the versions are dotted numbers).
+version_gt() {
+    [ "$1" != "$2" ] || return 1
+    [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+}
+
+# The api-breaks declaration describes the diff between the BASELINE (the
+# release tag) and the working tree. That diff belongs to the CHANGELOG
+# section NEWER than the baseline: the section under development
+# ("## Unreleased", or a version section newer than the tag).
+#
+# Reading the section NAMED BY THE MANIFEST was wrong. The manifest still
+# says 0.10.0, so the gate read the RELEASED 0.10.0 block — a declaration of
+# the 0.9.0 -> 0.10.0 diff — and compared it against the 0.10.0 -> working
+# tree diff. Two different diffs: every PENDING break read as undeclared and
+# every PUBLISHED break read as stale, and the gate was red on a tree that
+# broke nothing since the last release.
 # Parity with check_api_diff.ps1 `Get-DeclaredBreaks`.
-declared_breaks_block() {
-    local version="$1" changelog="${REPO_ROOT}/CHANGELOG.md"
+declared_breaks_since() {
+    local baseline_version="$1" changelog="${REPO_ROOT}/CHANGELOG.md"
     [ -f "${changelog}" ] || return 0
-    # The opener is anchored to the start of the line: prose may mention the
+    # The opener is anchored at the start of the line: prose may mention the
     # marker inline, and an unanchored match would read the rest of the
     # section as tokens looking for a terminator.
-    awk -v want="## ${version}" '
-        !inside && index($0, want) == 1 { inside = 1; next }
-        inside && /^## / { exit }
-        inside && /^[[:space:]]*<!--[[:space:]]*api-breaks/ { block = 1; next }
-        block && /^[[:space:]]*-->/ { exit }
-        block {
+    awk -v base="${baseline_version}" '
+        function ver_gt(a, b,   x, y, i, xi, yi) {
+            if (a == b) return 0
+            split(a, x, "[.]"); split(b, y, "[.]")
+            for (i = 1; i <= 3; i++) {
+                xi = (x[i] == "" ? 0 : x[i] + 0)
+                yi = (y[i] == "" ? 0 : y[i] + 0)
+                if (xi > yi) return 1
+                if (xi < yi) return 0
+            }
+            return 0
+        }
+        /^## / {
+            inside = 0; block = 0
+            token = substr($0, 4)
+            sub(/[ \t].*$/, "", token)
+            if (token == "Unreleased" || ver_gt(token, base)) inside = 1
+            next
+        }
+        !inside { next }
+        !block {
+            if ($0 ~ /^[[:space:]]*<!--[[:space:]]*api-breaks/) { block = 1 }
+            next
+        }
+        /^[[:space:]]*-->/ { block = 0; next }
+        {
             sub(/\r$/, "")
             sub(/[[:space:]]+$/, "")
             if ($0 ~ /^[[:space:]]*(#|$)/) next
             print
         }
     ' "${changelog}"
+}
+
+# The local audit copy: the manifest of the version under development — the
+# SMALLEST version newer than the baseline (the owner prepares it ahead of
+# the release, so its version is not in Cargo.toml yet).
+local_manifest_version() {
+    local baseline_version="$1" dir="${REPO_ROOT}/api-breaks"
+    [ -d "${dir}" ] || return 0
+    local best="" f v
+    for f in "${dir}"/*.txt; do
+        [ -f "${f}" ] || continue
+        v="$(basename "${f}" .txt)"
+        case "${v}" in
+            [0-9]*.[0-9]*) ;;
+            *) continue ;;
+        esac
+        if version_gt "${v}" "${baseline_version}"; then
+            if [ -z "${best}" ] || version_gt "${best}" "${v}"; then
+                best="${v}"
+            fi
+        fi
+    done
+    printf '%s' "${best}"
 }
 
 BASELINE="${1:-}"
@@ -103,6 +159,10 @@ CRATE="$(sed -n 's/^name *= *\"\([^\"]*\)\".*/\1/p' "${REPO_ROOT}/Cargo.toml" | 
 # name it explicitly; 1.0+ keeps the version-derived classification.
 CURRENT_VERSION="$(sed -n 's/^version *= *\"\([^\"]*\)\".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -1)"
 RELEASE_TYPE="auto"
+# The declaration channel is the CHANGELOG section NEWER than the baseline
+# tag: the diff this gate measures is baseline -> working tree.
+BASELINE_VERSION="${BASELINE#v}"
+DECL_CHANNEL="the CHANGELOG.md section under development (newer than ${BASELINE_VERSION})"
 case "${CURRENT_VERSION}" in
     0.*) RELEASE_TYPE="minor" ;;
 esac
@@ -119,7 +179,10 @@ LOCK_BEFORE="$(git -C "${REPO_ROOT}" hash-object Cargo.lock 2>/dev/null || true)
 # failure) from 101 (tool error). The `--- failure <lint>` report heading is
 # printed by both generations, so it decides the legacy mixed case.
 SEMVER_LOG="$(mktemp)"
-trap 'rm -f "${SEMVER_LOG}"' EXIT
+# The crate's sources, for the STALE rule below (a declared name that is
+# still in the source is a live declaration).
+SRC_TMP="$(mktemp)"
+trap 'rm -f "${SEMVER_LOG}" "${SRC_TMP}"' EXIT
 set +e
 cargo semver-checks check-release --baseline-rev "${BASELINE}" --package "${CRATE}" --release-type "${RELEASE_TYPE}" 2>&1 | tee "${SEMVER_LOG}"
 SEMVER_RC=${PIPESTATUS[0]}
@@ -152,8 +215,10 @@ if [ "${SEMVER_RC}" -eq 100 ] || grep -q '^--- failure ' "${SEMVER_LOG}"; then
     # the local audit copy (gitignored). The block wins whenever both exist —
     # a local file must never declare a break the published changelog does
     # not, and doc_sync fails when the two disagree.
-    BREAKS_FILE="${REPO_ROOT}/api-breaks/${CURRENT_VERSION}.txt"
-    DECLARED="$(declared_breaks_block "${CURRENT_VERSION}")"
+    LOCAL_VERSION="$(local_manifest_version "${BASELINE_VERSION}")"
+    [ -n "${LOCAL_VERSION}" ] || LOCAL_VERSION="${CURRENT_VERSION}"
+    BREAKS_FILE="${REPO_ROOT}/api-breaks/${LOCAL_VERSION}.txt"
+    DECLARED="$(declared_breaks_since "${BASELINE_VERSION}")"
     if [ -z "${DECLARED}" ] && [ -f "${BREAKS_FILE}" ]; then
         DECLARED="$(grep -vE '^[[:space:]]*(#|$)' "${BREAKS_FILE}" | sed 's/[[:space:]]*$//')"
     fi
@@ -179,9 +244,9 @@ if [ "${SEMVER_RC}" -eq 100 ] || grep -q '^--- failure ' "${SEMVER_LOG}"; then
     fi
     if [ -z "${DECLARED}" ]; then
         echo " verdict: breaking change vs ${BASELINE} with no declared breaks — add the names below to the"
-        echo "         \`<!-- api-breaks ... -->\` block in the CHANGELOG.md ${CURRENT_VERSION} section"
+        echo "         \`<!-- api-breaks ... -->\` block in ${DECL_CHANNEL}"
         if [ -f "${BREAKS_FILE}" ]; then
-            echo "         (api-breaks/${CURRENT_VERSION}.txt exists but declares nothing)"
+            echo "         (api-breaks/${LOCAL_VERSION}.txt exists but declares nothing)"
         fi
         printf '%s
 ' "${REPORTED}" | sed 's/^/   undeclared: /'
@@ -196,25 +261,41 @@ if [ "${SEMVER_RC}" -eq 100 ] || grep -q '^--- failure ' "${SEMVER_LOG}"; then
             case "${item}" in *"${token}"*) hit=1 ;; esac
         done <<< "${DECLARED}"
         if [ "${hit}" -eq 0 ]; then
-            echo " FAIL (undeclared API break: ${item} — add it to the <!-- api-breaks --> block in CHANGELOG.md ${CURRENT_VERSION})"
+            echo " FAIL (undeclared API break: ${item} — add it to the <!-- api-breaks --> block in ${DECL_CHANNEL})"
             UNDECLARED=1
         fi
     done <<< "${REPORTED}"
+    # A declared name is STALE only when the diff does not break it AND the
+    # crate no longer HAS it. cargo-semver-checks has NO lint for a changed
+    # return type and none for a changed public field type (the class
+    # api_surface owns), and a RENAME is declared on BOTH sides — the new
+    # name is not a removal. Flagging those made the gate red on a CORRECT
+    # declaration, so a name that is still IN THE SOURCE counts as live. A
+    # name that is neither reported nor in the source is the stale one: the
+    # item is gone and nothing broke.
+    find "${REPO_ROOT}/src" -name '*.rs' -type f -exec cat {} + > "${SRC_TMP}" 2>/dev/null || true
     while IFS= read -r token; do
+        hit=0
         case "${REPORTED}" in
-            *"${token}"*) ;;
-            *)
-                echo " FAIL (the api-breaks declaration names '${token}' but the diff no longer breaks it — prune it from CHANGELOG.md ${CURRENT_VERSION})"
-                UNDECLARED=1
-                ;;
+            *"${token}"*) hit=1 ;;
         esac
+        if [ "${hit}" -eq 0 ]; then
+            last="${token##*::}"
+            if [ -n "${last}" ] && grep -qF -- "${last}" "${SRC_TMP}"; then
+                hit=1
+            fi
+        fi
+        if [ "${hit}" -eq 0 ]; then
+            echo " FAIL (the api-breaks declaration names '${token}' but the diff no longer breaks it — prune it from ${DECL_CHANNEL})"
+            UNDECLARED=1
+        fi
     done <<< "${DECLARED}"
     if [ -n "${UNDECLARED}" ]; then
         exit 1
     fi
     count="$(printf '%s
 ' "${REPORTED}" | grep -c .)"
-    echo " verdict: ${count} affected item(s) vs ${BASELINE}, all declared in the CHANGELOG.md ${CURRENT_VERSION} api-breaks block"
+    echo " verdict: ${count} affected item(s) vs ${BASELINE}, all declared in ${DECL_CHANNEL}"
     exit 0
 fi
 echo " FAIL (verifier could not run: cargo-semver-checks exit ${SEMVER_RC} — tool/toolchain error, not an API verdict)"
