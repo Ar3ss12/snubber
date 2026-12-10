@@ -6,7 +6,7 @@
 
 ## 1. Core Invariants
 
-The state machine of `snubber` guarantees that the following forty-five invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–45 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket, the queued ticket's place, the breaker's own switch):
+The state machine of `snubber` guarantees that the following forty-six invariants hold unconditionally under Safe Rust (Invariants 1–4 are the core machine; 5–46 extend the guarantee to clocks, locks, telemetry, impedance, reclaim, parsing, API evolution, async liveness, the erased slot law, the node name, the admission book, the settle, the park handshake, the queue order, the token payload, ONE owner per failure, the resource hand-off, the slot that outlives the death and the interruption the reaper must know about, the capacity of the reaper mailbox, the declared exit class of the perimeter ticket, the queued ticket's place, the breaker's own switch, the tape's ring):
 
 ### Invariant 1: Conservation of Admissions
 At any point in time, the sum of all terminal and active states equals the total number of attempted admissions:
@@ -1393,6 +1393,10 @@ cargo test --test extensibility
 cargo test --test memory_pressure
 cargo test --test diagnostics the_flight_tape_survives
 
+# Verify the tape's ring: one live region, whatever the cursor says
+cargo test --lib tape
+cargo test --test diagnostics tape
+
 # Verify supervisor euthanasia decisions and the real soft-drain loop
 cargo test --test supervisor_memory
 cargo test --test supervisor_memory_loop
@@ -1650,6 +1654,30 @@ armed, the same scenario without it, the switch is not a no-op, the
 rollback still runs, the legacy node, the windowed batch and the failed
 probe).
 
+### Invariant 46: the tape's ring is ONE region, whatever the cursor says
+
+`FlightTape<N>` is a fixed ring of `N` cells with a write cursor and a
+live length. While the tape is not full the live cells are `0..len` and
+the cursor is `len`; once it is full the cursor IS the oldest live cell
+and the cells wrap. Two views read that ring — `iter()`/`at()`/
+`oldest()` from the oldest, `newest()`/`last_with_code()` from the
+newest — and both must see the SAME cells.
+
+- The invariant that makes them agree is `len < N => next == len`. A
+  tape that breaks it names cells it does not own: `iter()` reports
+  `0..len` while `newest()` reads a cell OUTSIDE that region — a dead
+  cell, or a neighbour's event, presented as the newest one.
+- The boundary restores it. `FlightTape::from_raw` clamps `len` to
+  `N` and, while the tape is not full, sets the cursor to `len`; a
+  frame whose cursor byte disagrees with its length byte therefore
+  cannot produce a tape that disagrees with itself.
+- `Snapshot::decode` reads both bytes from the frame, so a crafted
+  frame is exactly that input — and the cursor is otherwise WRAPPED, so
+  no frame indexes outside the ring: the decode is total. `N == 0`
+  records nothing and divides by nothing.
+
+Verification: `src/tape.rs::tests::a_hostile_next_cannot_disagree_with_the_live_region` (a crooked cursor must not make the two views disagree), `tests/diagnostics.rs::a_hostile_tape_cursor_stays_inside_the_ring` (a CRC-valid frame with an out-of-range length and cursor: the length is clamped, the cursor wrapped, the ring still records) and `tests/diagnostics.rs::the_flight_tape_survives_the_frame_round_trip` (an honest frame restores the tape byte-for-byte).
+
 ### Test synchronization convention: handshake, not sleep margins
 
 A test that needs another thread to free a resource must synchronize on an
@@ -1678,7 +1706,7 @@ gate instead of hanging the runner.
 
 ## 3. Reporting a Discrepancy
 
-If you identify a scenario where any of the forty-five invariants above fails using purely Safe Rust:
+If you identify a scenario where any of the forty-six invariants above fails using purely Safe Rust:
 
 1. **Minimal Reproduction:** Construct an isolated integration test demonstrating the violation (failing an explicit `assert!`).
 2. **Deterministic Trigger:** The test must run and fail within 30 seconds without requiring external infrastructure.

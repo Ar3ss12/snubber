@@ -1016,7 +1016,8 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   the tape never owned. The ring invariant is restored at the boundary -- a
   tape that is not full holds its cells at `0..len`, so `next` MUST be
   `len` -- and a decoded frame now names only live cells. Pinned by a
-  test that feeds `from_raw` a crooked cursor.
+  test that feeds `from_raw` a crooked cursor. The law is published as
+  invariant 46 (`docs/INVARIANTS.md`).
 
 <!-- api-breaks
 SafeLockExt
