@@ -920,6 +920,27 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     pretending and the method returns an `Option<T>` -- see the
     breaking change below.
 
+- **THE COUNT GATE COUNTED A CAPTURED RUN, AND A CAPTURED RUN REPEATS
+  ITSELF.** `scripts/check_test_count.{sh,ps1}` parsed the `test result:`
+  lines of a captured `cargo test` run -- but a captured run can print a
+  suite's tests more than once: `tests/rotation.rs` printed its 13 tests
+  THREE times in one run, so the parsed sum read 965 tests where the suite
+  has 939. The gate now counts the REGISTERED tests through
+  `cargo test -- --list` (the ignored lanes through the same list with
+  `--ignored`), so the number is enumerated once instead of summed out of a
+  log. The floor moved 700 -> 900: the crate carries 939 registered tests
+  (86 unit + 802 integration in 104 files + 51 doc-tests), 932 of them green
+  and 7 ignored, so a `cfg` slip that drops more than 32 tests fails here.
+
+- **AND THE PUBLISHED NUMBER COUNTED THE DOC-TESTS TWICE.** The documented
+  figure was the `--list` total PLUS the doc-test total -- but
+  `cargo test -- --list` already lists the doc-tests, under their own
+  `Doc-tests` header. The suite has 939 registered tests, 932 green and 7
+  ignored; the count below now says so. The 0.10.0 section keeps the figure
+  it published (849), which carries the same double-count (801 real + 48
+  doc-tests): it is the record of that release, and the method that produced
+  it is fixed here.
+
 ### Breaking changes
 
 - `AsyncResource::into_inner` returns `Option<T>` instead of `T`.
@@ -1065,7 +1086,7 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **983 passed / 0 failed / 7 ignored** (86 unit + 853
+The suite is now **932 passed / 0 failed / 7 ignored** (86 unit + 802
 integration in 104 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

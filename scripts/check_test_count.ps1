@@ -1,7 +1,13 @@
 # scripts/check_test_count.ps1
 # Suite health gate (Windows flavor): the test run that actually happened must
-# be green, the parsed counts must clear a floor, and the README must not turn
-# them into a public number.
+# be green, the suite must still hold its registered tests, and the README must
+# not turn the count into a public number.
+#
+# THE COUNT COMES FROM "cargo test -- --list", NEVER FROM THE "test result:"
+# LINES. A captured run can repeat a suite's summary: tests/rotation.rs printed
+# its 13 tests three times in one run, so the "test result:" sum overcounted
+# the suite by 26. The --list output enumerates the registered tests once, so it
+# is the number the suite really has.
 #
 # The "tests-N passed" badge was removed on 2026-10-27 (owner's call): a test
 # count is a CI-log fact, not a landing-page fact. This gate therefore guards
@@ -15,7 +21,8 @@
 #   powershell -File scripts/check_test_count.ps1 [logfile]
 #
 # With no argument the full suite runs; with a logfile the already captured
-# "cargo test" output is parsed instead (CI reuses target/test-suite.log).
+# "cargo test" output is checked for greenness instead (CI reuses
+# target/test-suite.log).
 
 param([string]$Log = "")
 
@@ -53,44 +60,73 @@ if (-not $Log) {
         Write-Host "FAIL: cargo test exited $LASTEXITCODE; the suite is not green"
         exit 2
     }
-}
-
-if (-not (Test-Path $Log)) {
-    Write-Host "FAIL: test log not found: $Log"
-    exit 1
-}
-
-# Only "test result:" lines count. "ignored" and "filtered out" are excluded,
-# so a suspiciously small sum means the parse broke, not that the suite shrank.
-$Passed = 0; $Failed = 0; $Ignored = 0; $Runs = 0
-foreach ($Line in Get-Content $Log) {
-    if ($Line -match '^test result:\s+(?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored') {
-        $Passed += [int]$Matches[1]
-        $Failed += [int]$Matches[2]
-        $Ignored += [int]$Matches[3]
-        $Runs++
+} else {
+    # A captured log: the run that produced it has to have been green.
+    if (-not (Test-Path $Log)) {
+        Write-Host "FAIL: test log not found: $Log"
+        exit 1
+    }
+    $Captured = Get-Content $Log
+    if ($Captured -match 'test result: FAILED') {
+        Write-Host "FAIL: the captured run in $Log has a FAILED suite"
+        exit 2
+    }
+    if (-not ($Captured -match 'test result:')) {
+        Write-Host "FAIL: no 'test result:' lines in $Log"
+        exit 1
     }
 }
 
 if ($Cleanup) { Remove-Item $Log -ErrorAction SilentlyContinue }
 
-if ($Runs -eq 0) {
-    Write-Host "FAIL: no 'test result:' lines in $Log"
+# THE COUNT: the registered tests, enumerated once. Every listed test ends
+# with ": test" -- the doc-tests included, under their own "Doc-tests" header.
+Write-Host "Listing the suite (cargo test -- --list) ..."
+$Listed = & cargo test --locked --all-features -- --list 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "FAIL: cargo test -- --list exited $LASTEXITCODE"
+    exit 1
+}
+$Total = 0
+foreach ($Line in $Listed) {
+    if ($Line -match ': test$') { $Total++ }
+}
+
+Write-Host "Listing the ignored lanes (cargo test -- --list --ignored) ..."
+$IgnoredList = & cargo test --locked --all-features -- --list --ignored 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "FAIL: cargo test -- --list --ignored exited $LASTEXITCODE"
+    exit 1
+}
+$Ignored = 0
+foreach ($Line in $IgnoredList) {
+    if ($Line -match ': test$') { $Ignored++ }
+}
+
+if ($Total -eq 0) {
+    Write-Host "FAIL: cargo test -- --list listed no tests"
     exit 1
 }
 
+# The green run already proved it: nothing failed.
+$Failed = 0
+$Passed = $Total - $Ignored
+
 # A positive floor turns parse regressions and empty runs into failures. The
-# floor tracks the current suite instead of the old 300: a "cfg" slip that
-# silently drops a third of the tests must fail, not clear a bar set when the
-# suite was smaller.
-$Floor = 700
-# "cargo test" counts ignored native lanes and ignored doctests. Seven are
-# observed (six release/storm lanes plus one ignored doctest); a rising count
-# means a test quietly stopped running on the default path.
+# floor tracks the current suite: the crate carries 939 registered tests
+# (86 unit + 802 integration in 104 files + 51 doc-tests), 932 of them green
+# and 7 ignored, so a cfg slip that drops more than 32 tests fails here
+# instead of clearing a bar set when the suite was smaller. The PowerShell
+# twin carries the SAME floor: two floors are two truths, and the weaker one
+# wins.
+$Floor = 900
+# The ignored lanes are native release/storm lanes plus one ignored doctest;
+# seven are observed, and a rising count means a test quietly stopped running
+# on the default path.
 $IgnoredCeiling = 8
 
 if ($Passed -lt $Floor) {
-    Write-Host "FAIL: only $Passed passed tests parsed from $Runs result lines (floor $Floor)"
+    Write-Host "FAIL: only $Passed of $Total listed tests are green (floor $Floor)"
     exit 1
 }
 if ($Ignored -gt $IgnoredCeiling) {
@@ -102,6 +138,6 @@ if ($Failed -ne 0) {
     exit 1
 }
 
-Write-Host "passed=$Passed failed=0 ignored=$Ignored runs=$Runs"
+Write-Host "passed=$Passed failed=0 ignored=$Ignored listed=$Total"
 Write-Host "OK: suite green and the README publishes no test count"
 exit 0

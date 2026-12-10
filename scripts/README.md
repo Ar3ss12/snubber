@@ -63,7 +63,7 @@ once the version is on crates.io.
 | `check_compile_gates.{sh,ps1}` | The 7 architectural gates: no `unsafe`, no wrapping arithmetic, no allocation under the node mutex, no forbidden metaphors, the `no_std` layer builds, the public API honors semver, no `mem::forget` leak. |
 | `check_api_diff.{sh,ps1}` | `cargo-semver-checks` against the last release tag. SKIP when the tool is absent; on CI a SKIP is a FAIL. |
 | `check_release_tag.{sh,ps1}` | The version in `Cargo.toml` matches the latest tag and is documented in `CHANGELOG.md`. Tags are never created here. |
-| `check_test_count.{sh,ps1}` | The suite that ran is green and its parsed counts clear the floor; README publishes no test count. |
+| `check_test_count.{sh,ps1}` | The suite that ran is green and its counted tests (`cargo test -- --list`) clear the floor; README publishes no test count. |
 | `release_gate_verdict.{sh,ps1}` | Whether a compile-gate log allows the release to continue. A real `FAIL` stops it; only the local `cargo-semver-checks` SKIP is tolerated. |
 | `bench_gate.{sh,ps1}` | No key operation regressed by ~10x against a coarse ceiling. A missing `estimates.json` is a FAIL, not a SKIP. |
 | `check_python_bindings.py` | The Python harnesses read no name they never bind (AST scan). |
