@@ -286,18 +286,34 @@ const _: () = {
 /// codec all compute the same function.
 #[must_use]
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
+    crc32_ieee_update(0, data)
+}
+
+/// CRC32-IEEE, CONTINUING a running value.
+///
+/// The streaming twin of [`crc32_ieee`]: `crc32_ieee_update(0, data)`
+/// IS `crc32_ieee(data)`, and
+/// `crc32_ieee_update(crc32_ieee_update(0, a), b)` IS
+/// `crc32_ieee(a ++ b)` -- the running value is carried, not reset.
+///
+/// The one-shot function RESETS the checksum on every call. A file sealed
+/// chunk by chunk with it stores the LAST chunk's CRC, while the reader
+/// compares the CRC of the WHOLE body: every checkpoint over one chunk
+/// is then rejected as torn. A stream that spans chunks needs THIS one.
+#[must_use]
+pub(crate) fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c: u32 = !crc;
     for &b in data {
-        crc ^= b as u32;
+        c ^= b as u32;
         for _ in 0..8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
+            if c & 1 == 1 {
+                c = (c >> 1) ^ 0xEDB8_8320;
             } else {
-                crc >>= 1;
+                c >>= 1;
             }
         }
     }
-    !crc
+    !c
 }
 
 /// True when a body carries a frame MAGIC inside it.

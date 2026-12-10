@@ -250,7 +250,7 @@ Cost shapes; measured figures live in exactly one place.
 | child-death rescue | one 44 B frame over the pipe, classified at EOF |
 | health snapshot | 512 B, zero allocation, CRC32 |
 
-👉 Full 68-operation Criterion matrix, contended group and termination-storm
+👉 Full 82-operation Criterion matrix, contended group and termination-storm
 tables — hardware context and committed artifacts included:
 **[BENCHMARKS.md](BENCHMARKS.md)**; signatures and footprints without
 measurements: [API & cost quick reference](docs/USER_GUIDE.md#api--cost-quick-reference).

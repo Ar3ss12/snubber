@@ -282,6 +282,26 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE STREAMING CHECKPOINT SEALED ONLY THE LAST CHUNK.** The §4.6c
+  recipe sealed a body chunk by chunk with the ONE-SHOT `crc32_ieee`,
+  which RESETS the checksum on every call: a checkpoint over one chunk
+  stored the LAST chunk's CRC, while the restore side compares the CRC of
+  the WHOLE body -- so every checkpoint over 64 KiB was rejected as a
+  "torn checkpoint". The crate now carries the streaming twin
+  (`crc32_ieee_update(crc, data)`: the seed 0 is "no checksum yet", and
+  the update CARRIES the running value, so the chunked seal equals the
+  one-shot seal of the whole body), the recipe uses it, and the restore
+  side compares with the crate's own `crc32_ieee` instead of an undefined
+  `crc32`. A tripwire now reads the guide and fails if the recipe goes
+  back to the one-shot.
+- **THE ISR-BRIDGE SNIPPET DID NOT COMPILE.** `static bridge: IsrBridge`
+  is a lowercase static: under `-D warnings` that is
+  `non_upper_case_globals`, and this snippet is what a reader pastes
+  into a firmware crate. It is `static BRIDGE` now.
+- **THE README COUNTED A MATRIX THAT NO LONGER EXISTS.** The Performance
+  section still said "Full 68-operation Criterion matrix"; the matrix
+  holds 82 rows now.
+
 - **THE COMPARISON TABLE PUT A SYNC PRIMITIVE BESIDE AN ASYNC ONE.** The
   comparison against tokio and tower published a SYNCHRONOUS ticket
   admit (53.0 ns) in the row next to tokio's ASYNCHRONOUS semaphore
@@ -845,7 +865,7 @@ LeaseDelivery::permit
 
 ### Test count
 
-The suite is now **920 passed / 0 failed / 7 ignored** (85 unit + 792
+The suite is now **924 passed / 0 failed / 7 ignored** (85 unit + 795
 integration in 102 files + 50 doc-tests).
 
 ## 0.10.0 — 2026-12-09

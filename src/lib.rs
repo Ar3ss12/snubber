@@ -262,8 +262,8 @@ pub use diagnostics::{
 };
 
 pub use diagnostics::{
-    crc32_ieee, diagnostic_hash, scan_anomalies_for_snapshot, write_diagnostic_line, write_health,
-    write_triage,
+    crc32_ieee, crc32_ieee_update, diagnostic_hash, scan_anomalies_for_snapshot,
+    write_diagnostic_line, write_health, write_triage,
 };
 
 #[cfg(feature = "alloc")]

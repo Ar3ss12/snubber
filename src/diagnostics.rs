@@ -578,6 +578,34 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     crate::drain::crc32_ieee(data)
 }
 
+/// CRC32-IEEE (poly `0xEDB88320`), bitwise, no table, `core`-only,
+/// CONTINUING a running value.
+///
+/// The streaming twin of [`crc32_ieee`]: `crc32_ieee_update(0, data)`
+/// is `crc32_ieee(data)`, and
+/// `crc32_ieee_update(crc32_ieee_update(0, a), b)` is
+/// `crc32_ieee(a ++ b)`.
+///
+/// The one-shot function RESETS the checksum on every call, so a loop
+/// that seals a body chunk by chunk with it keeps only the LAST chunk's
+/// CRC -- and a reader that compares the CRC of the whole body rejects
+/// the file as torn. A stream that spans chunks needs THIS one.
+///
+/// # Examples
+///
+/// ```
+/// let body = b"the state that crosses the disk";
+/// let mut crc = 0u32;
+/// for chunk in body.chunks(7) {
+///     crc = snubber::crc32_ieee_update(crc, chunk);
+/// }
+/// assert_eq!(crc, snubber::crc32_ieee(body));
+/// ```
+#[must_use]
+pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    crate::drain::crc32_ieee_update(crc, data)
+}
+
 /// FNV-1a 32-bit over node name + snapshot counters: the one-line
 /// diagnosis hash for bug reports (`[DIAG 0x8FA3 ...]`). `core`-only.
 #[must_use]

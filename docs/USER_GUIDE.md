@@ -845,10 +845,10 @@ pushes a packed `IsrSignal` (`opcode:8 | reason:8 | value:16` in one
 ```rust
 use snubber::{IsrBridge, IsrSignal, OP_EMERGENCY_TRIP, OP_PULSE};
 
-static bridge: IsrBridge = IsrBridge::new();
-// ISR: bridge.try_push(IsrSignal::new(OP_EMERGENCY_TRIP, sensor_id, reading));
+static BRIDGE: IsrBridge = IsrBridge::new();
+// ISR: BRIDGE.try_push(IsrSignal::new(OP_EMERGENCY_TRIP, sensor_id, reading));
 // main loop:
-while let Some(signal) = bridge.try_pop() {
+while let Some(signal) = BRIDGE.try_pop() {
     match signal.opcode() {
         OP_EMERGENCY_TRIP => { guard.abort("hardware_isr_trip"); break; }
         OP_PULSE => pulse.kick(),
@@ -2936,7 +2936,7 @@ fn restore(digest: &StateDigest, path: &Path) -> std::io::Result<Vec<u8>> {
     let total = u64::from_le_bytes(d[24..32].try_into().unwrap());
     let want = u32::from_le_bytes(d[32..36].try_into().unwrap());
     let body = std::fs::read(path)?;
-    if body.len() as u64 != total || crc32(0, &body) != want {
+    if body.len() as u64 != total || snubber::crc32_ieee(&body) != want {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "torn checkpoint"));
     }
     Ok(body)
@@ -2967,7 +2967,7 @@ fn write_checkpoint(path: &Path, state: &[u8]) -> std::io::Result<u32> {
     let mut crc = 0u32;
     for chunk in state.chunks(CHUNK) {
         buf[..chunk.len()].copy_from_slice(chunk);
-        crc = snubber::crc32_ieee(&buf[..chunk.len()]);
+        crc = snubber::crc32_ieee_update(crc, &buf[..chunk.len()]);
         file.write_all(&buf[..chunk.len()])?;
     }
     file.sync_all()?;          // durability before the seal
@@ -2976,6 +2976,12 @@ fn write_checkpoint(path: &Path, state: &[u8]) -> std::io::Result<u32> {
     Ok(crc)
 }
 ```
+
+The seal is STREAMING: `crc32_ieee_update(crc, chunk)` carries the running
+value, while the one-shot `crc32_ieee` RESETS the checksum on every call --
+a chunked seal written with the one-shot keeps only the LAST chunk's CRC, and
+the restore side above (which compares the CRC of the whole body) then rejects
+every checkpoint over one chunk as torn.
 
 Peak heap delta is the 64 KiB stack buffer, independent of state size.
 Emit the ticket only after `rename` returns:

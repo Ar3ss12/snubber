@@ -1088,6 +1088,47 @@ fn test_the_bench_gate_flavors_agree_on_keys_and_floors() {
     }
 }
 
+/// The streaming checkpoint recipe must seal the WHOLE body.
+///
+/// `crc32_ieee` is ONE-SHOT: it resets the checksum on every call, so a
+/// recipe that sealed a body chunk by chunk with it stored the LAST
+/// chunk's CRC -- and the restore side, which compares the CRC of the
+/// whole body, then rejected every checkpoint over one chunk as "torn".
+/// The recipe must use the STREAMING twin (`crc32_ieee_update`), and the
+/// restore side must compare with the one-shot over the whole body.
+#[test]
+fn the_streaming_checkpoint_recipe_seals_the_whole_body() {
+    let guide = read_doc("docs/USER_GUIDE.md");
+
+    let write_at = guide
+        .find("fn write_checkpoint(")
+        .expect("the streaming checkpoint recipe is gone from the guide");
+    let write_window = &guide[write_at..(write_at + 2000).min(guide.len())];
+    assert!(
+        write_window.contains("crc32_ieee_update("),
+        "TRIPWIRE FIRED: the streaming recipe does not use the STREAMING crc \
+         (crc32_ieee_update) -- the one-shot crc32_ieee RESETS the checksum on \
+         every chunk, so a checkpoint over 64 KiB stores the last chunk's CRC \
+         and the restore side rejects it as torn"
+    );
+    assert!(
+        !write_window.contains("= snubber::crc32_ieee("),
+        "TRIPWIRE FIRED: the streaming recipe seals with the ONE-SHOT \
+         crc32_ieee -- it resets the checksum on every chunk, so only the last \
+         chunk's CRC is stored"
+    );
+
+    let restore_at = guide
+        .find("fn restore(digest: &StateDigest")
+        .expect("the checkpoint restore recipe is gone from the guide");
+    let restore_window = &guide[restore_at..(restore_at + 1200).min(guide.len())];
+    assert!(
+        restore_window.contains("snubber::crc32_ieee(&body)"),
+        "TRIPWIRE FIRED: the restore side does not compare the WHOLE body's CRC \
+         with the crate's own crc32_ieee"
+    );
+}
+
 /// Measured latencies have exactly one home in the public docs:
 /// BENCHMARKS.md. Every `~<number>` citation there must round or truncate
 /// from the committed bench evidence artifact — no doc carries an

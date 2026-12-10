@@ -5,11 +5,11 @@
 //! Admission stays ZERO-PANIC; these tests never touch the hot pipeline.
 
 use snubber::{
-    assert_no_anomalies, crc32_ieee, diagnostic_line, find_anomalies, find_anomalies_for_snapshot,
-    print_health, write_diagnostic_line, write_health, write_triage, AnomalyKind, AnomalyPolicy,
-    FaultKind, FaultPolicy, FaultRecord, NodeSet, Snapshot, SnapshotError, SnubberNode,
-    SnubberStats, TelemetrySink, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN, SNAPSHOT_MAGIC,
-    SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION, TOKEN_MAGIC,
+    assert_no_anomalies, crc32_ieee, crc32_ieee_update, diagnostic_line, find_anomalies,
+    find_anomalies_for_snapshot, print_health, write_diagnostic_line, write_health, write_triage,
+    AnomalyKind, AnomalyPolicy, FaultKind, FaultPolicy, FaultRecord, NodeSet, Snapshot,
+    SnapshotError, SnubberNode, SnubberStats, TelemetrySink, SNAPSHOT_CRC_RANGE, SNAPSHOT_LEN,
+    SNAPSHOT_MAGIC, SNAPSHOT_TAPE_CAP, SNAPSHOT_TAPE_OFFSET, SNAPSHOT_VERSION, TOKEN_MAGIC,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -298,6 +298,50 @@ fn registry_boards_explicit_handles() {
     assert!(hits.iter().any(|h| h.node.as_str() == "faulty"));
     board.clear();
     assert!(board.is_empty());
+}
+
+/// The STREAMING CRC carries the running value; the one-shot resets it.
+///
+/// A body sealed chunk by chunk with the one-shot function keeps only the
+/// LAST chunk's CRC, while a reader compares the CRC of the WHOLE body:
+/// every checkpoint over one chunk is then rejected as torn. The streaming
+/// twin is what a chunked writer must use -- and the two must agree on the
+/// whole body.
+#[test]
+fn the_streaming_crc_carries_the_running_value() {
+    let body: Vec<u8> = (0u32..4096).map(|i| (i % 251) as u8).collect();
+    for chunk in [1usize, 7, 64, 1024, 4095, 4096] {
+        let mut crc = 0u32;
+        for part in body.chunks(chunk) {
+            crc = crc32_ieee_update(crc, part);
+        }
+        assert_eq!(
+            crc,
+            crc32_ieee(&body),
+            "the chunked seal must equal the one-shot seal (chunk size {chunk})"
+        );
+    }
+    // The seed 0 IS "no checksum yet", and an empty update is the identity.
+    assert_eq!(crc32_ieee_update(0, &body), crc32_ieee(&body));
+    assert_eq!(crc32_ieee_update(crc32_ieee(&body), &[]), crc32_ieee(&body));
+}
+
+/// The ONE-SHOT crc RESETS on every call -- the trap the streaming twin
+/// exists for. A chunked seal written with it keeps the last chunk's CRC
+/// only, so the whole-body comparison on the restore side never matches.
+#[test]
+fn the_one_shot_crc_resets_on_every_call() {
+    let body: Vec<u8> = (0u32..2048).map(|i| (i % 251) as u8).collect();
+    let mut last = 0u32;
+    for part in body.chunks(512) {
+        last = crc32_ieee(part);
+    }
+    assert_ne!(
+        last,
+        crc32_ieee(&body),
+        "the one-shot must NOT continue the stream -- that is why the recipe \
+         needs crc32_ieee_update"
+    );
 }
 
 #[test]
