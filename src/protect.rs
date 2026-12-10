@@ -1,8 +1,5 @@
 //! protect.rs — a resource bound to a transaction: it comes back on commit,
 //! and it is rolled back and dropped on every other exit.
-//!
-//! `SafeLockExt` is re-exported here for the `snubber::protect::SafeLockExt`
-//! path; it is defined with the node, in `snubber::node::SafeLockExt`.
 
 use super::SnubberGuard;
 use core::ops::{Deref, DerefMut};
