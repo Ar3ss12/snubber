@@ -31,8 +31,7 @@
 /// the node source (header mention + one definition site = 2 hits).
 #[test]
 fn test_node_floor_map_anchors_exist() {
-    let source = std::fs::read_to_string("src/node.rs")
-        .expect("Failed to read src/node.rs for floor map audit");
+    let source = node_source();
 
     let required_anchors = [
         "// [ANCHOR: RECORDS]",
@@ -59,8 +58,7 @@ fn test_node_floor_map_anchors_exist() {
 /// see "prefer arm_probe_auto" before invoking low-level primitives.
 #[test]
 fn test_low_level_entries_point_at_canonical() {
-    let source =
-        std::fs::read_to_string("src/node.rs").expect("Failed to read src/node.rs for entry audit");
+    let source = node_source();
 
     const LOW_LEVEL_METHODS: &[&str] = &[
         "pub fn enter<F: FnOnce()>(",
@@ -145,8 +143,7 @@ fn test_erased_probe_bulkhead_scope_stays_documented() {
         "TRIPWIRE FIRED: the User Guide lost the heading the API doc names for \
          the scope law — the pointer would dangle."
     );
-    let source = std::fs::read_to_string("src/node.rs")
-        .expect("Failed to read src/node.rs for bulkhead-scope audit");
+    let source = node_source();
     let pos = source
         .find("pub fn arm_probe_auto<")
         .expect("Canonical entry missing");
@@ -512,6 +509,31 @@ const CANONICAL_TAGLINES: [&str; 5] = [
     "The supervisor owns the child process; the drain classifies its wire frames.",
     "One 512-byte snapshot answers whether the system is healthy.",
 ];
+
+/// The node module's source: `src/node.rs` plus every file under
+/// `src/node/`.
+///
+/// The node is a module TREE now. A gate that reads only the root file
+/// reads a surface the code does not have -- and a gate that cannot SEE
+/// is not a gate.
+fn node_source() -> String {
+    let mut out = std::fs::read_to_string("src/node.rs")
+        .unwrap_or_else(|_| panic!("missing source: src/node.rs"));
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("src/node")
+        .unwrap_or_else(|_| panic!("missing source: src/node/"))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().map(|ext| ext == "rs").unwrap_or(false))
+        .collect();
+    files.sort();
+    for path in files {
+        out.push('\n');
+        out.push_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| panic!("missing source: {}", path.display())),
+        );
+    }
+    out
+}
 
 fn read_doc(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|err| panic!("cannot read {path}: {err}"))
@@ -2049,7 +2071,7 @@ fn test_clock_injection_snippets_declare_the_fn() {
 /// keeps a phantom from creeping back in.
 #[test]
 fn test_snubberstats_method_names_match_source() {
-    let node_src = read_doc("src/node.rs");
+    let node_src = node_source();
     assert!(
         node_src.contains("pub fn success_rate_per_mille"),
         "TRIPWIRE FIRED: src/node.rs lost `success_rate_per_mille` — update \
@@ -4237,7 +4259,7 @@ fn test_the_guard_must_use_names_the_let_underscore_footgun() {
 /// per-wait budget and get a total one.
 #[test]
 fn test_the_task_ttl_scope_is_stated_the_same_way_everywhere() {
-    let src = read_doc("src/node.rs");
+    let src = node_source();
     let start = src
         .find("/// Task TTL: maximum allowed wait duration")
         .expect("TRIPWIRE FIRED: src/node.rs lost the task_ttl doc block");
@@ -4465,7 +4487,7 @@ fn test_the_lease_capacity_contract_is_stated_where_it_is_read() {
          policy needs one more slot than RejectNew."
     );
 
-    let source = std::fs::read_to_string("src/node.rs").expect("Failed to read src/node.rs");
+    let source = node_source();
     let rustdoc = source
         .find("THE CAPACITY CONTRACT")
         .expect("the lease_sink rustdoc lost its capacity contract");

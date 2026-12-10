@@ -89,7 +89,7 @@ concurrent ones.
 The rollback half of the law is a static gate, not a hope:
 `tests/lock_hierarchy.rs::rollback_bodies_never_run_under_the_node_lock`
 scans every pinned invocation site (13, across `src/lib.rs`,
-`src/erased.rs`, `src/node.rs`) and trips if any lock taken earlier in the
+`src/erased.rs`, the `node` module) and trips if any lock taken earlier in the
 same function is still held when user code runs; the site inventory count
 itself is asserted, so a renamed or reformatted call site fails the gate
 instead of silently shrinking it.
@@ -460,7 +460,7 @@ library may kill a caller thread), so the guarantee is detect-and-report:
   its age to the next one. Per-body billing (`max_ms`, `stalls`) still
   uses that body's own start. Tripwires: `the_oldest_live_body_owns_the_view`,
   `a_settled_body_leaves_no_age_behind`,
-  `a_hung_body_keeps_its_own_identity` (unit, `src/node.rs`) and
+  `a_hung_body_keeps_its_own_identity` (unit, the `node` module) and
   `tests/rollback_phase.rs` from OUTSIDE the crate:
   `the_watchdog_names_the_hung_body_not_the_newest_one`,
   `a_settled_body_does_not_lend_its_age_to_the_next_one`,

@@ -15,7 +15,31 @@
 //! and Miri interprets every byte it reads.
 
 use snubber::{BreakerState, EnterError, SnubberNode};
-use std::fs;
+
+/// The node module's source: `src/node.rs` plus every file under
+/// `src/node/`.
+///
+/// The node is a module TREE now. A gate that reads only the root file
+/// reads a surface the code does not have -- and a gate that cannot SEE
+/// is not a gate.
+fn node_source() -> String {
+    let mut out = std::fs::read_to_string("src/node.rs")
+        .unwrap_or_else(|_| panic!("missing source: src/node.rs"));
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("src/node")
+        .unwrap_or_else(|_| panic!("missing source: src/node/"))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().map(|ext| ext == "rs").unwrap_or(false))
+        .collect();
+    files.sort();
+    for path in files {
+        out.push('\n');
+        out.push_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| panic!("missing source: {}", path.display())),
+        );
+    }
+    out
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -272,7 +296,7 @@ fn the_async_fast_path_admits_and_settles() {
 /// disappear (the law would be silently gone).
 #[test]
 fn the_fast_path_never_touches_the_node_mutex() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
     let marker = "LOCK-FREE FAST PATH (F38)";
     let mut blocks = 0usize;
     let mut rest = source.as_str();

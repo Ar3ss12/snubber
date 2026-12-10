@@ -691,6 +691,41 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Changed
 
+- **THE MONOLIT WAS A FILE, NOT A DESIGN.** `src/node.rs` had grown to
+  10,753 lines: every type, every `impl` block and every free function of
+  the bulkhead node in ONE file, so a one-line change to the admission
+  pipeline produced a ten-thousand-line diff. The node is now a MODULE
+  TREE -- `src/node.rs` keeps the TYPES (the public surface stays where
+  it was) and ten submodules carry the implementations.
+  - `src/node/admission.rs` (3,184) -- the admission pipeline: the
+    canonical entries, the low-level wrappers and the PHASE A/B/C core.
+  - `src/node/settle.rs` (1,167) -- the commit / abort / rollback paths.
+  - `src/node/telemetry.rs` (909) -- supervision, reporting and stats.
+  - `src/node/builder.rs` (805) -- the node builder and its presets.
+  - `src/node/books.rs` (591), `src/node/recording.rs` (393),
+    `src/node/ledger.rs` (331), `src/node/permits.rs` (324),
+    `src/node/profile.rs` (251), `src/node/bodies.rs` (228) -- the
+    counter books, the flight tape, the node ledger, the permits, the
+    execution profile and the rollback bodies.
+  - NOTHING moved in the PUBLIC API: the types keep their names, their
+    paths and their docs, and no new item is exposed.
+  - **THE SURFACE GATE READ THE FILE, NOT THE SURFACE.** `api_surface`
+    diffed the crate's public items against the last release TAG by
+    walking one file and slicing it by line numbers. The scanner is now
+    ORDER-INDEPENDENT and layout-independent: an item is the block that
+    starts at column 0 and ends at the line that closes it, the API path
+    comes from the TYPE that declares it, and a private type is skipped.
+    A file that moves is not a change of the surface -- and a changed
+    RETURN TYPE is still a break (that class is the one
+    `cargo-semver-checks` has no lint for).
+  - **THE GATES THAT READ THE CODE READ THE TREE NOW.** Four of them
+    (`lock_hierarchy`, `lock_free_settle`, `lock_free_admission`,
+    `doc_sync`) parsed `src/node.rs` for the mutex discipline and the
+    zero-panic rules. After the split they would have read a FRACTION of
+    the code and passed on it -- a gate that cannot see is not a gate.
+    They read the tree now, and the two compile-gate scripts walk
+    `src/node/*.rs` as well.
+
 - **THE TICKET PARKS (phase 2): the async entry waits instead of refusing.**
   `node.admit_slot_async()` (and `AsyncGate::admit_slot_async()`) now
   returns the named future `SlotPermitFuture`: when the bulkhead is full

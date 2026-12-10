@@ -56,6 +56,16 @@ else
     fi
 fi
 
+# The node module is a TREE: src/node.rs plus every file under src/node/.
+# A gate that reads only the root file reads a surface the code does not
+# have -- and a gate that cannot SEE is not a gate.
+NODE_FILES="${REPO_ROOT}/src/node.rs"
+if [ -d "${REPO_ROOT}/src/node" ]; then
+    for f in "${REPO_ROOT}"/src/node/*.rs; do
+        [ -f "${f}" ] && NODE_FILES="${NODE_FILES} ${f}"
+    done
+fi
+
 # Gate 2: Saturating arithmetic on counters in src/node.rs
 # (scoped to node.rs on purpose: the fields are private to it — tests,
 # benches, and examples define their own unrelated `in_flight`s.)
@@ -86,11 +96,11 @@ if [ -n "${COUNTER_NAMES}" ]; then
     # unreachable and silently skipped the gate (and PARITY) instead of
     # reporting a clean scan.
     rc=0
-    PLUS_EQ_HITS="$(grep -En "(^|[^_[:alnum:]])(${COUNTERS})[[:space:]]*\+=" "${REPO_ROOT}/src/node.rs" 2>&1)" || rc=$?
+    PLUS_EQ_HITS="$(grep -En "(^|[^_[:alnum:]])(${COUNTERS})[[:space:]]*\+=" ${NODE_FILES} 2>&1)" || rc=$?
     if [ "$rc" -eq 0 ]; then
         # Doc/comment lines are not code: `committed += 1` in a contract
         # comment must not trip a scan for direct counter writes.
-        CODE_HITS="$(printf '%s\n' "${PLUS_EQ_HITS}" | grep -vE '^[0-9]+:[[:space:]]*//' || true)"
+        CODE_HITS="$(printf '%s\n' "${PLUS_EQ_HITS}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
         if [ -n "${CODE_HITS}" ]; then
             echo "FAIL: Direct += found on counter:"
             printf '%s\n' "${CODE_HITS}"
@@ -127,7 +137,7 @@ extract_fn() { # $1 = literal signature fragment
             print
             if (ind == sig && $0 ~ /^[[:space:]]*\}[[:space:]]*$/) exit
         }
-    ' "${REPO_ROOT}/src/node.rs"
+    ' ${NODE_FILES}
 }
 GATE3_SYNC="$(extract_fn 'fn enter_inner<')"
 GATE3_ASYNC="$(extract_fn 'fn enter_async_attempt<')"

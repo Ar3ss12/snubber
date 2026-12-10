@@ -51,34 +51,27 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// One module's source: its path, its visibility and its content.
+struct Source {
+    path: String,
+    public: bool,
+    content: String,
+}
+
 /// The crate's public surface, as the working tree has it.
 fn scan_current() -> Surface {
-    let mut surface = Surface::new();
+    let mut sources = Vec::new();
     for module in collect_modules() {
-        if !module.public {
-            continue;
-        }
         let Ok(src) = std::fs::read_to_string(&module.file) else {
             continue;
         };
-        let cleaned = strip_comments(&src);
-        let lines: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-        let mut cursor = 0usize;
-        let mut out = Surface::new();
-        scan_block(
-            &module.path,
-            None,
-            &lines,
-            &mut cursor,
-            &mut out,
-            true,
-            false,
-        );
-        for (key, value) in out {
-            surface.insert(key, value);
-        }
+        sources.push(Source {
+            path: module.path,
+            public: module.public,
+            content: src,
+        });
     }
-    surface
+    scan_side(&sources)
 }
 
 /// The same surface as the BASELINE had it.
@@ -88,11 +81,8 @@ fn scan_current() -> Surface {
 /// visibility: a module made private since the tag is a break, and the
 /// baseline scan still sees its items -- so they show up as REMOVED.
 fn scan_baseline(tag: &str) -> Surface {
-    let mut surface = Surface::new();
+    let mut sources = Vec::new();
     for module in collect_modules() {
-        if !module.public {
-            continue;
-        }
         let Ok(rel) = module.file.strip_prefix(repo_root()) else {
             continue;
         };
@@ -100,24 +90,99 @@ fn scan_baseline(tag: &str) -> Surface {
         let Some(src) = git_show(&format!("{tag}:{rel}")) else {
             continue;
         };
-        let cleaned = strip_comments(&src);
+        sources.push(Source {
+            path: module.path,
+            public: module.public,
+            content: src,
+        });
+    }
+    scan_side(&sources)
+}
+
+/// The surface of one side of the comparison.
+///
+/// Every module is scanned -- the PRIVATE ones too. A private module
+/// holds no API of its own, but it can hold an `impl` block for a
+/// PUBLIC type, and those methods are API wherever the block sits.
+fn scan_side(sources: &[Source]) -> Surface {
+    let types = collect_types(sources);
+    let mut surface = Surface::new();
+    for source in sources {
+        let cleaned = strip_comments(&source.content);
         let lines: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-        let mut cursor = 0usize;
         let mut out = Surface::new();
-        scan_block(
-            &module.path,
-            None,
-            &lines,
-            &mut cursor,
-            &mut out,
-            true,
-            false,
-        );
+        scan_file(&source.path, source.public, &lines, &types, &mut out);
         for (key, value) in out {
             surface.insert(key, value);
         }
     }
     surface
+}
+
+/// Every type the side declares, and where it lives.
+///
+/// An INHERENT impl can sit in a different file from its type: the
+/// methods of a PUBLIC type are API wherever the `impl` block is, and
+/// the path a caller sees is the path of the TYPE -- not of the file
+/// that happens to hold the block.
+///
+/// The privacy of the type decides the rest. The methods of a PRIVATE
+/// type are not API at all, so the scanner skips those impl blocks --
+/// and it skips them on BOTH sides of the comparison, so a type that
+/// moves into a private submodule does not read as a removal.
+fn collect_types(sources: &[Source]) -> BTreeMap<String, (String, bool)> {
+    let mut types: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for source in sources {
+        let cleaned = strip_comments(&source.content);
+        for line in cleaned.iter() {
+            let Some((declared_pub, name)) = type_declaration(line) else {
+                continue;
+            };
+            let public = declared_pub && source.public;
+            match types.get(&name) {
+                Some((_, known_public)) => {
+                    // The same name in two modules: the PUBLIC one wins,
+                    // so a type that is public somewhere is never read
+                    // as private.
+                    if public && !*known_public {
+                        types.insert(name, (source.path.clone(), public));
+                    }
+                }
+                None => {
+                    types.insert(name, (source.path.clone(), public));
+                }
+            }
+        }
+    }
+    types
+}
+
+/// A top-level type declaration: its visibility and its name.
+///
+/// Only column-0 declarations count: a `struct` inside a function body
+/// is not a type of the module.
+fn type_declaration(line: &str) -> Option<(bool, String)> {
+    let mut rest = line;
+    let mut declared_pub = false;
+    if let Some(tail) = rest.strip_prefix("pub ") {
+        declared_pub = true;
+        rest = tail;
+    } else if let Some(tail) = rest.strip_prefix("pub(crate) ") {
+        rest = tail;
+    } else if let Some(tail) = rest.strip_prefix("pub(super) ") {
+        rest = tail;
+    }
+    let tail = rest
+        .strip_prefix("struct ")
+        .or(rest.strip_prefix("enum "))?;
+    let name: String = tail
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some((declared_pub, name))
 }
 
 /// Every module of the crate, with its public path and its file.
@@ -141,11 +206,19 @@ fn walk_module(path: &str, file: &Path, public: bool, out: &mut Vec<Module>) {
         return;
     };
     for (name, vis) in mod_declarations(&src) {
-        let candidate = dir.join(format!("{name}.rs"));
+        // Where the CHILD lives: next to the parent for a `mod.rs` or the
+        // crate root, and in the parent's own directory for the
+        // `foo.rs` + `foo/` layout Rust 2018 uses.
+        let child_dir = match file.file_name().and_then(|n| n.to_str()) {
+            Some("mod.rs") | Some("lib.rs") => dir.to_path_buf(),
+            Some(other) => dir.join(other.trim_end_matches(".rs")),
+            None => dir.to_path_buf(),
+        };
+        let candidate = child_dir.join(format!("{name}.rs"));
         let child_file = if candidate.exists() {
             candidate
         } else {
-            dir.join(&name).join("mod.rs")
+            child_dir.join(&name).join("mod.rs")
         };
         if !child_file.exists() {
             continue;
@@ -195,148 +268,162 @@ fn mod_declarations(src: &str) -> Vec<(String, String)> {
 /// `public` is false inside a private inline module: those items are not
 /// the crate's API. `in_trait` is true inside a trait, where the methods
 /// carry no `pub` but are API all the same.
-fn scan_block(
-    module: &str,
-    ctx: Option<&str>,
-    lines: &[&str],
-    cursor: &mut usize,
-    out: &mut Surface,
-    public: bool,
-    in_trait: bool,
-) {
-    while *cursor < lines.len() {
-        let trimmed = lines[*cursor].trim();
-        if trimmed.starts_with('}') {
-            *cursor += 1;
-            return;
+/// The types the side declares, and where they live.
+type Types = BTreeMap<String, (String, bool)>;
+
+/// Scan one module file: the public items it declares.
+///
+/// The scan is FLAT: an item is a line at column 0, and its extent is the
+/// next line that closes it at the same indent. Nothing depends on the
+/// ORDER of the items, so a module that is SPLIT into submodules reads
+/// exactly like the module it came from -- and the gate compares
+/// surfaces, not file layouts.
+fn scan_file(path: &str, public: bool, lines: &[&str], types: &Types, out: &mut Surface) {
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#") {
+            index += 1;
+            continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-            *cursor += 1;
+        // Only a COLUMN-0 line is an item of this module.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            index += 1;
             continue;
         }
 
         // A re-export: the path a caller sees.
         if trimmed.starts_with("pub use ") {
-            let (statement, next) = collect_statement(lines, *cursor);
+            let (statement, next) = collect_statement(lines, index);
             if public {
-                record_uses(module, &statement, out);
+                record_uses(path, &statement, out);
             }
-            *cursor = next;
+            index = next;
             continue;
         }
 
-        // A macro body: its `pub fn` lines are not API (the macro is
-        // private machinery), and the body is skipped whole.
-        if trimmed.starts_with("macro_rules!") {
-            let (_, next) = collect_block(lines, *cursor);
-            *cursor = next;
-            continue;
-        }
-
-        // An inline module: only a PUBLIC one is API, and the test
-        // modules (private, inline) carry the bulk of the crate's lines.
-        if let Some((name, vis)) = inline_module(trimmed) {
-            let child_public = public && vis == "pub";
-            *cursor += 1;
-            let child = format!("{module}::{name}");
-            scan_block(&child, None, lines, cursor, out, child_public, false);
+        // An inline module: private in this crate, so its items are not
+        // API -- but the scan has to STEP OVER it. A FILE module
+        // (`mod x;`) is one line: the file is scanned on its own.
+        if (trimmed.starts_with("mod ") || trimmed.starts_with("pub mod "))
+            && trimmed.ends_with('{')
+        {
+            index = block_extent(lines, index) + 1;
             continue;
         }
 
         // An impl block: the methods belong to the type it names.
         if trimmed.starts_with("impl") {
-            let name = impl_type_name(trimmed);
-            *cursor += 1;
-            scan_block(module, Some(&name), lines, cursor, out, public, false);
+            let owner = impl_type_name(trimmed);
+            let end = block_extent(lines, index);
+            let owner_path = match types.get(owner.as_str()) {
+                // A PUBLIC type: the methods are API wherever the impl
+                // block sits, and the path a caller sees is the path of
+                // the TYPE.
+                Some((module, true)) => Some(format!("{module}::{owner}")),
+                // A PRIVATE type: not API at all -- on both sides of the
+                // comparison, so a type that moves into a private
+                // submodule does not read as a removal.
+                Some((_, false)) => None,
+                // A type this scan does not know: the old shape.
+                None => Some(format!("{path}::{owner}")),
+            };
+            let mut cursor = index + 1;
+            while cursor < end {
+                if is_public_method(lines[cursor]) {
+                    let (signature, _) = collect_header(lines, cursor);
+                    if let (Some(owner_path), Some((name, value))) =
+                        (owner_path.as_ref(), parse_fn(&signature))
+                    {
+                        out.insert(format!("fn {owner_path}::{name}"), value);
+                    }
+                }
+                cursor += 1;
+            }
+            index = end + 1;
             continue;
         }
 
         // A trait: its methods are API too.
-        if let Some(name) = trait_name(trimmed) {
-            let (_, next) = collect_signature(lines, *cursor);
+        if trimmed.starts_with("pub trait ") || trimmed.starts_with("trait ") {
+            let Some(name) = trait_name(trimmed) else {
+                index += 1;
+                continue;
+            };
+            let end = block_extent(lines, index);
             if public {
-                out.insert(format!("trait {module}::{name}"), String::new());
+                out.insert(format!("trait {path}::{name}"), String::new());
             }
-            *cursor = next;
-            scan_block(module, Some(&name), lines, cursor, out, public, true);
-            continue;
-        }
-
-        let is_fn = trimmed.starts_with("pub fn ")
-            || trimmed.starts_with("pub async fn ")
-            || trimmed.starts_with("pub const fn ")
-            || trimmed.starts_with("pub unsafe fn ")
-            || trimmed.starts_with("pub extern ")
-            || (in_trait && trimmed.starts_with("fn "));
-        if is_fn {
-            let (signature, next) = collect_signature(lines, *cursor);
-            if public {
-                if let Some((name, value)) = parse_fn(&signature) {
-                    let path = match ctx {
-                        Some(owner) => format!("{module}::{owner}::{name}"),
-                        None => format!("{module}::{name}"),
-                    };
-                    out.insert(format!("fn {path}"), value);
-                }
-            }
-            *cursor = next;
-            continue;
-        }
-
-        if trimmed.starts_with("pub type ") {
-            let (signature, next) = collect_signature(lines, *cursor);
-            if public {
-                if let Some((name, value)) = parse_type_alias(&signature) {
-                    out.insert(format!("type {module}::{name}"), value);
-                }
-            }
-            *cursor = next;
-            continue;
-        }
-
-        if trimmed.starts_with("pub struct ") {
-            // A UNIT struct (pub struct Supervisor;) has no body: a block
-            // collector would wait for a brace that never comes and swallow
-            // the rest of the file -- the scan would stop at the first unit
-            // struct and miss every item after it.
-            if trimmed.ends_with(';') {
-                let (name, generics) = parse_struct_header(trimmed);
-                if public {
-                    out.insert(format!("struct {module}::{name}"), generics);
-                    for (index, value) in parse_tuple_fields(trimmed) {
-                        out.insert(format!("field {module}::{name}::{index}"), value);
+            let mut cursor = index + 1;
+            while cursor < end {
+                if lines[cursor].starts_with("    fn ") {
+                    let (signature, _) = collect_header(lines, cursor);
+                    if let Some((method, value)) = parse_fn(&signature) {
+                        out.insert(format!("fn {path}::{name}::{method}"), value);
                     }
                 }
-                *cursor += 1;
+                cursor += 1;
+            }
+            index = end + 1;
+            continue;
+        }
+
+        // A struct or an enum.
+        if trimmed.starts_with("pub struct ") || trimmed.starts_with("pub enum ") {
+            if trimmed.ends_with(';') {
+                // A UNIT struct: no body, so the fields are on the
+                // header line.
+                if public {
+                    let (name, generics) = parse_struct_header(trimmed);
+                    let kind = if trimmed.starts_with("pub enum ") {
+                        "enum"
+                    } else {
+                        "struct"
+                    };
+                    out.insert(format!("{kind} {path}::{name}"), generics);
+                    for (index, value) in parse_tuple_fields(trimmed) {
+                        out.insert(format!("field {path}::{name}::{index}"), value);
+                    }
+                }
+                index += 1;
                 continue;
             }
-            let (block, next) = collect_block(lines, *cursor);
+            let end = block_extent(lines, index);
+            let (block, _) = collect_block(lines, index);
             if public {
                 let (name, generics) = parse_struct_header(&block);
-                out.insert(format!("struct {module}::{name}"), generics);
-                for (field, value) in parse_public_fields(&block) {
-                    out.insert(format!("field {module}::{name}::{field}"), value);
+                if trimmed.starts_with("pub enum ") {
+                    out.insert(format!("enum {path}::{name}"), generics);
+                    for (variant, value) in parse_variants(&block) {
+                        out.insert(format!("variant {path}::{name}::{variant}"), value);
+                    }
+                } else {
+                    out.insert(format!("struct {path}::{name}"), generics);
+                    for (field, value) in parse_public_fields(&block) {
+                        out.insert(format!("field {path}::{name}::{field}"), value);
+                    }
                 }
             }
-            *cursor = next;
+            index = end + 1;
             continue;
         }
 
-        if trimmed.starts_with("pub enum ") {
-            let (block, next) = collect_block(lines, *cursor);
+        // A type alias.
+        if trimmed.starts_with("pub type ") {
+            let (signature, next) = collect_header(lines, index);
             if public {
-                let (name, generics) = parse_struct_header(&block);
-                out.insert(format!("enum {module}::{name}"), generics);
-                for (variant, value) in parse_variants(&block) {
-                    out.insert(format!("variant {module}::{name}::{variant}"), value);
+                if let Some((name, value)) = parse_type_alias(&signature) {
+                    out.insert(format!("type {path}::{name}"), value);
                 }
             }
-            *cursor = next;
+            index = next;
             continue;
         }
 
+        // A constant or a static.
         if trimmed.starts_with("pub const ") || trimmed.starts_with("pub static ") {
-            let (signature, next) = collect_signature(lines, *cursor);
+            let (signature, next) = collect_header(lines, index);
             if public {
                 if let Some((name, value)) = parse_const(&signature) {
                     let kind = if trimmed.starts_with("pub const ") {
@@ -344,24 +431,54 @@ fn scan_block(
                     } else {
                         "static"
                     };
-                    out.insert(format!("{kind} {module}::{name}"), value);
+                    out.insert(format!("{kind} {path}::{name}"), value);
                 }
             }
-            *cursor = next;
+            index = next;
             continue;
         }
 
-        // A block this scanner does not know (a private struct, a private
-        // helper, a private impl): skip it WHOLE -- its closing brace
-        // must not be mistaken for the end of THIS block.
-        if trimmed.contains('{') {
-            let (_, next) = collect_block(lines, *cursor);
-            *cursor = next;
+        // A function.
+        if is_public_fn(trimmed) {
+            let (signature, next) = collect_header(lines, index);
+            if public {
+                if let Some((name, value)) = parse_fn(&signature) {
+                    out.insert(format!("fn {path}::{name}"), value);
+                }
+            }
+            index = next;
             continue;
         }
 
-        *cursor += 1;
+        index += 1;
     }
+}
+
+/// The line that CLOSES the block starting at `start`.
+fn block_extent(lines: &[&str], start: usize) -> usize {
+    lines[start + 1..]
+        .iter()
+        .position(|line| *line == "}")
+        .map(|at| at + start + 1)
+        .unwrap_or_else(|| lines.len().saturating_sub(1))
+}
+
+/// Is this line the header of a PUBLIC method (four spaces deep)?
+fn is_public_method(line: &str) -> bool {
+    line.starts_with("    pub fn ")
+        || line.starts_with("    pub async fn ")
+        || line.starts_with("    pub const fn ")
+        || line.starts_with("    pub unsafe fn ")
+        || line.starts_with("    pub extern ")
+}
+
+/// Is this line the header of a PUBLIC function?
+fn is_public_fn(trimmed: &str) -> bool {
+    trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub async fn ")
+        || trimmed.starts_with("pub const fn ")
+        || trimmed.starts_with("pub unsafe fn ")
+        || trimmed.starts_with("pub extern ")
 }
 
 /// Remove the comments from a source file.
@@ -396,26 +513,6 @@ fn strip_comments(src: &str) -> Vec<String> {
         out.push(cleaned);
     }
     out
-}
-
-/// The name and visibility of an INLINE module (`mod x {`).
-fn inline_module(trimmed: &str) -> Option<(String, String)> {
-    let (rest, vis) = if let Some(rest) = trimmed.strip_prefix("pub mod ") {
-        (rest, "pub")
-    } else if let Some(rest) = trimmed.strip_prefix("pub(crate) mod ") {
-        (rest, "pub(crate)")
-    } else {
-        let rest = trimmed.strip_prefix("mod ")?;
-        (rest, "private")
-    };
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    if name.is_empty() || !rest[name.len()..].trim_start().starts_with('{') {
-        return None;
-    }
-    Some((name, vis.to_string()))
 }
 
 /// The type an `impl` block belongs to.
@@ -488,53 +585,78 @@ fn strip_generics(text: &str) -> String {
     text.to_string()
 }
 
-/// Collect an item's SIGNATURE and skip its body.
+/// The braces a piece of text opens and closes.
 ///
-/// The signature is the text up to the body's '{' (or up to the ';'), and
-/// the body is skipped by brace counting: a `pub fn` inside a function
-/// body is not API, and the test bodies are where the crate keeps most of
-/// its lines.
-fn collect_signature(lines: &[&str], start: usize) -> (String, usize) {
-    let mut text = String::new();
-    let mut paren = 0i32;
-    let mut brace = 0i32;
-    let mut in_body = false;
-    let mut signature_end = 0usize;
-    let mut index = start;
-    while index < lines.len() {
-        let line = lines[index];
-        for ch in line.chars() {
-            match ch {
-                '(' | '[' => paren += 1,
-                ')' | ']' => paren -= 1,
-                '{' if paren == 0 && !in_body => {
-                    // The signature ends HERE: the text so far is the
-                    // signature, the body starts at the brace.
-                    signature_end = text.len();
-                    in_body = true;
-                    brace = 1;
-                    continue;
-                }
-                '{' if in_body => brace += 1,
-                '}' if in_body => {
-                    brace -= 1;
-                    if brace == 0 {
-                        return (text[..signature_end].to_string(), index + 1);
-                    }
-                    continue;
-                }
-                ';' if paren == 0 && !in_body => {
-                    signature_end = text.len();
-                    return (text[..signature_end].to_string(), index + 1);
-                }
-                _ => {}
+/// The braces inside a string, a char literal or a comment do NOT count:
+/// a `format!("{{")` in a method body would otherwise close the body
+/// early, and the scanner would file the items after it under the wrong
+/// name -- a gate that reads a surface the caller does not see.
+fn brace_delta(text: &str) -> i32 {
+    let chars: Vec<char> = text.chars().collect();
+    let mut delta = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
             }
-            text.push(ch);
+            continue;
         }
-        text.push('\n');
-        index += 1;
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            // A char literal or a LIFETIME.
+            match chars.get(i + 1).copied() {
+                Some('\\') => {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                Some(_) if chars.get(i + 2) == Some(&'\'') => {
+                    i += 3;
+                }
+                _ => {
+                    // A lifetime: the name after the quote.
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '{' {
+            delta += 1;
+        } else if c == '}' {
+            delta -= 1;
+        }
+        i += 1;
     }
-    (text, index)
+    delta
 }
 
 /// Collect a whole statement (`pub use x::{A, B};`): the braces are part of
@@ -565,6 +687,31 @@ fn collect_statement(lines: &[&str], start: usize) -> (String, usize) {
     (text, index)
 }
 
+/// Collect a SIGNATURE HEADER: the text up to the opening brace, and the
+/// cursor right after the line that carries it.
+///
+/// `collect_signature` skips the BODY as well -- which is right for a
+/// function, and wrong for a trait or an `impl`: their bodies are what
+/// the scanner has to read.
+fn collect_header(lines: &[&str], start: usize) -> (String, usize) {
+    let mut text = String::new();
+    let mut paren = 0i32;
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        for ch in line.chars() {
+            if ch == '(' || ch == '[' {
+                paren += 1;
+            } else if ch == ')' || ch == ']' {
+                paren -= 1;
+            } else if ch == '{' && paren == 0 {
+                return (text, index + 1);
+            }
+            text.push(ch);
+        }
+        text.push('\n');
+    }
+    (text, start + 1)
+}
+
 /// Collect a whole item (a struct, an enum, an unknown block), body
 /// included.
 fn collect_block(lines: &[&str], start: usize) -> (String, usize) {
@@ -574,24 +721,20 @@ fn collect_block(lines: &[&str], start: usize) -> (String, usize) {
     let mut index = start;
     while index < lines.len() {
         let line = lines[index];
-        for ch in line.chars() {
-            match ch {
-                '{' => {
-                    brace += 1;
-                    started = true;
-                }
-                '}' => {
-                    brace -= 1;
-                    if started && brace == 0 {
-                        text.push(ch);
-                        return (text, index + 1);
-                    }
-                }
-                _ => {}
-            }
-            text.push(ch);
+        let delta = brace_delta(line);
+        if delta > 0 {
+            started = true;
         }
+        brace += delta;
+        text.push_str(line);
         text.push('\n');
+        if started && brace <= 0 {
+            return (text, index + 1);
+        }
+        if !started && delta == 0 && line.contains('{') {
+            // A block that opens AND closes on this line: it is done.
+            return (text, index + 1);
+        }
         index += 1;
     }
     (text, index)
@@ -1275,14 +1418,14 @@ fn the_scanner_sees_the_class_the_semver_gate_cannot() {
 fn scan_text(module: &str, text: &str) -> Surface {
     let cleaned = strip_comments(text);
     let lines: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-    let mut cursor = 0usize;
     let mut out = Surface::new();
-    scan_block(module, None, &lines, &mut cursor, &mut out, true, false);
+    scan_file(module, true, &lines, &BTreeMap::new(), &mut out);
     out
 }
 
 /// The scanner must SEE the surface: a scanner that finds nothing is a
 /// gate that gates nothing.
+
 #[test]
 fn the_surface_scanner_finds_the_public_items() {
     let surface = scan_current();

@@ -6,11 +6,43 @@
 //! Nested locks are the only remaining deadlock class (ABBA), so this
 //! grep-gate keeps the 99.9% verdict honest.
 
-use std::fs;
-
 /// Read one source file or panic with the path.
 fn src(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|_| panic!("missing source: {path}"))
+    std::fs::read_to_string(path).unwrap_or_else(|_| panic!("missing source: {path}"))
+}
+
+/// The node module's source: `src/node.rs` plus every file under
+/// `src/node/`.
+///
+/// The node is a module TREE now. A gate that reads only the root file
+/// reads a surface the code does not have -- and a gate that cannot SEE
+/// is not a gate.
+fn node_source() -> String {
+    let mut out = std::fs::read_to_string("src/node.rs")
+        .unwrap_or_else(|_| panic!("missing source: src/node.rs"));
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("src/node")
+        .unwrap_or_else(|_| panic!("missing source: src/node/"))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().map(|ext| ext == "rs").unwrap_or(false))
+        .collect();
+    files.sort();
+    for path in files {
+        out.push('\n');
+        out.push_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| panic!("missing source: {}", path.display())),
+        );
+    }
+    out
+}
+
+/// The source of an audited path: the node module is a TREE, so its whole
+/// tree is read.
+fn audited_source(path: &str) -> String {
+    if path == "src/node.rs" {
+        return node_source();
+    }
+    src(path)
 }
 
 /// Assert no `lock()` call sits textually inside a scope that already
@@ -26,7 +58,7 @@ fn no_nested_locks_across_node_and_conduit() {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    let node = code_only(&src("src/node.rs"));
+    let node = code_only(&node_source());
     let conduit = code_only(&src("src/conduit.rs"));
 
     // Node side: `enter_armed_with_priority` and settle paths must
@@ -70,7 +102,7 @@ fn no_nested_locks_across_node_and_conduit() {
 /// and proved nothing.
 #[test]
 fn wakes_happen_after_drop_in_node() {
-    let node = src("src/node.rs");
+    let node = node_source();
     // BOTH spellings count: a wake written as `w.waker.wake()` must not
     // slip past this audit by renaming the binding — the timeout and abort
     // settle paths used exactly that spelling once, and their wakes were
@@ -215,7 +247,7 @@ fn rollback_sites_under_a_lock(source: &str) -> Vec<String> {
 fn rollback_bodies_never_run_under_the_node_lock() {
     let mut total_sites = 0usize;
     for path in AUDITED_FILES {
-        let source = src(path);
+        let source = audited_source(path);
         let lines: Vec<&str> = source.lines().collect();
         total_sites += lines
             .iter()
@@ -281,7 +313,7 @@ fn rollback_gate_detects_a_synthetic_held_lock() {
 /// waiter must not be granted anything).
 #[test]
 fn only_the_handoff_and_the_eviction_arm_may_pop_a_waiter() {
-    let node = src("src/node.rs");
+    let node = node_source();
     let total = node.matches("waiters.pop_front()").count();
     assert_eq!(
         total, 2,
@@ -314,7 +346,7 @@ fn only_the_handoff_and_the_eviction_arm_may_pop_a_waiter() {
 /// `drop(inner)` in the same function.
 #[test]
 fn the_lease_event_leaves_the_node_after_the_lock() {
-    let node = src("src/node.rs");
+    let node = node_source();
     let lines: Vec<&str> = node.lines().collect();
 
     let mut starts: Vec<usize> = Vec::new();

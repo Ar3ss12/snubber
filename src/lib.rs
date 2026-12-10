@@ -667,6 +667,7 @@ impl<F: FnOnce()> SnubberGuard<F> {
     /// empty slot means the guard has NO body to run, and the guard's
     /// Drop then runs nothing -- no panic in the admission path.
     #[inline]
+    #[cfg(feature = "std")]
     pub(crate) const fn new_with_slot(epoch: u64, task_id: u64, rollback: Option<F>) -> Self {
         Self {
             header: TransactionHeader::new(epoch, task_id),

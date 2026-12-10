@@ -48,6 +48,14 @@ if ($UnsafeMatches) {
     $Failures++
 }
 
+# The node module is a TREE: `src/node.rs` plus every file under `src/node/`.
+# A gate that reads only the root file reads a surface the code does not
+# have -- and a gate that cannot SEE is not a gate.
+$NodeFiles = @("$RepoRoot\src\node.rs")
+if (Test-Path "$RepoRoot\src\node") {
+    $NodeFiles += (Get-ChildItem "$RepoRoot\src\node" -Filter *.rs | Sort-Object Name | ForEach-Object { $_.FullName })
+}
+
 # Gate 2: Saturating arithmetic on counters in src/node.rs
 Write-Host "[2/7] Auditing saturating counters in src/node.rs..." -NoNewline
 # Scope is DERIVED at run time, not hand-listed: every pub u64 / pub [u64; N]
@@ -70,7 +78,7 @@ if ($CounterNames.Count -le 1) {
     $CounterPattern = ''
 } else {
     $CounterPattern = $CounterNames -join '|'
-    $CounterViolations = Select-String -Path "$RepoRoot\src\node.rs" -CaseSensitive -Pattern "(^|[^_a-zA-Z0-9])($CounterPattern)\s*\+=" |
+    $CounterViolations = Select-String -Path $NodeFiles -CaseSensitive -Pattern "(^|[^_a-zA-Z0-9])($CounterPattern)\s*\+=" |
         Where-Object { $_.Line -notmatch '^\s*//' }
     if ($CounterViolations) {
         Write-Host " FAIL: Direct += found on counter:" -ForegroundColor Red
@@ -88,11 +96,11 @@ Write-Host "[3/7] Auditing zero-panic mutex discipline in src/node.rs..." -NoNew
 # are scanned, not only record_locked. Select-String is line-based and
 # cannot span lines, so a single-pattern check would only see signatures.
 function Get-FnBody {
-    param([string]$Path, [string]$Needle)
+    param([string[]]$Lines, [string]$Needle)
     $InFn = $false
     $SigIndent = 0
     $Body = New-Object System.Collections.Generic.List[string]
-    foreach ($Line in Get-Content $Path) {
+    foreach ($Line in $Lines) {
         if (-not $InFn -and $Line.Contains($Needle)) {
             $InFn = $true
             if ($Line -match '^(\s*)') { $SigIndent = $Matches[1].Length }
@@ -104,11 +112,11 @@ function Get-FnBody {
     }
     return ,$Body
 }
-$NodePath = "$RepoRoot\src\node.rs"
+$NodeSource = Get-Content $NodeFiles
 $Gate3Bodies = [ordered]@{
-    enter_inner         = Get-FnBody -Path $NodePath -Needle 'fn enter_inner<'
-    enter_async_attempt = Get-FnBody -Path $NodePath -Needle 'fn enter_async_attempt<'
-    record_locked       = Get-FnBody -Path $NodePath -Needle 'fn record_locked('
+    enter_inner         = Get-FnBody -Lines $NodeSource -Needle 'fn enter_inner<'
+    enter_async_attempt = Get-FnBody -Lines $NodeSource -Needle 'fn enter_async_attempt<'
+    record_locked       = Get-FnBody -Lines $NodeSource -Needle 'fn record_locked('
 }
 $Gate3Missing = @()
 foreach ($Name in $Gate3Bodies.Keys) {

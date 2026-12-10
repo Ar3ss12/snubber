@@ -18,7 +18,31 @@
 //! and Miri interprets every byte it reads.
 
 use snubber::{FaultKind, SnubberNode};
-use std::fs;
+
+/// The node module's source: `src/node.rs` plus every file under
+/// `src/node/`.
+///
+/// The node is a module TREE now. A gate that reads only the root file
+/// reads a surface the code does not have -- and a gate that cannot SEE
+/// is not a gate.
+fn node_source() -> String {
+    let mut out = std::fs::read_to_string("src/node.rs")
+        .unwrap_or_else(|_| panic!("missing source: src/node.rs"));
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("src/node")
+        .unwrap_or_else(|_| panic!("missing source: src/node/"))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().map(|ext| ext == "rs").unwrap_or(false))
+        .collect();
+    files.sort();
+    for path in files {
+        out.push('\n');
+        out.push_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| panic!("missing source: {}", path.display())),
+        );
+    }
+    out
+}
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -271,7 +295,7 @@ fn a_waiter_that_parks_during_a_settle_is_always_woken() {
 /// slot, and nobody is left to wake it.
 #[test]
 fn the_park_handshake_announces_before_the_occupancy_re_read() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
 
     // 1. The waiter ANNOUNCES before it re-reads the occupancy. The
     //    announce line must exist, and NO occupancy read may sit between
@@ -522,7 +546,7 @@ fn a_fault_settle_books_the_fault_and_not_a_commit() {
 /// disappear (the law would be silently gone).
 #[test]
 fn the_success_settle_books_before_it_considers_the_mutex() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
     let marker = "LOCK-FREE SETTLE (F39)";
     let mut blocks = 0usize;
     let mut rest = source.as_str();
@@ -576,7 +600,7 @@ fn the_success_settle_books_before_it_considers_the_mutex() {
 /// arm has always reset before the release; the lock-free arm must match it.
 #[test]
 fn the_streak_reset_precedes_the_slot_release() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
 
     // The reset itself: inside `book_commit` the streak is wiped BEFORE the
     // committed column is booked.
@@ -643,7 +667,7 @@ fn the_streak_reset_precedes_the_slot_release() {
 /// next Critical admission would inherit a stale flag.
 #[test]
 fn the_lock_free_settle_clears_the_preempt_request() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
     let marker = "LOCK-FREE SETTLE (F39)";
     let mut blocks = 0usize;
     let mut rest = source.as_str();
@@ -686,7 +710,7 @@ fn the_lock_free_settle_clears_the_preempt_request() {
 /// a lost wakeup.
 #[test]
 fn the_waiter_re_checks_the_occupancy_under_the_mutex() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
     const ARM_LINE: &str = "let armed = ParkAnnounce::arm(Arc::clone(&inner.admission));";
     let arm_at = source
         .find(ARM_LINE)
@@ -719,7 +743,7 @@ fn the_waiter_re_checks_the_occupancy_under_the_mutex() {
 /// had already waited (the FIFO law of the async queue).
 #[test]
 fn the_waiter_count_rides_in_the_packed_word() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
 
     // 1. There is NO separate waiter counter beside the word any more.
     assert!(
@@ -770,7 +794,7 @@ fn the_waiter_count_rides_in_the_packed_word() {
 /// exchange.
 #[test]
 fn the_settle_transfers_the_slot_instead_of_releasing_it() {
-    let source = fs::read_to_string("src/node.rs").expect("missing source: src/node.rs");
+    let source = node_source();
     let marker = "LOCK-FREE SETTLE (F39)";
     let mut blocks = 0usize;
     let mut rest = source.as_str();
