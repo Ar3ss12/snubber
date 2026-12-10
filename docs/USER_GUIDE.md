@@ -1682,7 +1682,7 @@ match verdict {
   interval_ms)`, `None` when `interval_ms == 0` or `N < 2`.
 
   A partial window can still name its slope: when it holds at least
-  `ADVISORY_MIN_SAMPLES` (3) samples — at least half of `N` — rose without a
+  3 samples — at least half of `N` — rose without a
   dip, and its growth projected linearly across a full window (`growth *
   (N - 1) / (samples - 1)`) would cross the trip mark, the shape is
   `Advisory`. It is an early signal for logs and dashboards, never a latch:

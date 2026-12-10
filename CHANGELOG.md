@@ -282,6 +282,18 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE MEMORY VERDICTS PROMISED WHAT THE CRATE CANNOT DO.** `MemoryVerdict::Hard`
+  said "refuse new admissions and terminate now -- no drain": the enum is a
+  STATE, and the crate's `core` half terminates nothing -- the kill belongs to
+  the supervisor's `MemoryPolicy`. The docstring now names who does what, and
+  the module header no longer says a node "lets the supervisor restart them":
+  the crate never restarts anything.
+  - The ring's docstring carried the same shape in CAPS ("a leak is a
+    DERIVATIVE, not a level") and a paragraph on why the ring is
+    crate-internal; the CAPS are gone and the coupling is one line. The
+    "why three samples" moved where a law belongs -- the test that pins it.
+  - `docs/USER_GUIDE.md` named `ADVISORY_MIN_SAMPLES`, a `pub(crate)`
+    constant a user cannot import; the guide now says "3 samples".
 - **THE PULSE'S WIDTH HAD A CARRIER THAT COULD ONLY CHECK ONE SIDE.** The
   law "the pulse is one atomic" was pinned twice: by a build-time check in
   `src/clock.rs` (every target) AND by a runtime test that asserted 8

@@ -6,9 +6,9 @@
 //! `note_memory_kb` (cold path); every admission then observes a single
 //! `AtomicBool`.
 //!
-//! Limits are KiB. `0` disables a limit: soft-only nodes drain and let the
-//! supervisor restart them, hard-only nodes refuse new admissions and
-//! signal `MemoryVerdict::Hard`, both-zero nodes behave exactly as before.
+//! Limits are KiB. `0` disables a limit. A node with limits armed refuses
+//! new admissions from the soft limit up; killing the process is the
+//! supervisor's call. Both limits zero behaves exactly as before.
 
 /// Verdict for one external memory sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -20,8 +20,8 @@ pub enum MemoryVerdict {
     /// `used >= soft_kb`: refuse new admissions, let in-flight work settle.
     /// The supervisor may snapshot the drained node and restart it.
     Soft,
-    /// `used >= hard_kb`: refuse new admissions and terminate now —
-    /// no drain, the process is already over budget.
+    /// `used >= hard_kb`: the process is over budget. The node refuses new
+    /// admissions; terminating without a drain is the supervisor's call.
     Hard,
 }
 
@@ -143,22 +143,21 @@ impl MemoryWatch {
 const _: () = {
     assert!(
         core::mem::size_of::<MemoryWatch>() == 32,
-        "CRITICAL: MemoryWatch must stay 32 bytes (4 x u64)"
+        "MemoryWatch must stay 32 bytes (4 x u64)"
     );
 };
 
 /// The trend ring behind [`MemoryTrend`] and `HandleWatch`: one fixed
 /// window of `N` samples, oldest-overwritten, no clock and no allocation.
 ///
-/// A leak is a DERIVATIVE, not a level. A verdict exists only when the ring
+/// A leak is a derivative, not a level. A verdict exists only when the ring
 /// is full AND every sample is strictly greater than the one before it; the
 /// growth is then `newest - oldest`. One sample that fails to beat its
 /// predecessor clears the window, because a healthy process is allowed to
 /// oscillate (a collection, a tray collapse, a pool draining).
 ///
-/// Crate-internal on purpose: the public types that own a ring are
-/// [`MemoryTrend`] and [`crate::HandleWatch`], so there is exactly one way
-/// to ask "is this rising", not two.
+/// The public owners are [`MemoryTrend`] and [`crate::HandleWatch`]: the ring
+/// stays crate-internal so there is one way to ask "is this rising".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TrendRing<const N: usize> {
     ring: [u64; N],
@@ -316,9 +315,8 @@ impl<const N: usize> TrendRing<N> {
     }
 }
 
-/// One read of a [`TrendRing`] window. Crate-internal: the public owner of
-/// a ring is [`MemoryTrend`] / `crate::HandleWatch`, and it exposes the
-/// answer, not the ring.
+/// One read of a [`TrendRing`] window. The public owners expose the answer,
+/// not the ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct TrendWindow {
     /// Samples held (`N` once the ring has wrapped).
@@ -364,8 +362,7 @@ impl TrendWindow {
     }
 }
 
-/// Fewest samples an advisory slope may rest on. Below three a single noisy
-/// tick is extrapolated across the whole window and reads as a trend.
+/// Fewest samples an advisory slope may rest on.
 pub(crate) const ADVISORY_MIN_SAMPLES: usize = 3;
 
 /// Linear extrapolation of a partial window's growth to a full one:
@@ -491,10 +488,8 @@ pub const fn rate_kb_sec(growth_kb: u64, intervals: u64, sample_interval_ms: u64
 /// and where it is going ([`LeakClassification`]).
 ///
 /// One type on purpose. The level and the trend answer different questions,
-/// and a verdict that reported only one of them hid the other: a `Soft`
-/// level used to be handed back before the window was read, so a caller that
-/// trusted the single value never saw the rising ring underneath. [`level`]
-/// and [`trend`] are independent fields — read both, or use
+/// and both are computed on every call: the level never masks the trend.
+/// [`level`] and [`trend`] are independent fields — read both, or use
 /// [`is_pressured`](Self::is_pressured), which is true for either.
 ///
 /// [`level`]: Self::level
@@ -564,7 +559,7 @@ impl MemoryReport {
 
 /// Level and trend in one cold-path value: [`MemoryWatch`] answers "over
 /// budget yet", the ring answers "rising without a dip", and this owns both
-/// so a caller keeps ONE structure and asks ONE question.
+/// so a caller keeps one structure and asks one question.
 ///
 /// [`sample`](Self::sample) feeds the ring and hands back a [`MemoryReport`];
 /// [`verdict`](Self::verdict) re-reads the same report without feeding. Both
@@ -693,7 +688,7 @@ const _: () = {
     const EXPECTED: usize = 10 * 8 + 2 * core::mem::size_of::<usize>();
     assert!(
         core::mem::size_of::<TrendRing<10>>() == EXPECTED,
-        "CRITICAL: TrendRing<10> must stay 10 x u64 + 2 x usize"
+        "TrendRing<10> must stay 10 x u64 + 2 x usize"
     );
 };
 
@@ -1107,8 +1102,8 @@ mod tests {
         assert_eq!(trend.trip_kb(), 120);
 
         // The level fires on its own, and the trend stays readable: a Soft
-        // report over a still-rising ring shows BOTH halves (0.7 masked the
-        // trend behind the level; that is the trap this test pins).
+        // report over a still-rising ring shows both halves. The level must
+        // never mask the window.
         let soft = trend.sample(1_500);
         assert_eq!(soft.level, MemoryVerdict::Soft);
         assert_eq!(
