@@ -54,8 +54,8 @@ impl<'a, const RANK: u8> RankedNode<'a, RANK> {
 
     /// Cold snapshot of the wrapped node.
     #[must_use]
-    pub fn snapshot_v1(&self) -> Snapshot {
-        self.node.snapshot_v1()
+    pub fn snapshot(&self) -> Snapshot {
+        self.node.snapshot()
     }
 
     /// Hot-path counters of the wrapped node.
@@ -115,8 +115,8 @@ impl<'a> RankedEntry<'a> {
 
     /// Cold snapshot of the member node.
     #[must_use]
-    pub fn snapshot_v1(&self) -> Snapshot {
-        self.node.snapshot_v1()
+    pub fn snapshot(&self) -> Snapshot {
+        self.node.snapshot()
     }
 
     /// Hot-path counters of the member node.

@@ -36,7 +36,7 @@ fn snapshot_codec_round_trips() {
         g.commit();
     }
     node.report(FaultKind::StaleEpoch, 100, 100);
-    let snap = node.snapshot_v1_in(4);
+    let snap = node.snapshot_in(4);
     assert_eq!(snap.generation, 4);
     let bytes = snap.encode();
     assert_eq!(bytes.len(), SNAPSHOT_LEN);
@@ -111,7 +111,7 @@ fn a_hostile_tape_cursor_stays_inside_the_ring() {
 #[test]
 fn snapshot_rejects_tampering() {
     let node = SnubberNode::builder("tamper").build();
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let mut bytes = snap.encode();
     // Flip a payload byte: CRC must fail — and name itself `BadCrc`.
     bytes[42] ^= 0xFF;
@@ -151,7 +151,7 @@ fn snapshot_rejects_tampering() {
 }
 
 #[test]
-fn snapshot_v1_codec_roundtrip_with_catastrophic_anomalies() {
+fn snapshot_codec_roundtrip_with_catastrophic_anomalies() {
     let mut stats = SnubberStats::default();
     stats.reported[FaultKind::Panic.index()] = 3;
     stats.stale_epochs_rejected = 1;
@@ -238,7 +238,7 @@ fn anomalies_pin_each_verdict() {
 fn streaming_anomaly_scan_matches_the_vec_wrapper() {
     let node = SnubberNode::builder("stream").build();
     node.report(FaultKind::Panic, 1, 1);
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let policy = AnomalyPolicy::default();
 
     let collected = find_anomalies_for_snapshot(&snubber::NodeLabel::new("stream"), &snap, &policy);
@@ -259,7 +259,7 @@ fn streaming_anomaly_scan_matches_the_vec_wrapper() {
 fn diagnostic_line_and_health_render() {
     let node = SnubberNode::builder("worker").build();
     node.report(FaultKind::Panic, 1, 1);
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let policy = AnomalyPolicy::default();
     let hits = find_anomalies_for_snapshot(&snubber::NodeLabel::new("worker"), &snap, &policy);
     let cat = hits
@@ -425,7 +425,7 @@ fn pulse_stall_lands_in_snapshot_and_anomaly() {
     assert_eq!(node.stats().max_pulse_lag_ms, 2400);
 
     // Cold frame carries the trace (current-version roundtrip).
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     assert_eq!(snap.pulse_stalls, 2);
     assert_eq!(snap.max_pulse_lag_ms, 2400);
     let bytes = snap.encode();
@@ -556,7 +556,7 @@ fn print_health_smoke_does_not_panic_and_matches_write_health() {
     // `write_health` (it forwards to the same renderer).
     let node = SnubberNode::builder("print_health_probe").build();
     node.report(FaultKind::Panic, 1, 1);
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let policy = AnomalyPolicy::default();
     print_health(
         &snubber::NodeLabel::new("print_health_probe"),

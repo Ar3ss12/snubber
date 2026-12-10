@@ -106,9 +106,9 @@ snapshot row it names: an existence check alone let
 | `pool.expired_lanes(lease)` (4 lanes) | Layer 4 (`std`, cold) | **~515 ns** | One sweep over four silent pipes: `expired()` and `idle_ms()` each take the lane state lock, so an expired lane costs two locks and two clock reads, and four pushes grow the result `Vec` through three allocations — 128 ns per lane. No child process is touched. This row read 5.4 ns until 2026-10-30: that was `SnubberGuard::new` + `commit`'s number, borrowed by a doc that only checked the value existed somewhere |
 | `run_supervised_guard_with_memory` | Layer 4 (`std`) | structural: 1 sampler call / 10 ms tick | Soft logs `MEMORY_DRAIN`; hard `kill()` without draining (`DeathCause::MemoryLimit`) |
 | `enter_auto_profiled` + `checkpoint_timed` + `commit_profiled` | Layer 2 (`std`, opt-in) | structural: 1 `Box` + 1 clock/stage | Stage wall/CPU breakdown; default `enter*` reads no profile clock |
-| `snapshot_v1.encode()` | Layer 5 (`core`) | **~1.12 µs** | 512-byte zero-allocation snapshot CRC32 codec |
-| `snapshot_v1.decode()` | Layer 5 (`core`) | **~1.10 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both |
-| `snapshot_v1.diff (counter deltas)` | Layer 5 (`core`) | **~23.3 ns** | `before.diff(&after)` over a full snapshot pair: pure `Copy` integer subtract-and-saturate, no allocation |
+| `snapshot.encode()` | Layer 5 (`core`) | **~1.12 µs** | 512-byte zero-allocation snapshot CRC32 codec |
+| `snapshot.decode()` | Layer 5 (`core`) | **~1.10 µs** | The cold read back: frame parse plus the CRC32 re-check over the same 512 B; encode and decode cost the same because one CRC pass dominates both |
+| `snapshot.diff (counter deltas)` | Layer 5 (`core`) | **~23.3 ns** | `before.diff(&after)` over a full snapshot pair: pure `Copy` integer subtract-and-saturate, no allocation |
 | `write_triage(card)` | Layer 5 (`std`, cold) | **~661 ns** | One ASCII verdict card into a `String` (`fmt::Write`), the same call the exit triage file makes |
 | `write_triage_node(card + live columns)` | Layer 5 (`std`, cold) | **~827 ns** | The live triage card: the ASCII verdict card PLUS the node's own columns (compensated / uncompensated deliveries, unfinished teardowns) -- CRIT when the protection broke |
 | `find_anomalies_for_node (the node-level gate)` | Layer 5 (`std`, cold) | **~77 ns** | The NODE-level scan: the snapshot verdict PLUS the node's own live columns -- the gate that can SEE what the fixed 512-byte wire frame cannot carry |
@@ -124,7 +124,7 @@ snapshot row it names: an existence check alone let
 | `NodeName::Owned` clone | Layer 2 (`alloc`) | **~10 ns** | One `Arc<str>` increment |
 | `NodeName::as_str` | Layer 2 (`alloc`) | **~1.0 ns** | Deref to the borrowed str; no copy, no allocation |
 | `NodeLabel::new` (visible prefix + FNV-1a of the full name) | Layer 5 (`core`) | **~33.0 ns** | The 0.8 telemetry name: the visible prefix (23 bytes, cut on a char boundary) plus an FNV-1a of the FULL name, so a long runtime name stays readable AND unique. Fixed size, no allocation |
-| `snapshot_v1()` + `find_anomalies()` | Layer 5 (cold) | structural: 512 B, CRC32 | Zero-allocation telemetry; `assert_no_anomalies!()` CI gate. The frame codec itself is the `encode`/`decode` rows above |
+| `snapshot()` + `find_anomalies()` | Layer 5 (cold) | structural: 512 B, CRC32 | Zero-allocation telemetry; `assert_no_anomalies!()` CI gate. The frame codec itself is the `encode`/`decode` rows above |
 | `memory_limits(soft, hard)` + admission | Layer 2 (`std`) | structural: 1 relaxed load | Over soft → `EnterError::MemoryPressure` without taking the mutex |
 
 **Why the shape, not just the numbers.** The User Guide argues the four
@@ -186,7 +186,7 @@ noise floor, named.
 | Layer 5 (`std`, cold) | `write_triage_node(card + live columns)` |~818.0 ns|~844.9 ns|~991.5 ns|~991.5 ns|
 | Layer 5 (`std`, cold) | `diagnostic_line (FNV-1a verdict hash)` |~307.9 ns|~315.4 ns|~343.4 ns|~343.4 ns|
 | Layer 5 (`std`, cold) | `find_anomalies_for_node (the node-level gate)` |~76.1 ns|~78.1 ns|~83.1 ns|~83.1 ns|
-| Layer 5 (`core`) | `snapshot_v1.encode()` |~1.12 µs|~1.13 µs|~1.16 µs|~1.16 µs|
+| Layer 5 (`core`) | `snapshot.encode()` |~1.12 µs|~1.13 µs|~1.16 µs|~1.16 µs|
 
 Read the group, never a single row: the lock-free fast path's p99 sits
 11.7 % above its median (102.0 ns against 91.3 ns), while the contended

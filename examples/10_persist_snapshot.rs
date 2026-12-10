@@ -22,7 +22,7 @@ fn main() -> std::io::Result<()> {
 
     let node = SnubberNode::builder("persist_demo").build();
     let _: Result<(), snubber::SnubberError<&'static str>> = node.scoped(|| {}, || Ok(()));
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     persist_snapshot(&path, &snap)?;
 
     let bytes: [u8; snubber::SNAPSHOT_LEN] = std::fs::read(&path)?

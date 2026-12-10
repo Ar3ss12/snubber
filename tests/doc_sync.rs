@@ -2349,8 +2349,9 @@ fn test_guide_has_no_release_history() {
         let tail = &guide[at + 1..];
         let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
-            // A TOKEN, not a fragment: `snapshot_v1()` is an API name, not a
-            // version claim, so the boundaries must hold on both sides.
+            // A TOKEN, not a fragment: an API name that merely CONTAINS a
+            // digit is a name, not a version claim, so the boundaries must
+            // hold on both sides.
             let before: String = guide[..at]
                 .chars()
                 .rev()

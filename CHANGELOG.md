@@ -604,8 +604,8 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
     number followed by "ms" (a DURATION), and a NEW scanner rejects every
     version-shaped token that is not on a NAMED allowlist -- the Linux
     feature ("cgroup v2") and the crate's own current wire version. An
-    API name that merely CONTAINS a digit (`snapshot_v1()`) is a token,
-    not a claim.
+    API name that merely CONTAINS a digit (`snapshot_v1()`, the name this
+    release removes) is a token, not a claim.
   - The snapshot version is now named exactly ONCE in the guide: one
     current number, everywhere.
 
@@ -967,16 +967,20 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   the test module's `#[allow]` now names only the lint it suppresses
   (`clippy::unwrap_used`; the tests call `unwrap()` and nothing else).
 
-- **`snapshot_v1()` KEEPS ITS NAME IN 0.10.x; THE LIST FOR 0.11 NAMES THE
-  RENAME.** The type is `Snapshot` again (the `SnapshotV1` rename is declared
-  in this section), but four public methods still carry the old token:
-  `SnubberNode::snapshot_v1`, `SnubberNode::snapshot_v1_in`,
-  `RankedNode::snapshot_v1` and `RankedEntry::snapshot_v1`. The 0.10.x line
-  keeps the name, so the rename is recorded instead of done: `snapshot()`
-  and `snapshot_in(generation)` for 0.11 / 1.0, with the api-breaks block
-  naming them (the surface gate compares the working tree against the last
-  release tag, so an undeclared rename is RED) and the guide, the
-  benchmarks, the examples and the benches travelling with the same token.
+- **`snapshot_v1()` IS RENAMED, AND THE BREAK IS DECLARED.** The type is
+  `Snapshot` again (the `SnapshotV1` rename is declared in this section), but
+  four public methods still carried the old token -- the last of them. They do
+  not any more: `SnubberNode::snapshot_v1` is now `snapshot()`,
+  `SnubberNode::snapshot_v1_in` is now `snapshot_in(generation)`, and the two
+  forwarders on `RankedNode` and `RankedEntry` are `snapshot()` too. A rename
+  of a public method is a BREAK, so this section's api-breaks block names the
+  four old methods -- the surface gate compares the working tree against the
+  last release tag, and an undeclared rename is RED. The bench LABELS travel
+  with the rename: the published rows in BENCHMARKS.md now name the method
+  that exists. The criterion KEYS do not move -- a key is the measurement
+  identity, and the saved estimates under `target/criterion/` still carry
+  them, exactly like the erased API's `contended_erased_holding_threads_6`
+  key carries a name that is gone.
 
 ### Breaking changes
 
@@ -1119,6 +1123,10 @@ SlotPermit
 LeasePermit
 LeaseDelivery::permit
 AsyncResource::into_inner
+SnubberNode::snapshot_v1
+SnubberNode::snapshot_v1_in
+RankedNode::snapshot_v1
+RankedEntry::snapshot_v1
 -->
 
 ### Test count

@@ -79,8 +79,8 @@ the unconditional clock read.
 **2026-10-30.** Two new bench groups were measured that had been published
 as structure only: the watchdogs (`MemoryTrend::sample`,
 `MemoryTrend::verdict`, `HandleWatch::sample`, `jitter_ms`,
-`AimdLimit`) and the cold evidence (`FlightTape`, `snapshot_v1.decode`,
-`snapshot_v1.diff`, `write_triage`, `RankedSet::insert`). The exporter
+`AimdLimit`) and the cold evidence (`FlightTape`, `snapshot.decode`,
+`snapshot.diff`, `write_triage`, `RankedSet::insert`). The exporter
 label map went from 52 keys to 64. Five rows moved enough to be more than
 noise: `arm_probe_auto + commit` 205.4 -> 168.2 ns (the admission kind
 moved into the guard's type, so the probe path no longer branches on it),

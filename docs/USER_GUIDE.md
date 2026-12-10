@@ -3393,7 +3393,7 @@ fn scheduler_under_load_stays_clean() {
 ```rust
 use snubber::{AnomalyPolicy, print_health};
 
-let snap = node.snapshot_v1(); // cold 512 B snapshot, cached
+let snap = node.snapshot(); // cold 512 B snapshot, cached
 let policy = AnomalyPolicy::default(); // 15% bottleneck / 30% flood / min 100
 print_health("worker", &snap, &policy);
 // [protection pulse] node="worker"
@@ -3406,12 +3406,12 @@ print_health("worker", &snap, &policy);
 ### Filter 3 — production (`app.snub` + one-line diagnosis)
 
 The crate never touches the filesystem — your app owns the flusher
-thread (e.g. `snapshot_v1_in(gen)` → `encode()` → tmp + rename every 10 s →
+thread (e.g. `snapshot_in(gen)` → `encode()` → tmp + rename every 10 s →
 `decode()` + `find_anomalies()` on boot). Fill the tape on the same pass, so
 the file keeps the sequence that led to the state:
 
 ```rust
-let mut snap = node.snapshot_v1_in(generation);
+let mut snap = node.snapshot_in(generation);
 snap.tape.record_code(epoch, task_id, op_code); // last six events, order kept
 let frame = snap.encode();                      // 512 B, CRC covers the tape
 ```
@@ -3429,9 +3429,9 @@ hash over the counters plus the verdict. The first argument is the
 ### Snapshot diff: what changed since the last sample
 
 ```rust
-let before = node.snapshot_v1();
+let before = node.snapshot();
 // ... 10 s later ...
-let after = node.snapshot_v1();
+let after = node.snapshot();
 
 let diff = before.diff(&after); // every field saturating: restarts yield zeros
 assert!(!diff.is_empty());
@@ -3525,7 +3525,7 @@ for entry in stop.iter() {
   never evicts, because the member that vanished is the node the loop
   forgets to stop. Size `CAP` for the topology, not for the traffic.
 * `iter()`, `get(index)`, `len()`, `capacity()`, `clear()`; `RankedNode` and
-  `RankedEntry` forward `name()`, `snapshot_v1()` and `stats()`.
+  `RankedEntry` forward `name()`, `snapshot()` and `stats()`.
 
 ### Flight tape (`FlightTape<N>`)
 
@@ -3883,7 +3883,7 @@ the chapter map above.
 | `PoolLane::allow_rollback_opcodes(list)` / `unauthorized_opcodes()` | 4 / std | one `Arc<[u32]>` read outside the lane lock | The lane's own vocabulary: a token whose opcode is not in the list is refused, counted and kept — the parent never runs a command the lane was not authorized to run |
 | `StateDigest::get_u32 / get_u64 / get_bytes` | 4 / core | `Option`, no allocation | Bound-checked readers for the opaque digest: a field that does not fit yields `None`, never a wrapped value — the app owns the layout, so the app checks the bounds |
 | `ProcessToken::commit(task)` / `from_bytes` / `to_bytes` | 4 / core | `commit` is `const` | 44-byte wire frame with a CRC32 seal in the payload tail, no allocation |
-| `node.snapshot_v1()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
+| `node.snapshot()` + `encode()` | 5 / cold | 512 B, CRC32 | Crash-safe persistence, app-owned flush thread |
 | `find_anomalies()` / `assert_no_anomalies!` | 5 / cold | pure `u128` math | CI gate + diagnostics console + `[DIAG 0x…]` bug reports |
 | `NodeSet` set | 5 / cold | explicit `&Node` list + saturating aggregates | Multi-node pulse, never a `static` |
 | `RankedSet<CAP>::insert(RankedNode::<R>::new(node))` | 5 / cold | fixed `[Option<RankedEntry>; CAP]` | Teardown order pinned by `const RANK` (higher stops first, ties stable) |

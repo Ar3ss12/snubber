@@ -593,13 +593,13 @@ impl SnubberNode {
 
     /// Cold 512 B snapshot of this node (`Snapshot`, generation 0).
     /// For supervised lineages prefer
-    /// `snapshot_v1_in(generation)`. Cold path — snapshot rarely.
-    pub fn snapshot_v1(&self) -> crate::Snapshot {
-        self.snapshot_v1_in(0)
+    /// `snapshot_in(generation)`. Cold path — snapshot rarely.
+    pub fn snapshot(&self) -> crate::Snapshot {
+        self.snapshot_in(0)
     }
 
     /// Cold 512 B snapshot stamped with the supervisor generation.
-    pub fn snapshot_v1_in(&self, generation: u64) -> crate::Snapshot {
+    pub fn snapshot_in(&self, generation: u64) -> crate::Snapshot {
         let stats = self.stats();
         let mut snap = crate::Snapshot::from_stats(&stats, generation);
         // The NAME rides with the counters: a post-mortem dump says which

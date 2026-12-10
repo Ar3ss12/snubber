@@ -360,7 +360,7 @@ fn the_node_gate_sees_what_the_wire_frame_cannot_carry() {
 
     // The snapshot is a FIXED wire frame: it cannot carry the column, so
     // the cold scan reads clean.
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let cold = find_anomalies_for_snapshot(&node.name().label(), &snap, &AnomalyPolicy::default());
     assert!(
         cold.is_empty(),

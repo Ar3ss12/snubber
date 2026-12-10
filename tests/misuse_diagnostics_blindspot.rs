@@ -58,7 +58,7 @@ fn node_with_a_broken_compensation() -> SnubberNode {
 #[test]
 fn the_snapshot_card_says_the_live_columns_were_not_read() {
     let node = node_with_a_broken_compensation();
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     let mut card = String::new();
     write_triage(&mut card, &node.name().label(), &snap).expect("render");
 
@@ -77,12 +77,7 @@ fn the_node_card_reads_crit_where_the_snapshot_card_reads_ok() {
     let node = node_with_a_broken_compensation();
 
     let mut snapshot_card = String::new();
-    write_triage(
-        &mut snapshot_card,
-        &node.name().label(),
-        &node.snapshot_v1(),
-    )
-    .expect("render");
+    write_triage(&mut snapshot_card, &node.name().label(), &node.snapshot()).expect("render");
     assert!(
         snapshot_card.contains("verdict=OK"),
         "the fixed frame cannot carry the live columns: {snapshot_card}"
@@ -106,7 +101,7 @@ fn the_cold_scan_cannot_see_a_broken_compensation() {
     let policy = AnomalyPolicy::default();
 
     let from_snapshot =
-        find_anomalies_for_snapshot(&node.name().label(), &node.snapshot_v1(), &policy);
+        find_anomalies_for_snapshot(&node.name().label(), &node.snapshot(), &policy);
     assert!(
         from_snapshot.is_empty(),
         "the cold scan reads a shipped artifact: the live columns are not in it"
@@ -134,7 +129,7 @@ fn the_pulse_console_reads_zero_breaches_on_a_broken_node() {
     write_health(
         &mut pulse,
         &node.name().label(),
-        &node.snapshot_v1(),
+        &node.snapshot(),
         &AnomalyPolicy::default(),
     )
     .expect("render");

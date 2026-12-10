@@ -138,7 +138,7 @@ fn queue_gauges_ride_the_snapshot() {
     assert!(poll_once(&mut parked).is_pending());
 
     node.note_memory_kb(120);
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     assert_eq!(snap.queue_depth, 1);
     assert_eq!(snap.queue_capacity, 8);
     assert_eq!(snap.memory_used_kb, 120);

@@ -431,7 +431,7 @@ fn bench_layer4_layer5(c: &mut Criterion) {
     g.bench_function("snapshot_v1_encode_crc", |b| {
         let node = SnubberNode::builder("bench_snap").build();
         let _ = node.enter_auto(|| {}).map(|g| g.commit());
-        let snap = node.snapshot_v1();
+        let snap = node.snapshot();
         b.iter(|| black_box(snap.encode()));
     });
 
@@ -1375,21 +1375,21 @@ fn bench_cold_evidence(c: &mut Criterion) {
     g.bench_function("snapshot_v1_decode", |b| {
         let node = SnubberNode::builder("bench/decode").build();
         let _ = node.enter_auto(|| {}).map(|guard| guard.commit());
-        let bytes = node.snapshot_v1().encode();
+        let bytes = node.snapshot().encode();
         b.iter(|| black_box(Snapshot::decode(black_box(&bytes))));
     });
 
     // Counter deltas between two samples, on two snapshots taken in setup:
-    // the fold alone, without the `snapshot_v1()` lock cost beside it.
+    // the fold alone, without the `snapshot()` lock cost beside it.
     g.bench_function("snapshot_v1_diff", |b| {
         let node = SnubberNode::builder("bench/diff").build();
-        let before = node.snapshot_v1();
+        let before = node.snapshot();
         for _ in 0..1_000 {
             if let Ok(guard) = node.enter_auto(|| {}) {
                 guard.commit();
             }
         }
-        let after = node.snapshot_v1();
+        let after = node.snapshot();
         b.iter(|| black_box(before.diff(&after)));
     });
 
@@ -1403,7 +1403,7 @@ fn bench_cold_evidence(c: &mut Criterion) {
                 guard.commit();
             }
         }
-        let snap = node.snapshot_v1();
+        let snap = node.snapshot();
         let mut card = String::with_capacity(SNAPSHOT_LEN * 4);
         b.iter(|| {
             card.clear();
@@ -1485,7 +1485,7 @@ fn bench_cold_evidence(c: &mut Criterion) {
     // measured API (declared in the hygiene gate).
     let diag_node = SnubberNode::builder("bench/diag").build();
     let diag_label = snubber::NodeLabel::new("bench/diag");
-    let diag_snap = diag_node.snapshot_v1();
+    let diag_snap = diag_node.snapshot();
     let diag_anomaly = snubber::Anomaly {
         kind: snubber::AnomalyKind::Bottleneck,
         node: diag_label,

@@ -80,7 +80,7 @@ fn a_multi_byte_name_is_cut_on_a_char_boundary() {
 #[test]
 fn the_frame_carries_the_node_name() {
     let node = SnubberNode::builder("shard-07").build();
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     assert_eq!(snap.node_label.as_str(), "shard-07");
 
     let bytes = snap.encode();
@@ -118,7 +118,7 @@ fn a_runtime_named_node_is_visible_wherever_it_is_mentioned() {
         .build();
     node.report(FaultKind::Panic, 1, 1);
 
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     assert_eq!(
         snap.node_label.as_str(),
         "shard-07",

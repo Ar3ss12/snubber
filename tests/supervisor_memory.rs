@@ -167,7 +167,7 @@ fn hard_limit_terminates_without_draining() {
         .build();
     assert_eq!(node.note_memory_kb(150), MemoryVerdict::Soft);
     assert_eq!(node.note_memory_kb(400), MemoryVerdict::Hard);
-    let snap = node.snapshot_v1();
+    let snap = node.snapshot();
     assert_eq!(
         (
             snap.memory_pressure,

@@ -917,7 +917,7 @@ pub fn scan_anomalies_for_node<F: FnMut(Anomaly)>(
     policy: &AnomalyPolicy,
     mut sink: F,
 ) {
-    scan_anomalies_for_snapshot(label, &node.snapshot_v1(), policy, &mut sink);
+    scan_anomalies_for_snapshot(label, &node.snapshot(), policy, &mut sink);
     // A compensation the reaper never PROVED: the transaction may still
     // be live in the world.
     let uncompensated = node.uncompensated_deliveries();
@@ -1322,7 +1322,7 @@ pub fn write_triage_node(w: &mut impl fmt::Write, node: &SnubberNode) -> fmt::Re
     write_triage_core(
         w,
         &node.name().label(),
-        &node.snapshot_v1(),
+        &node.snapshot(),
         Some(&live),
         Some(&tickets),
     )
@@ -1589,7 +1589,7 @@ impl<'a> NodeSet<'a> {
     pub fn snapshots(&self) -> Vec<(NodeLabel, Snapshot)> {
         self.nodes
             .iter()
-            .map(|(label, node)| (*label, node.snapshot_v1()))
+            .map(|(label, node)| (*label, node.snapshot()))
             .collect()
     }
 

@@ -110,7 +110,7 @@ fn main() {
     set.register_as(NodeLabel::new("relay"), &relay);
     let all = set.find_all_anomalies(&AnomalyPolicy::default());
     assert!(!all.is_empty(), "the set finds the payments anomaly");
-    let snapshot = node.snapshot_v1();
+    let snapshot = node.snapshot();
     for anomaly in &all {
         println!("{}", diagnostic_line(&anomaly.node, anomaly, &snapshot));
     }
