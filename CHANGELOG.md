@@ -282,6 +282,41 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE PULSE'S WIDTH WAS A FALSE CLAIM ON EVERY TARGET WITHOUT 64-BIT
+  ATOMICS.** `WorkerPulse` is one `AtomicU64` (8 B) where 64-bit CAS
+  exists and one `AtomicU32` (4 B) where it does not -- the crate's own
+  compile-time assert says so -- but the unit test hardcoded 8, so on
+  `thumbv6m`/`thumbv7em` (ARMv6-M / ARMv7-M carry no 64-bit CAS) the
+  assertion is FALSE. MEASURED on the crate's own bare-metal CI target:
+  `cargo check --no-default-features --target thumbv7em-none-eabihf`
+  with the old expectation asserted ->
+  `error[E0080]: evaluation panicked` (the width there is 4). MEASURED
+  as a runtime failure with the 32-bit pulse substituted on the host:
+  `pulse_stays_eight_bytes ... FAILED ... left: 4, right: 8`. The test
+  now follows the target's atomics, and the width is no longer claimed
+  as a contract.
+  - The `i686` 32-bit lane did NOT catch it: x86 has `cmpxchg8b`, so
+    `target_has_atomic = "64"` is TRUE there and the pulse is 8 B. The
+    4 B branch is compile-checked on `thumbv7em` by CI, but its tests
+    never RUN there (bare metal has no test harness) -- the defect was
+    invisible to every gate.
+  - The `WorkerPulse` docstring claimed an "8-byte worker heartbeat" on
+    every target; it now names the width the target gives.
+- **THE CLOCK MODULE POINTED AT A FILE THAT SAYS SOMETHING ELSE.**
+  `src/clock.rs` claimed "the application provides the tick source and
+  the CPU-time source (see the `contract.rs` boundary)" -- and
+  `src/contract.rs` owns the ROLLBACK contract test helpers, not the
+  clock boundary. The pointer is gone.
+  - The `RollbackStall` variant carried the diary entry "Declared last
+    on purpose: appending keeps every pre-existing discriminant ...".
+    The LAW it carries (the discriminant order is append-only, so the
+    `as` value of every existing variant stays where it was) now sits
+    ONCE, on the enum that defines it.
+  - The `IdlePark` docstring held nine lines of ARM lecture
+    (`SCB.SCR.SEVONPEND`, the Event register, `is_empty()` -> `wfe`).
+    The trap survives in three lines: a firmware `wfe` park needs
+    `SEVONPEND` or an explicit `SEV`, or it can lose the wakeup.
+
 - **THE API GATE DECLARED THE WRONG DIFF.** Gate 6 diffs the working tree
   against the last release TAG, but it read the api-breaks declaration from
   the section NAMED BY THE MANIFEST -- and the manifest still carries the

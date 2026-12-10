@@ -746,7 +746,7 @@ Wall-clock timeouts cannot tell a hot `loop {}` spin from a thread
 blocked in a syscall: both blow the wall lease. The hang layer adds a
 second signal — thread CPU time — and a third circuit: a silence ceiling
 that names an eternal deadlock instead of an eternal `SleepBlocked`. An
-8-byte heartbeat completes the layer. All math is
+8-byte heartbeat (4 B without 64-bit CAS) completes the layer. All math is
 `core` + `Copy` (`src/clock.rs`, no `unsafe`, no `std`); OS backends
 (`GetThreadTimes`, `clock_gettime`, `DWT_CYCCNT`) live in your app.
 
@@ -3805,7 +3805,7 @@ the chapter map above.
 | `SnubberGuard::new` | 1 / core | stack move + owned-field drop | Single function synchronous rollback |
 | `EpochGate::observe` | 1 / core | 2-D generation + monotonic epoch filter | Monotonic ordering & reboot re-handshake |
 | `classify_stall(wall, cpu, wb, cb)` / `classify_stall_ceiling(.., ceiling)` | 1.5 / core | const math, no clock reads | spin vs sleep vs deadlock verdict from one sample pair (+ silence ceiling) |
-| `WorkerPulse::kick` + `PulseWatch::observe` | 1.5 / core | 8 B, 1 atomic store | Heartbeat: missed pulse = de-energize past thread, never kill it |
+| `WorkerPulse::kick` + `PulseWatch::observe` | 1.5 / core | 8 B (4 B without 64-bit CAS), 1 atomic store | Heartbeat: missed pulse = de-energize past thread, never kill it |
 | `SystemClock` (`MonotonicMs`) | 1.5 / `std` | 1 `Instant` read | Boot-relative monotonic ms |
 | `node.cpu_budget_ms(n)` + `node.stall_ceiling_ms(n)` + `guard.with_cpu_sampler(f)` | 1.5 / std | 1 fn call at arming | CPU-spin budget + silence ceiling |
 | `guard.with_cpu_sampler_shared(Arc<dyn Fn() -> u64 + Send + Sync + UnwindSafe + RefUnwindSafe>)` | 1.5 / std | +16 B inside the 336 B guard (the `Arc<dyn Fn>` fat pointer) | Same verdicts for per-thread state (thread handle, worker counter) |

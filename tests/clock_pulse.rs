@@ -2,8 +2,8 @@
 //!
 //! Tripwire for the hang-protection layer (`src/clock.rs` + guard CPU
 //! budget): wall time never jumps on NTP edits, hot spins classify as
-//! `CpuSpin`, sleeps classify as `SleepBlocked`, and the 8-byte pulse
-//! times out on a frozen tick.
+//! `CpuSpin`, sleeps classify as `SleepBlocked`, and the pulse times
+//! out on a frozen tick.
 
 use snubber::{
     classify_stall, MonotonicMs, PulseWatch, SnubberNode, StallKind, SystemClock, TimeoutCheck,
@@ -171,8 +171,13 @@ fn short_pause_under_ceiling_stays_plain_timeout() {
 }
 
 #[test]
-fn worker_pulse_stays_eight_bytes_and_times_out() {
+fn worker_pulse_times_out_on_a_frozen_tick() {
+    // The width follows the target's atomics: 8 B with a 64-bit CAS, 4 B
+    // without one (ARMv6-M / ARMv7-M).
+    #[cfg(target_has_atomic = "64")]
     assert_eq!(core::mem::size_of::<WorkerPulse>(), 8);
+    #[cfg(not(target_has_atomic = "64"))]
+    assert_eq!(core::mem::size_of::<WorkerPulse>(), 4);
     let pulse = WorkerPulse::new();
     let mut watch = PulseWatch::new(10);
     assert!(watch.observe(pulse.tick(), 1000));

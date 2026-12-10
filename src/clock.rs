@@ -3,7 +3,7 @@
 //! daemons share one decision language.
 //!
 //! The crate owns NO clock backend: the application provides the tick
-//! source and the CPU-time source (see the `contract.rs` boundary).
+//! source and the CPU-time source.
 
 #[cfg(not(target_has_atomic = "64"))]
 use core::sync::atomic::AtomicU32;
@@ -45,6 +45,9 @@ pub trait CpuClock: Copy {
 
 /// Stall verdict from one `(wall_delta, cpu_delta)` sample pair.
 /// Pure `const` math — no clock reads, no syscalls.
+///
+/// The discriminant order is append-only: a new variant is declared
+/// last, so the `as` value of every existing variant stays where it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StallKind {
@@ -65,9 +68,6 @@ pub enum StallKind {
     /// A rollback body ran past its armed budget. Produced ONLY by
     /// [`classify_rollback`] — never by [`classify_stall`], which sees a
     /// guard's `(wall, cpu)` pair and nothing about rollback bodies.
-    /// Declared last on purpose: appending keeps every pre-existing
-    /// discriminant (and therefore the wire/`as` value of each variant)
-    /// where it was before this variant existed.
     RollbackStall,
 }
 /// Classify one stall sample.
@@ -146,9 +146,12 @@ pub const fn classify_rollback(elapsed_ms: u64, budget_ms: u64) -> StallKind {
     }
 }
 
-/// 8-byte worker heartbeat: the worker calls [`WorkerPulse::kick`] once
-/// per loop iteration (one `Release` store); an independent watcher
-/// observes via [`PulseWatch`].
+/// Worker heartbeat: the worker calls [`WorkerPulse::kick`] once per
+/// loop iteration (one `Release` store); an independent watcher observes
+/// via [`PulseWatch`].
+///
+/// The width follows the target: one `AtomicU64` (8 B) where 64-bit CAS
+/// exists, one `AtomicU32` (4 B) where it does not.
 ///
 /// The watcher MUST NOT kill the worker thread or drop its guard from
 /// outside (poisoned mutexes, leaked allocator state). On a missed pulse
@@ -272,14 +275,10 @@ impl WdtSink for NoWdt {
 ///   until an ISR lands). The `unsafe` `cortex_m::asm::wfi()` /
 ///   `cortex_m::asm::wfe()` call lives in YOUR app impl, never here.
 ///
-/// `wfe` contract: correct only with `SCB.SCR.SEVONPEND = 1` (every
-/// exception entry to pending sets the Event register) or with an
-/// explicit `SEV` at the end of each ISR. With the reset value
-/// `SEVONPEND = 0` an ISR that returns without `SEV` leaves Event = 0,
-/// so `is_empty()` → `wfe` loses the wakeup and sleeps until the next
-/// unrelated event. `SEVONPEND` is privileged: set it once at firmware
-/// boot (app side). Any wakeup may be spurious — the caller always
-/// re-checks its directive and bridge after `park()` returns.
+/// A firmware `wfe` park needs `SEVONPEND` (or an explicit `SEV` at
+/// each ISR), or it can lose the wakeup — the app side owns that
+/// register. Any wakeup may be spurious: the caller always re-checks
+/// its directive and bridge after `park()` returns.
 ///
 /// Default `park` spins once (`core::hint::spin_loop`) so a bare
 /// `core`-only target compiles with zero platform code; real firmware
@@ -366,8 +365,14 @@ mod unit_tests {
         assert!(watch.observe(pulse.tick(), 5000));
     }
 
+    // The width follows the target's atomics: 8 B with a 64-bit CAS, 4 B
+    // without one (ARMv6-M / ARMv7-M). The pulse is one atomic store
+    // either way, so the width is not a contract.
     #[test]
-    fn pulse_stays_eight_bytes() {
+    fn pulse_width_follows_the_target_atomics() {
+        #[cfg(target_has_atomic = "64")]
         assert_eq!(core::mem::size_of::<WorkerPulse>(), 8);
+        #[cfg(not(target_has_atomic = "64"))]
+        assert_eq!(core::mem::size_of::<WorkerPulse>(), 4);
     }
 }
