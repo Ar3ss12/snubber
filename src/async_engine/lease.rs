@@ -1,4 +1,4 @@
-//! Bounded lease channel: an honest, never-blocking mailbox, zero deps.
+//! lease.rs — Bounded lease channel: an honest, never-blocking mailbox, zero deps.
 //!
 //! The mailbox is OURS, not `std::sync::mpsc`: a reaper that waits for a
 //! death must be able to WAIT without a spin, without a sleep and without

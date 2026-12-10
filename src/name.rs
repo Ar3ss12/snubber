@@ -1,15 +1,8 @@
-//! Node identity: a compile-time label or an `alloc`-shared dynamic one.
+//! name.rs — node identity: a compile-time label or an alloc-shared dynamic
+//! one.
 //!
-//! [`NodeName::Static`] is the zero-allocation default that every existing
-//! call site produces from a `&'static str`. [`NodeName::Owned`] carries an
-//! `Arc<str>` for nodes named at runtime (per-tenant shards, PID-suffixed
-//! workers, test fixtures). Cloning is one atomic increment on the owned
-//! arm and a plain fat-pointer copy on the static arm.
-//!
-//! Hot telemetry frames (`Snapshot`, `FlightSlot`, `Anomaly`, wire
-//! headers) stay `Copy` and `&'static str`; only the cold identity carried
-//! by [`FaultRecord`](crate::FaultRecord) and
-//! [`SnubberNode::name`](crate::SnubberNode::name) is dynamic.
+//! Hot telemetry frames stay `Copy` and `&'static str`; only the cold
+//! identity carried by `FaultRecord` and `SnubberNode::name` is dynamic.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};

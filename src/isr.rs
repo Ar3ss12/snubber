@@ -1,23 +1,16 @@
-//! ISR bridge: lock-free SPSC signal ring from a hardware interrupt
-//! to the main loop (`core`, no `std`, no `alloc`, no `unsafe`).
+//! isr.rs — the lock-free SPSC ring from an interrupt to the main loop:
+//! 16 slots, and the emergency trips bypass the ring.
 //!
-//! Why atomics-only: a generic `T` ring needs `UnsafeCell<T>`, which
-//! needs `unsafe` — forbidden in this crate. The cell here is a flat
-//! [`AtomicU32`] (`opcode | reason | value`), so every op is safe Rust.
-//! `head`/`tail` are [`AtomicU8`]: on Cortex-M0 (no `LDREX`/`STREX`)
-//! byte `LDRB`/`STRB` is still single-copy atomic on the bus, and the
-//! SPSC contract (ISR writes `head` only, main writes `tail` only)
-//! needs no CAS at all — no `cpsid i`, no missed alarms.
+//! FORMAT CONTRACT: 16 slots is the published ceiling — the mask, the
+//! `u8` head/tail counters and the firmware-side producer all assume it.
+//! SPSC CONTRACT: the ISR owns `head`, the main loop owns `tail`; two
+//! producers on one bridge corrupt the ring regardless of the atomics.
 //!
-//! Layout: head (1 B) + 16 cells x 4 B + tail (1 B) + trip latch
-//! (4 B) + shed counter (2 B) = 80 B static RAM (with align pads).
-//! Push from ISR: ~2 bus cycles. Pop in the main loop, then
-//! `guard.abort("hardware_isr_trip")` / `pulse.kick()` per opcode.
-//!
-//! Emergency trips bypass the ring through `trip_word` (bit N =
-//! sensor N): `trip()` from the ISR, `take_trips()` (swap, never
-//! load+clear) in the main loop BEFORE draining the ring.
-//! A `Full` ring increments `shed` (telemetry dropped, trips safe).
+//! `head` is published with `Release` and read with `Acquire` — the
+//! cell write rides that pair. Trips bypass the ring (`trip_word`):
+//! `trip()` from the ISR, `take_trips()` (swap, never load+clear) in
+//! the main loop BEFORE draining the ring. A `Full` ring increments
+//! `shed`.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 

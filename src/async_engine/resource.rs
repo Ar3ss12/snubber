@@ -1,4 +1,4 @@
-//! The typed hand-off: a resource that survives a cancelled stack.
+//! resource.rs — The typed hand-off: a resource that survives a cancelled stack.
 //!
 //! # The law: the guard owns the TRANSACTION, not the RESOURCE
 //!

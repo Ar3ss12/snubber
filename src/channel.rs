@@ -1,23 +1,19 @@
-//! Single-entry channel gateway: multiple senders, one receiver.
+//! channel.rs — the single-entry gateway: many senders, one receiver, and
+//! the depth latch that paces the producers.
 //!
-//! Contract: senders enqueue an intent into a bounded channel (one
-//! `try_send`: no allocation, no lock, no block) and return immediately.
-//! The receiver loop dequeues in order and mutates state in exactly one
-//! place, inside the admission boundary.
+//! A send is ONE `try_send`: no allocation, no lock, no block. The
+//! receiver dequeues in order and mutates state in exactly one place,
+//! inside the admission boundary.
 //!
-//! Rejection is synchronous and non-blocking:
-//! * hard saturation: `GatewaySender::send()` returns
-//!   `Err(GatewaySendError::Full)`;
-//! * early pacing: once queue depth reaches the high watermark (75% of
-//!   capacity), `send()` returns `Err(GatewaySendError::Throttled {
-//!   retry_after_ms, depth })` with an integer-computed wait
-//!   (`(depth - LWM) * service_ms`, no float, no lock, no sleep).
-//!   Throttling releases only after the queue drains to the low
-//!   watermark (50%) — single-threshold control would chatter at the
-//!   boundary, the two-threshold latch does not.
-//! * emergency path: `send_critical()` bypasses the throttle check
-//!   (hard `Full` / `Disconnected` still apply).
+//! Rejection is synchronous and non-blocking: hard saturation returns
+//! `Full`; crossing the high watermark (75 %) returns `Throttled` with an
+//! integer wait `(depth - LWM) * service_ms` (no float, no lock, no
+//! sleep), and the throttle releases only after the queue drains to the
+//! low watermark (50 %) — a single threshold would chatter at the
+//! boundary.
 //!
+//! `send_critical()` bypasses the throttle (hard `Full` / `Disconnected`
+//! still apply).
 //! Inside: ONLY `std::sync::mpsc::sync_channel` + `try_send` (a plain
 //! `Sender` has NO `try_send`; only `SyncSender` does). Never blocks the
 //! sender.

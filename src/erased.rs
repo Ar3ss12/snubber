@@ -1,19 +1,14 @@
-//! Closure-capturing dynamic commands and type-erased rollback slots.
+//! erased.rs — the type-erased slots: a capturing command and a rollback
+//! the node can hold in a struct field.
 //!
 //! While core `FaultAction::Custom(fn())` remains `Copy` and zero-allocation
 //! for bare-metal firmware, this module provides heap-backed capturing commands
 //! when the `alloc` feature is available.
 //!
-//! # Components
-//! - [`ClosurePolicy`]: Capturing `Box<dyn Fn() + Send + Sync>` executed outside
-//!   the node lock with non-panicking, real-time safety guarantees.
-//! - [`ErasedGuard`]: Type-erased rollback guard. Generic `SnubberGuard<F>`
-//!   cannot be held directly in struct fields due to unique anonymous closure types.
-//!   `ErasedGuard` boxes the rollback closure once at initialization, exposing a
-//!   concrete, nameable type suitable for long-lived workers and structs.
-//! - [`SlotKind`] (`ProbeSlot` / `HoldingSlot`): what the admission did with
-//!   the bulkhead slot, carried as a type parameter so a signature that needs
-//!   the slot cannot be satisfied by a guard whose slot was already released.
+//! `ErasedGuard` boxes the rollback closure ONCE, so a nameable concrete
+//! type can hold it; `SlotKind` carries what the admission did with the
+//! bulkhead slot as a TYPE parameter, so a signature that needs the slot
+//! cannot be satisfied by a guard whose slot was already released.
 //!
 //! Enabled by default via the `std` feature (`std = ["alloc"]`).
 //! Bare-metal firmware targets opt out via `default-features = false`.

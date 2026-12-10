@@ -1,13 +1,8 @@
-//! Bidirectional Intercom / Task Steering Protocol between Caller and Callee.
+//! conduit.rs — the task-steering conduit: the worker publishes state and
+//! probes directives, the caller inspects the state and issues them.
 //!
-//! Separates execution into two roles:
-//! * **[`TaskConduit`] (Worker / Callee):** operates inside the running function,
-//!   publishes live state updates, probes directives, and can sleep/resume or hand over drafts.
-//! * **[`TaskHandle`] (Caller / Observer / Controller):** inspects state snapshots on demand,
-//!   issues runtime directives (`Pause`, `Cancel`, `SkipStage`), and reads drafts.
-//!
-//! Supports both **synchronous** (`Condvar` sleep) and **asynchronous** (`core::task::Waker` parking)
-//! workflows with zero external dependencies and `#![forbid(unsafe_code)]`.
+//! Sync (`Condvar` sleep) and async (`core::task::Waker` parking) ride the
+//! same queue; no external dependency and no `unsafe`.
 
 use core::future::Future;
 use core::pin::Pin;

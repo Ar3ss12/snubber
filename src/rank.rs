@@ -1,18 +1,10 @@
-//! Teardown order as a type parameter.
+//! rank.rs — teardown order as a type parameter.
 //!
-//! A stop loop that walks nodes in registration order is an accident waiting
-//! to happen: stop the engine before the sink it reports into and the last
-//! frames are lost exactly when they matter. [`RankedNode`] pins a node's
-//! position with `const RANK: u8`, and [`RankedSet`] keeps entries in that
-//! order from the moment they are inserted, so the loop reads a fixed array
-//! front to back — no sort at read time, no heap, no allocation.
-//!
-//! Higher `RANK` is stopped first. The rank is a type parameter rather than a
-//! constructor argument because a node's position is a property of the
-//! topology, not of one call site: `RankedNode::<3>::new(&log_sink)` compiles
-//! the same everywhere, while a `rank: u8` argument is a number any caller
-//! can get wrong and no test can see. [`RankedSet`] stores it as data anyway,
-//! because one set holds entries of many different `RANK` types.
+//! Higher `RANK` is stopped first. The rank is a type parameter, not a
+//! constructor argument, because a node's position is a property of the
+//! topology: `RankedNode::<3>::new(&log_sink)` compiles the same everywhere,
+//! while a `rank: u8` argument is a number any caller can get wrong and no
+//! test can see.
 
 #[cfg(feature = "std")]
 use core::fmt;

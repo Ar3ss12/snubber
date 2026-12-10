@@ -955,8 +955,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   declaration below names the trait because the surface gate measures the
   module that DECLARES an item, and the declaration moved.
 
+- **`check_idempotent` NOW CHECKS.** The helper took a body, ran it
+  twice and returned a CONSTANT `true` — a "check" that could not fail, so
+  a caller who trusted the verdict got a false green. It takes the witness
+  now: the body runs twice, the witness reads the state after each run, and
+  the verdict is whether the two reads MATCH. A body that moves the state —
+  the double spend — is now detected. The migration is one argument:
+  `check_idempotent(body)` -> `check_idempotent(body, witness)`.
+
 <!-- api-breaks
 SafeLockExt
+check_idempotent
 SnapshotV1
 SlotPermit
 LeasePermit

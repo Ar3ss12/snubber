@@ -1,4 +1,4 @@
-//! The builder: the knobs of a node, and the node they build.
+//! builder.rs — The builder: the knobs of a node, and the node they build.
 
 use super::*;
 

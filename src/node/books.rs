@@ -1,4 +1,4 @@
-//! The atomic books: the packed admission word, the counters, the waiters.
+//! books.rs — The atomic books: the packed admission word, the counters, the waiters.
 
 use super::*;
 

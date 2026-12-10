@@ -1,4 +1,4 @@
-//! The ledger: the node's inner state, the ledger itself, the rollback stamp.
+//! ledger.rs — The ledger: the node's inner state, the ledger itself, the rollback stamp.
 
 use super::*;
 

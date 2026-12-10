@@ -1,4 +1,4 @@
-//! The node: its shape, its counters, its snapshot, its faults.
+//! telemetry.rs — The node: its shape, its counters, its snapshot, its faults.
 
 use super::*;
 

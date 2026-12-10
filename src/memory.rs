@@ -1,17 +1,14 @@
-//! Memory pressure accounting: pure `core`, no allocation, no measurement.
+//! memory.rs — memory pressure accounting: pure core, no allocation, no
+//! measurement.
 //!
-//! The crate never reads RSS itself — `no_std` firmware, Linux `/proc`,
-//! Win32 `GetProcessMemoryInfo` and a Tokio runtime all disagree on how.
-//! The APP feeds one external sample into
-//! [`SnubberNode::note_memory_kb`](crate::SnubberNode::note_memory_kb)
-//! (cold path, once per second); every admission then observes a single
-//! `AtomicBool`, never a sampler, never a lock held by foreign code.
+//! The crate never reads RSS itself — firmware, `/proc`, Win32 and a Tokio
+//! runtime all disagree on how. The APP feeds one external sample into
+//! `note_memory_kb` (cold path); every admission then observes a single
+//! `AtomicBool`.
 //!
 //! Limits are KiB. `0` disables a limit: soft-only nodes drain and let the
-//! supervisor restart them, hard-only nodes refuse new admissions at the
-//! hard limit and signal `MemoryVerdict::Hard` so the supervisor can
-//! terminate without draining, both-zero nodes behave exactly as before
-//! (zero cost).
+//! supervisor restart them, hard-only nodes refuse new admissions and
+//! signal `MemoryVerdict::Hard`, both-zero nodes behave exactly as before.
 
 /// Verdict for one external memory sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

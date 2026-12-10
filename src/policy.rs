@@ -1,12 +1,9 @@
-//! Fault Policy Engine: per-kind triad COMMAND + LOG + METRIC.
+//! policy.rs — the fault policy engine: per-kind COMMAND + LOG + METRIC.
 //!
 //! Core-only (`core` + `Copy` only, no `std`, no `alloc`): the catalog of
-//! failures and the declarative policy types live here so even `no_std`
-//! firmware can classify faults. Policy execution (running custom actions,
-//! emitting telemetry, incrementing metrics) is handled by [`crate::SnubberNode`].
-//!
-//! Capturing commands (`move || …`) require heap allocation and reside in
-//! [`crate::ClosurePolicy`] under the `alloc` feature.
+//! failures and the declarative policy types live here, so even `no_std`
+//! firmware can classify faults. Policy EXECUTION belongs to the node;
+//! capturing commands need `alloc` and live in `ClosurePolicy`.
 
 #[cfg(feature = "alloc")]
 extern crate alloc;

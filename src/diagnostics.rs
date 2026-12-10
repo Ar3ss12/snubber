@@ -1,16 +1,10 @@
-//! Cold diagnostics: snapshot codec, anomaly policy, health render, registry.
+//! diagnostics.rs — the cold diagnostics: the 512 B snapshot codec, the
+//! anomaly policy, the health render and the node registry.
 //!
-//! Layering (sterility first):
-//! * `core`-only: [`Snapshot`] (`#[repr(C)]`, fixed 512 B, LE codec +
-//!   CRC32), [`AnomalyPolicy`], [`AnomalyKind`], [`Anomaly`],
-//!   [`diagnostic_hash`] (FNV-1a), [`write_health`] (`fmt::Write`, no
-//!   alloc), CRC helpers. No `std`, no `alloc`, no threads, no files.
-//! * `std`-only: [`find_anomalies`] (pure over a `stats()` snapshot),
-//!   [`NodeSet`] (explicit `&Node` list, never a `static`),
-//!   [`print_health`], [`diagnostic_line`], `assert_no_anomalies!`.
-//!
-//! The crate gives bytes and math; the APP gives threads, paths and
-//! network. `Snapshot::encode` + your own 10-second flusher is the whole "cold layer".
+//! Sterility first: the codec, the policy and the renderer are `core`-only
+//! (no `std`, no `alloc`, no threads, no files); only the registry and
+//! the collectors sit behind `std`. The crate gives bytes and math, the
+//! APP gives threads, paths and network.
 
 use core::fmt;
 

@@ -1,4 +1,4 @@
-//! Async entry queue: `enter_async()` on `core::task::Waker`, zero deps.
+//! entry.rs — Async entry queue: `enter_async()` on `core::task::Waker`, zero deps.
 //!
 //! When `max_in_flight` is full the future does NOT spin retries — it
 //! parks its [`core::task::Waker`] in the node queue and sleeps at 0% CPU.

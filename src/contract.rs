@@ -1,6 +1,8 @@
-//! Rollback contract: the four MUSTs every rollback obeys.
+//! contract.rs — the four MUSTs every rollback obeys: idempotent,
+//! time-bounded, lock-free against the node, and grounded in its own
+//! shared memory.
 //!
-//! A rollback is a compensating state reset, not a forward operation:
+//! A rollback is a compensating state RESET, not a forward operation:
 //! * MUST be **idempotent**: `f(f(x)) == f(x)`. Release / zeroize / mute /
 //!   `laser_off` twice is safe; send-money / send-packet twice is NOT.
 //!   Non-idempotent work belongs ONLY in the `commit()` branch.
@@ -23,13 +25,23 @@
 //! Violate any MUST and the watchdog (meta-guard) will still fire your
 //! rollback twice — deterministically and with telemetry.
 
-/// Assert idempotency in tests: run `f` twice, check the witness.
+/// Run `body` twice and report whether the state it touches is the SAME
+/// after both runs — the FIRST rollback must.
 ///
-/// Helper for the contract — not used by the crate itself.
+/// `witness` reads the state the body mutates. The body is idempotent
+/// only if the witness reads the same value after the first and the
+/// second run; a witness that MOVED is the double spend.
 #[inline]
 #[must_use]
-pub fn check_idempotent<F: FnMut()>(mut f: F) -> bool {
-    f();
-    f();
-    true
+pub fn check_idempotent<F, W, T>(mut body: F, mut witness: W) -> bool
+where
+    F: FnMut(),
+    W: FnMut() -> T,
+    T: PartialEq,
+{
+    body();
+    let first = witness();
+    body();
+    let second = witness();
+    first == second
 }

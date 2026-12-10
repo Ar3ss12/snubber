@@ -1,4 +1,4 @@
-//! The admission pipeline: every way in, and the scoped transactions.
+//! admission.rs — The admission pipeline: every way in, and the scoped transactions.
 
 use super::*;
 

@@ -1,14 +1,5 @@
-//! Lane-namespaced task ids: `task = lane << 48 | local`.
-//!
-//! A rescued token carries only `(task, opcode, payload)`. When several
-//! lineages share a log or a rollback table, the task id must name the lane:
-//!
-//! ```text
-//! 63        48 47                    0
-//! +-----------+----------------------+
-//! | lane (16) | local task id (48)   |
-//! +-----------+----------------------+
-//! ```
+//! task.rs — lane-namespaced task ids: `task = lane << 48 | local`, so two
+//! lineages that share a log cannot collide.
 //!
 //! `namespace_task` masks the local id to 48 bits, so packing cannot spill
 //! into the lane field. Ids minted by [`namespace_task`] are reversible with

@@ -1,4 +1,4 @@
-//! The profile: the stage spans, the saturating clock, the state behind them.
+//! profile.rs — The profile: the stage spans, the saturating clock, the state behind them.
 
 use super::*;
 

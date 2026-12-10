@@ -1,17 +1,9 @@
-//! Monotonic time sources, CPU-spin classifier, and worker pulse.
+//! clock.rs — the monotonic tick, the CPU-spin classifier and the worker
+//! pulse: pure core and integer math, so bare-metal firmware and OS
+//! daemons share one decision language.
 //!
-//! Core-only (`core` + atomics, no `std`, no `alloc`, no `unsafe`):
-//! pure traits and integer math so bare-metal firmware (`SysTick`,
-//! `DWT_CYCCNT`) and OS daemons (`Instant`, `GetThreadTimes`,
-//! `clock_gettime`) share one decision language.
-//!
-//! Split of responsibilities:
-//! * This module: `MonotonicMs` (tick source), `CpuClock`
-//!   (thread CPU time source), [`classify_stall`] (SPIN vs SLEEP math),
-//!   [`WorkerPulse`] / [`PulseWatch`] (8-byte heartbeat), [`WdtSink`]
-//!   (hardware watchdog feed hook).
-//! * Application: provides the `unsafe` backends. The crate never
-//!   touches `unsafe` or OS handles — see `contract.rs` boundary.
+//! The crate owns NO clock backend: the application provides the tick
+//! source and the CPU-time source (see the `contract.rs` boundary).
 
 #[cfg(not(target_has_atomic = "64"))]
 use core::sync::atomic::AtomicU32;

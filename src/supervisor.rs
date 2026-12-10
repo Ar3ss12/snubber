@@ -1,4 +1,4 @@
-//! Lifecycle supervisor: dual-path process monitoring, restart tracking, and token recovery.
+//! supervisor.rs — Lifecycle supervisor: dual-path process monitoring, restart tracking, and token recovery.
 //!
 //! PATH 1: Process exit / hang monitoring. Reaps the child process, emits
 //! `SnubberEvent::Aborted { reason: "process died" }`, and triggers policy-based restart

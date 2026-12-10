@@ -1,4 +1,4 @@
-//! Worker pool: N independent supervised lineages, one pipe per worker.
+//! pool — Worker pool: N independent supervised lineages, one pipe per worker.
 //!
 //! [`Supervisor`](crate::Supervisor) owns exactly ONE lineage: one armed
 //! slot in its `PipeDrain`, one generation clock, one blocking

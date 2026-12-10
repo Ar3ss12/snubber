@@ -1,19 +1,9 @@
-//! Async pacing: Backpressure delay without blocking executor threads.
+//! pace.rs — the async pace: the crate computes the friction wait, YOUR
+//! timer sleeps it. Zero deps: the sleeper is a caller-supplied async fn.
 //!
-//! Sync `AdaptiveBlock` parks the OS thread (`std::thread::sleep`) — in an
-//! async runtime that freezes the WHOLE worker. This module injects YOUR
-//! sleep (`tokio::time::sleep`, `async-std`, test fake): snubber computes
-//! the friction wait using configured backpressure friction, then `.await`s YOUR timer.
-//!
-//! Zero deps: `Future` is `core`, the sleeper is a caller-supplied async fn.
-//!
-//! Bounds: `AdviseOnly` / `Custom` nodes never sleep here (`friction_wait_ms`
-//! is 0 for them). An `AdaptiveBlock` node paces through YOUR timer, but if
-//! the bulkhead is STILL full at the final admit, `enter()` runs its own
-//! bounded park (`std::thread::sleep`, capped by `max_wait_ms`) — on an
-//! executor that blocks the worker thread. For zero-blocking admission on
-//! `AdaptiveBlock` use [`crate::EnterFuture`] (`enter_async`), which parks
-//! the `Waker` instead.
+//! HAZARD: an `AdaptiveBlock` node still parks the OS thread inside
+//! `enter()` when the bulkhead is full at the final admit — use
+//! `enter_async` when the executor thread must never block.
 
 use crate::node::{EnterError, SnubberNode, TrackedGuard};
 

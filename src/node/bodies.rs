@@ -1,4 +1,4 @@
-//! The rollback bodies: the live mirrors of the bodies in flight.
+//! bodies.rs — The rollback bodies: the live mirrors of the bodies in flight.
 
 use super::*;
 

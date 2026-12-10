@@ -618,7 +618,7 @@ How it works: the guard owns your rollback closure. `commit()` disarms it (succe
 5. **Bind resource to guard:** Wrap the handle in `Protected::new(res, guard)` — `commit()` disarms the guard and returns the resource; any other exit executes rollback and drops the resource. Post-crash access becomes a compile error, not a forgotten `if`.
 6. **Seal the scope:** Prefer `node.scoped_sealed(rb, work)` where thread-leakage is the threat — the `!Send` `ScopeToken` makes `spawn` with context a compile error (E0277).
 
-**Runnable:** `tests/misuse_rollback_contract.rs` — the first must, made executable: `check_idempotent` applies the body twice, an idempotent body leaves the same state, a non-idempotent one applies twice — the shape of the double spend.
+**Runnable:** `tests/misuse_rollback_contract.rs` — the first must, made executable: `check_idempotent(body, witness)` applies the body twice and compares the state around both runs — an idempotent body leaves the same state, a non-idempotent one moves it, which is the shape of the double spend.
 7. **Never suppress guard drop:** Never use `std::mem::forget` on guards. A guard owns node references and telemetry allocations. Disarming is done strictly through `commit()`. `commit()` marks the transaction settled while allowing the guard's inner fields to cleanly release their allocations upon leaving scope.
 
 ### Watching a rollback from outside

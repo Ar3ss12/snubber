@@ -1,4 +1,4 @@
-//! Asynchronous primitives and adapters for `snubber`.
+//! async_engine — Asynchronous primitives and adapters for `snubber`.
 //!
 //! Provides zero-runtime futures, task waker queues, pacing with custom sleep,
 //! async settlement, and gateway policy evaluation for asynchronous runtimes (e.g. Tokio).

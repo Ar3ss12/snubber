@@ -1,14 +1,7 @@
-//! Liveness witness state machine (`core`-only).
+//! sentinel.rs — the liveness rule: one sample in, one verdict out.
 //!
-//! Layer 4 needs one decision language for "is the supervised process still
-//! there?". The OS call that answers it (`OpenProcess`/`pidfd`/Job Object)
-//! belongs to the application, exactly like `OrphanGuard`: the crate types
-//! the promise and keeps the arithmetic. Nothing here reads a
-//! clock, allocates, formats or touches a system handle — the caller feeds one
-//! [`SentinelSample`] per observation and receives one [`SentinelVerdict`].
-//!
-//! `None` from a witness means "cannot observe", never "dead": a backend that
-//! lacks a handle must not trigger a rescue of a live process.
+//! `None` from a witness means "cannot observe", never "dead": a backend
+//! that lacks a handle must not trigger a rescue of a live process.
 
 /// Observer of an already running process.
 pub trait ProcessWitness: Send + Sync {

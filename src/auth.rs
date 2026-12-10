@@ -1,24 +1,15 @@
-//! Keyed authentication for the wire: SipHash-2-4 under a 128-bit key.
+//! auth.rs — keyed authentication for the wire: SipHash-2-4 under a
+//! 128-bit key.
 //!
-//! The token frame's CRC32 seal detects ACCIDENTAL corruption (a bit flip,
-//! a text line that happens to carry the magic). It does NOT authenticate
+//! A CRC32 seal detects ACCIDENTAL corruption, it does NOT authenticate
 //! the producer: CRC32 is public, so anyone who can write into the pipe
 //! recomputes it and forges a frame that verifies.
 //!
-//! This module is the crate's keyed primitive: a PRF over the frame bytes
-//! under a secret key. A frame that carries a tag nobody can recompute is
-//! a frame only the real producer could have written.
-//!
-//! THE KEY IS THE APP'S BUSINESS. The crate never mints one: it has no
-//! dependencies and std has no CSPRNG, so a key generated here would be
-//! a homebrew pseudo-random value — exactly the kind of "protection" that
-//! protects nothing. Mint the key with the OS CSPRNG (getrandom, BCrypt,
-//! …) and hand the 16 bytes to the crate.
-//!
-//! WHAT IT DOES NOT BUY: a key does not help against a COMPROMISED
-//! producer — that producer knows the key and signs its own frames. It
+//! THE KEY IS THE APP'S BUSINESS: the crate never mints one (no deps, and
+//! std has no CSPRNG), so mint it with the OS CSPRNG and hand the 16
+//! bytes over. A key does NOT help against a COMPROMISED producer — it
 //! closes the log-injection and third-party-in-the-pipe vectors, nothing
-//! more. See the threat model in the User Guide.
+//! more.
 
 /// A 128-bit authentication key.
 ///

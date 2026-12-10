@@ -1,23 +1,14 @@
-//! Fault-isolated callback execution (Panic Boundary).
+//! watchdog.rs — the panic boundary: a panic inside foreign code must not
+//! abort the cleanups that follow it.
 //!
-//! Guarantees that a panic inside external or user-provided code
-//! (telemetry plugins, observers, diagnostic hooks) does not abort
-//! subsequent cleanups or compromise caller invariants.
+//! Open-call: the node mutex is released BEFORE `isolate_once` runs, so a
+//! panic cannot poison the ledger. In `std` the isolation costs one
+//! `catch_unwind`; in `no_std` there is no unwinder and the contract
+//! requires foreign code to stay non-panicking.
 //!
-//! # Architecture & Ordering
-//! - Open-Call Pattern: The node mutex is always released *before* calling
-//!   `isolate_once`, preventing lock poisoning across panic boundaries.
-//! - Overhead: In `std` environments, isolation incurs exactly one `catch_unwind`
-//!   per invocation.
-//! - Zero-Cost in `no_std`: In bare-metal environments without an unwinder,
-//!   the closure is invoked directly and the contract requires foreign code
-//!   to remain non-panicking.
-//!
-//! The module also carries [`poll_rollback`], the outside-the-lock observer
-//! that names a rollback body which never returned (a read-only companion
-//! to [`isolate_once`], not another thread), and [`poll_rollback_all`], the
-//! multi-body form that names EVERY stuck body of a node — one verdict per
-//! transaction, each with its own identity and its own age.
+//! The module also carries `poll_rollback` / `poll_rollback_all`: the
+//! outside-the-lock observer that names a rollback body which never
+//! returned.
 #[cfg(feature = "std")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

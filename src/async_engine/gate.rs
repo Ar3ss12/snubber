@@ -1,4 +1,4 @@
-//! Async gateway: entry checkpoint for Tokio/Axum/gRPC, no runtime inside.
+//! gate.rs — Async gateway: entry checkpoint for Tokio/Axum/gRPC, no runtime inside.
 //!
 //! The node is synchronous by design (phases A/C hold the lock for
 //! nanoseconds — the Tokio scheduler never notices). This module is the

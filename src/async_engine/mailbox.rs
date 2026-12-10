@@ -1,4 +1,4 @@
-//! One bounded mailbox, generic over the payload.
+//! mailbox.rs — One bounded mailbox, generic over the payload.
 //!
 //! Two public families sit on this implementation:
 //!

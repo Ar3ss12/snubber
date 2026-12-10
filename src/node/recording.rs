@@ -1,4 +1,4 @@
-//! The recording: the locked books, the fault records, the emission.
+//! recording.rs — The recording: the locked books, the fault records, the emission.
 
 use super::*;
 

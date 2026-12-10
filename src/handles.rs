@@ -1,24 +1,16 @@
-//! Handle / descriptor growth: the same derivative rule as a memory leak,
-//! applied to a count the crate itself never reads.
+//! handles.rs — handle and descriptor growth: the same derivative rule as
+//! a memory leak, applied to a count the crate itself never reads.
 //!
-//! A leaked handle is invisible to an RSS watch — a `HANDLE`, a file
-//! descriptor or a socket is a few bytes of kernel state, not resident
-//! pages — so the only honest detector is the derivative of the count.
-//! [`HandleWatch`] holds that rule and nothing else: no sampler, no OS call,
-//! no clock. The caller passes a probe, exactly like
-//! [`SnubberNode::note_memory_kb`](crate::SnubberNode::note_memory_kb)
-//! passes a sample.
+//! A leaked handle is invisible to an RSS watch (a few bytes of kernel
+//! state, not resident pages), so the only honest detector is the
+//! derivative of the count.
 //!
-//! A probe that cannot read its count returns `None`, and **no sample is
-//! recorded**: feeding `0` instead would be a dip that clears the window and
+//! A probe that cannot read its count returns `None` and NO sample is
+//! recorded: feeding `0` would be a dip that clears the window and
 //! silently disarms the detector on the one platform whose probe failed.
 //!
-//! The window may also answer [`LeakClassification::Advisory`] — a partial
-//! window that rose without a dip and would cross the trip mark by the time
-//! it fills. It is an early slope, never a latch: [`HandleWatch::is_leaking`]
-//! stays `false` for it, exactly as [`MemoryReport::is_leaking`] does.
-//!
-//! [`MemoryReport::is_leaking`]: crate::MemoryReport::is_leaking
+//! `Advisory` is an early slope, never a latch: `is_leaking` stays
+//! `false` for it.
 
 use crate::memory::{LeakClassification, TrendRing};
 

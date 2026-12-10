@@ -1,4 +1,4 @@
-//! Bulkhead node: bounded concurrency + circuit breaker + telemetry recorder.
+//! node.rs — Bulkhead node: bounded concurrency + circuit breaker + telemetry recorder.
 //!
 //! The `v0.1` core ([`crate::SnubberGuard`], [`crate::EpochGate`]) handles
 //! transaction rollback and generation gating without recording history.

@@ -1,4 +1,4 @@
-//! The permits: the perimeter ticket and the lease permit.
+//! permits.rs — The permits: the perimeter ticket and the lease permit.
 
 use super::*;
 

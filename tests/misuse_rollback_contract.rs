@@ -2,7 +2,9 @@
 //!
 //! The crate ships the contract in `src/contract.rs` and the helper
 //! `check_idempotent` to assert it -- and nothing used the helper, so
-//! the must was prose. This file makes it executable.
+//! the must was prose. This file makes it executable. The helper runs the
+//! body twice and COMPARES the state around both runs: a body that moves
+//! the state is the double spend, and the helper says so.
 //!
 //! A rollback is a compensating state RESET, not a forward operation:
 //! release / zeroize / mute / `laser_off` twice is safe; send-money or
@@ -28,10 +30,14 @@ fn the_contract_helper_runs_the_body_twice() {
     // witness back to the caller. A helper that ran it once would prove
     // nothing.
     let runs = Arc::new(AtomicU64::new(0));
+    let body = Arc::clone(&runs);
     let witness = Arc::clone(&runs);
-    assert!(check_idempotent(move || {
-        witness.fetch_add(1, Ordering::SeqCst);
-    }));
+    let _ = check_idempotent(
+        move || {
+            body.fetch_add(1, Ordering::SeqCst);
+        },
+        move || witness.load(Ordering::SeqCst),
+    );
     assert_eq!(
         runs.load(Ordering::SeqCst),
         2,
@@ -43,10 +49,14 @@ fn the_contract_helper_runs_the_body_twice() {
 fn an_idempotent_rollback_leaves_the_same_state() {
     // The GOOD case: release the hardware. Twice is the same as once.
     let held = Arc::new(AtomicBool::new(true));
+    let body = Arc::clone(&held);
     let witness = Arc::clone(&held);
-    assert!(check_idempotent(move || {
-        witness.store(false, Ordering::SeqCst);
-    }));
+    assert!(check_idempotent(
+        move || {
+            body.store(false, Ordering::SeqCst);
+        },
+        move || witness.load(Ordering::SeqCst),
+    ));
     assert!(
         !held.load(Ordering::SeqCst),
         "releasing twice is the same as releasing once: the state is RELEASED"
@@ -59,10 +69,18 @@ fn a_non_idempotent_rollback_is_the_double_spend() {
     // why a refund does NOT belong in the sync rollback body: the
     // in-place compensation and the reaper would both run it.
     let refunded = Arc::new(AtomicU64::new(0));
+    let body = Arc::clone(&refunded);
     let witness = Arc::clone(&refunded);
-    assert!(check_idempotent(move || {
-        witness.fetch_add(1, Ordering::SeqCst);
-    }));
+    assert!(
+        !check_idempotent(
+            move || {
+                body.fetch_add(1, Ordering::SeqCst);
+            },
+            move || witness.load(Ordering::SeqCst),
+        ),
+        "a body that MOVES the state is not idempotent -- the helper must \
+         detect the double spend instead of returning a constant true"
+    );
     let applied = refunded.load(Ordering::SeqCst);
     assert_eq!(
         applied, 2,

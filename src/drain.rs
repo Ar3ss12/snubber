@@ -1,12 +1,6 @@
-//! Core wire parsing for the supervised-worker protocol (`SNUB` frames).
-//!
-//! Pure `core`: no allocator, no threads, no wall clock. This module is
-//! always compiled, so embedded and async callers can drive the SAME
-//! parser the std supervisor uses — push chunks through
-//! [`SnubScanner::push`] and receive fully parsed [`ProcessToken`]s.
-//! The std-flavored drivers (reader thread, blocking EOF pump, poison-
-//! recovering locks) live in [`crate::supervisor::PipeDrain`] and sit on
-//! top of [`SnubScanner`].
+//! drain.rs — the wire parser: SNUB frames off a raw byte stream, pure
+//! `core` so embedded and async callers drive the SAME parser the std
+//! supervisor uses.
 //!
 //! Wire format: `SNUB` magic ([`TOKEN_MAGIC`]) + 40 B body
 //! (8 B task + 4 B opcode + [`TOKEN_PAYLOAD_LEN`] B payload).

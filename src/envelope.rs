@@ -1,16 +1,13 @@
-//! Execution envelope: the corridor a guarded transaction promised to stay in.
+//! envelope.rs — the execution envelope: the corridor a guarded
+//! transaction promised to stay in.
 //!
-//! A budget answers "did it cost too much?". An envelope also answers the
-//! other half: "did it do too little?". A 40 ms task that returns in 200 µs
-//! did not get faster — it skipped work (early return, stale cache, a loop
-//! that never ran). Money and telemetry code needs both bounds.
+//! A budget answers "did it cost too much?"; the envelope answers the
+//! other half — "did it do too little?". A 40 ms task that returns in
+//! 200 µs did not get faster, it skipped work.
 //!
-//! [`ExecutionEnvelope`] is 16 bytes, `Copy`, and lives on the node (builder
-//! [`SnubberNodeBuilder::execution_envelope`](crate::SnubberNodeBuilder::execution_envelope)).
-//! `0` disables an individual bound; zeroing all four disables the envelope
-//! entirely. Verdicts are computed once at settlement from the
-//! [`ExecutionProfile`](crate::ExecutionProfile) and the payload byte count —
-//! no clock reads, no allocation, no breaker feed.
+//! 16 bytes, `Copy`, computed once at settlement from the profile and the
+//! payload byte count: no clock reads, no allocation, no breaker feed.
+//! `0` disables one bound; zeroing all four disables the envelope.
 
 /// Time half of the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

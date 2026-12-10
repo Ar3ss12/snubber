@@ -1,18 +1,10 @@
-//! Boundary harness: measure a corridor, then derive an envelope from it.
+//! harness.rs — the boundary harness: measure a corridor, then derive an
+//! envelope from it.
 //!
-//! [`ExecutionEnvelope`] needs numbers that come from the workload, not from
-//! intuition. [`ProfileHarness`] runs one operation under a deterministic
-//! [`FastPrng`] across a payload range and reports the matrix that matters:
-//! **min / median / max**, **jitter** (max − min) and **bursts** (runs of
-//! consecutive samples above the median).
-//!
-//! Determinism has two levels:
-//! * the PRNG sequence depends only on the seed (xorshift32, no OS entropy);
-//! * [`ProfileHarness::run_with_clock`] takes an injected nanosecond clock,
-//!   so tests get exact microseconds instead of scheduler noise.
-//!
-//! [`HarnessReport::envelope`] turns the observed range into an
-//! [`ExecutionEnvelope`] with headroom — measure first, promise second.
+//! Determinism has two levels: the PRNG sequence depends only on the seed
+//! (xorshift32, no OS entropy), and `run_with_clock` takes an injected
+//! nanosecond clock, so tests get exact microseconds instead of scheduler
+//! noise. Measure first, promise second.
 
 use crate::envelope::ExecutionEnvelope;
 use core::time::Duration;

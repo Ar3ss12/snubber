@@ -1,4 +1,4 @@
-//! One pool lane: the state that belongs to exactly ONE supervised child.
+//! lane.rs — One pool lane: the state that belongs to exactly ONE supervised child.
 //!
 //! A lane owns its drain, so the armed table, the single `OP_STATE`
 //! scratch slot and `take_armed`'s exactly-once contract stay meaningful —

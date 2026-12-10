@@ -1,4 +1,4 @@
-//! The settle: the arms of a tracked transaction, and the helpers around them.
+//! settle.rs — The settle: the arms of a tracked transaction, and the helpers around them.
 
 use super::*;
 

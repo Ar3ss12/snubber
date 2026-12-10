@@ -1,18 +1,9 @@
-//! A fixed ring of the last events before a crash — no allocation, no clock.
+//! tape.rs — the last N events before a crash: a fixed ring of
+//! `(epoch, task_id, code)`, no allocation, no clock.
 //!
-//! The node's flight recorder ([`SnubberNode::dump_flight`](crate::SnubberNode::dump_flight))
-//! is a `VecDeque` of rich slots, and it lives behind `std` for a reason:
-//! the moment it is most wanted is the moment the process is out of memory,
-//! and a recorder that allocates on the way to a crash is the first thing to
-//! fail. [`FlightTape<N>`] is the same idea with none of that: a fixed array
-//! of `(epoch, task_id, code)` triples that overwrites its oldest entry and
-//! works on firmware.
-//!
-//! The tape names WHAT happened in which epoch and task. It carries no file,
-//! line or text: those are `&'static str` in [`FlightSlot`](crate::FlightSlot)
-//! and belong to the `std` recorder. `code` is the caller's own vocabulary —
-//! a `FaultKind::index()`, a transition number, an `OP_*` byte — the crate
-//! never interprets it.
+//! The node's own flight recorder is a `VecDeque` behind `std`: a recorder
+//! that allocates on the way to a crash is the first thing to fail. `code`
+//! is the CALLER's vocabulary — the crate stores it and never interprets it.
 
 /// One tape cell: `(epoch, task_id, code)`, 24 B on 64-bit, `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

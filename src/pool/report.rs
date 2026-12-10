@@ -1,4 +1,4 @@
-//! Aggregated pool report: one row per lineage plus conservation totals.
+//! report.rs — Aggregated pool report: one row per lineage plus conservation totals.
 
 use std::fmt;
 
