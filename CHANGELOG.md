@@ -15,6 +15,21 @@ list is a CLAIM, not a proof.
 
 ### Added
 
+- **THE LEAK DETECTOR GETS THE CALLER'S TWO KNOBS.** `MemoryTrend` and
+  `HandleWatch` now take the trip mark as a RATE and the noise floor as a
+  number, so the caller writes the policy it thinks in:
+  - `MemoryTrend::with_rate_trip(soft, hard, rate_kb_sec, interval_ms)` and
+    `HandleWatch::with_rate_trip(rate_per_sec, interval_ms)` take the mark as
+    KiB per second; the crate converts it into the growth the window has to
+    show (the window spans `N - 1` intervals) and rounds UP, so the trip is
+    never below the rate asked for. A `0` rate, a `0` interval or a window
+    too narrow to span time leaves the verdict disabled.
+  - `.with_noise_kb(kib)` is the noise floor: a fall of at most that much
+    inside the window is noise and keeps the run alive. `0` (the default)
+    keeps every fall breaking it -- the right default for a handle count,
+    where a fall means a handle was closed.
+  - Both are ADDITIVE: `MemoryTrend::new` and `HandleWatch::new` keep their
+    signature and their meaning.
 - **THE TEMPLATES HAD NO TESTS, AND NO CI LANE EITHER.** The two
   production templates are SEPARATE crates (the library stays
   dependency-free), so the crate's own suite never compiled them: a
@@ -768,6 +783,32 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Changed
 
+- **THE LEAK DETECTOR REQUIRED A PERFECTLY SMOOTH LEAK.** The window only
+  decided when every one of its samples beat the one before it: an EQUAL
+  sample cleared the window, exactly like a fall did. RSS moves in allocator
+  steps (2-4 MiB arenas), so a real slow leak -- 100, 102, 102, 104 MiB --
+  read as `Sawtooth` forever and `is_leaking()` stayed false. The crate
+  PUBLISHED the opposite rule in three places ("one sample below its
+  predecessor clears the window"), so the code contradicted its own contract.
+  The window now clears on a FALL, not on a plateau:
+  - a plateau keeps the run: the verdict is decided by the net growth
+    (`newest - oldest`) against the trip mark, and the trip mark IS the
+    noise threshold -- below it nothing is a leak, at or above it the window
+    is one;
+  - a fall still clears the window, and a fall inside the caller's noise
+    floor does not (`with_noise_kb`);
+  - the growth never goes negative: a net fall inside the noise floor reads
+    as zero.
+  - The MEANING of two published variants changed with it: `Stable` is now
+    "full, nothing fell, growth under the mark" (a flat working set is
+    Stable, not a Sawtooth) and `Sawtooth` is now "full and something fell
+    inside it". The variant SET did not change, and no field was added to an
+    existing variant.
+  - `LeakClassification`, `MemoryTrend` and `HandleWatch` shipped in
+    `v0.10.0`, so this is a behaviour change to a released API: it lands in
+    `0.11.0` and is announced here. The tripwire is
+    `tests/memory_trend.rs` (the plateau, the fall, the flat window, the
+    noise floor, the rate mark).
 - **THE MONOLIT WAS A FILE, NOT A DESIGN.** `src/node.rs` had grown to
   10,753 lines: every type, every `impl` block and every free function of
   the bulkhead node in ONE file, so a one-line change to the admission
@@ -989,17 +1030,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   lines of a captured `cargo test` run -- but a captured run can print a
   suite's tests more than once: `tests/rotation.rs` printed its 13 tests
   THREE times in one run, so the parsed sum read 965 tests where the suite
-  has 939. The gate now counts the REGISTERED tests through
+  has 947. The gate now counts the REGISTERED tests through
   `cargo test -- --list` (the ignored lanes through the same list with
   `--ignored`), so the number is enumerated once instead of summed out of a
-  log. The floor moved 700 -> 900: the crate carries 939 registered tests
-  (86 unit + 802 integration in 104 files + 51 doc-tests), 932 of them green
-  and 7 ignored, so a `cfg` slip that drops more than 32 tests fails here.
+  log. The floor moved 700 -> 900: the crate carries 947 registered tests
+  (89 unit + 807 integration in 105 files + 51 doc-tests), 940 of them green
+  and 7 ignored, so a `cfg` slip that drops more than 47 tests fails here.
 
 - **AND THE PUBLISHED NUMBER COUNTED THE DOC-TESTS TWICE.** The documented
   figure was the `--list` total PLUS the doc-test total -- but
   `cargo test -- --list` already lists the doc-tests, under their own
-  `Doc-tests` header. The suite has 939 registered tests, 932 green and 7
+  `Doc-tests` header. The suite has 947 registered tests, 940 green and 7
   ignored; the count below now says so. The 0.10.0 section keeps the figure
   it published (849), which carries the same double-count (801 real + 48
   doc-tests): it is the record of that release, and the method that produced
@@ -1195,8 +1236,8 @@ RankedEntry::snapshot_v1
 
 ### Test count
 
-The suite is now **931 passed / 0 failed / 7 ignored** (85 unit + 802
-integration in 104 files + 51 doc-tests).
+The suite is now **940 passed / 0 failed / 7 ignored** (89 unit + 807
+integration in 105 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

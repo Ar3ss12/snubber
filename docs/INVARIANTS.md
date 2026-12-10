@@ -138,8 +138,11 @@ only move a `Copy` verdict; the crate never measures memory itself.
   sealed file, hence no valid ticket.
 - A leak is judged by its derivative, never its level: `MemoryTrend<N>::sample`
   records a sample and `MemoryTrend<N>::verdict` reports a growth only for a
-  FULL ring whose every sample beats its predecessor, and one sample below
-  its predecessor clears the window. A rising 2 MiB step is not a leak at any
+  FULL ring in which nothing fell, and a sample below its predecessor clears
+  the window. An EQUAL sample does not clear it: RSS moves in allocator
+  steps, so a plateau is not a fall — a caller with a noisy counter arms a
+  noise floor (`with_noise_kb`), and a fall of at most that much keeps the
+  window alive. A rising 2 MiB step is not a leak at any
   absolute size, and an oscillation is not evidence, so neither `soft_kb` nor
   a single high sample can be dressed up as one. `N` and the trip mark are
   caller policy; `N = 0` and `trip_kb == 0` are disabled, not "zero bytes".
@@ -154,11 +157,11 @@ only move a `Copy` verdict; the crate never measures memory itself.
   caller supplied (`interval_ms > 0`, `N >= 2`) — otherwise `None`, never
   invented.
 - `LeakClassification::Sawtooth` is the honest gap in that rule: a window
-  that climbs and drops never trips a monotonic mark, and the shape is
+  that climbs and drops never trips the mark, and the shape is
   named instead of invisible. Naming it is not a verdict — the crate says
   what the window looks like, the caller decides whether that is a fault.
 - `LeakClassification::Advisory` is the early half of the same honesty and
-  still not a verdict: a partial window that rose for at least three
+  still not a verdict: a partial window that never fell, for at least three
   samples and at least half of `N`, whose growth projected across a full
   window would cross the trip mark. Only a full window may latch, so
   `is_rising()` / `is_leaking()` / `is_pressured()` are all blind to it by

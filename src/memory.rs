@@ -151,9 +151,10 @@ const _: () = {
 /// window of `N` samples, oldest-overwritten, no clock and no allocation.
 ///
 /// A leak is a derivative, not a level. A verdict exists only when the ring
-/// is full AND every sample is strictly greater than the one before it; the
-/// growth is then `newest - oldest`. One sample that fails to beat its
-/// predecessor clears the window, because a healthy process is allowed to
+/// is full AND nothing fell inside it; the growth is then `newest -
+/// oldest`. A plateau is not a fall: RSS moves in allocator steps, so an
+/// equal sample keeps the run alive. A fall larger than the ring's noise
+/// floor clears the window, because a healthy process is allowed to
 /// oscillate (a collection, a tray collapse, a pool draining).
 ///
 /// The public owners are [`MemoryTrend`] and [`crate::HandleWatch`]: the ring
@@ -163,21 +164,36 @@ pub(crate) struct TrendRing<const N: usize> {
     ring: [u64; N],
     len: usize,
     next: usize,
+    /// Fall (KiB) that still counts as sampling noise.
+    noise_kb: u64,
 }
 
 impl<const N: usize> TrendRing<N> {
     /// Empty window. `N = 0` is a ring that can never report a leak.
-    pub(crate) const fn new() -> Self {
+    /// `noise_kb` is the fall (KiB) that still counts as noise.
+    pub(crate) const fn new(noise_kb: u64) -> Self {
         Self {
             ring: [0; N],
             len: 0,
             next: 0,
+            noise_kb,
         }
     }
 
-    /// Push one sample and return the growth of a strictly rising FULL
-    /// window (`newest - oldest`), or `None` while the window is short or
-    /// not monotonic.
+    /// The same ring with another noise floor.
+    pub(crate) const fn with_noise_kb(mut self, noise_kb: u64) -> Self {
+        self.noise_kb = noise_kb;
+        self
+    }
+
+    /// The noise floor this ring reads (KiB).
+    pub(crate) const fn noise_kb(&self) -> u64 {
+        self.noise_kb
+    }
+
+    /// Push one sample and return the growth of a FULL window that never
+    /// fell (`newest - oldest`), or `None` while the window is short or a
+    /// fall broke it.
     pub(crate) fn push(&mut self, sample: u64) -> Option<u64> {
         if N == 0 {
             return None;
@@ -199,7 +215,7 @@ impl<const N: usize> TrendRing<N> {
             return TrendWindow {
                 samples: 0,
                 full: false,
-                rising_partial: false,
+                no_fall: false,
                 rising: false,
                 oldest: 0,
                 newest: 0,
@@ -213,8 +229,8 @@ impl<const N: usize> TrendRing<N> {
             self.ring[self.next]
         };
         let newest = self.ring[(self.next + N - 1) % N];
-        let mut rising_partial = self.len >= 2;
-        if rising_partial {
+        let mut no_fall = self.len >= 2;
+        if no_fall {
             let mut previous = oldest;
             for i in 1..self.len {
                 let sample = if self.len < N {
@@ -222,8 +238,9 @@ impl<const N: usize> TrendRing<N> {
                 } else {
                     self.ring[(self.next + i) % N]
                 };
-                if sample <= previous {
-                    rising_partial = false;
+                // A plateau is not a fall; a fall beyond the noise floor is.
+                if sample < previous && previous - sample > self.noise_kb {
+                    no_fall = false;
                     break;
                 }
                 previous = sample;
@@ -232,16 +249,17 @@ impl<const N: usize> TrendRing<N> {
         TrendWindow {
             samples: self.len,
             full: self.len == N,
-            rising_partial,
-            rising: self.len == N && rising_partial,
+            no_fall,
+            rising: self.len == N && no_fall,
             oldest,
             newest,
         }
     }
 
-    /// Growth per second over a full rising window, given the caller's tick.
-    /// `None` while the window is short, not monotonic, or the interval or
-    /// the window width cannot span time (`N < 2`, `sample_interval_ms == 0`).
+    /// Growth per second over a full window that never fell, given the
+    /// caller's tick. `None` while the window is short, fell inside it, or
+    /// the interval or the window width cannot span time (`N < 2`,
+    /// `sample_interval_ms == 0`).
     #[must_use]
     pub(crate) fn growth_rate_kb_sec(&self, sample_interval_ms: u64) -> Option<u64> {
         if N < 2 || sample_interval_ms == 0 {
@@ -323,11 +341,11 @@ pub(crate) struct TrendWindow {
     pub(crate) samples: usize,
     /// `true` when the ring holds `N` samples: a verdict is possible.
     pub(crate) full: bool,
-    /// `true` when every held sample beat the one before it — for a partial
-    /// window too, which is what an advisory slope is read from.
-    pub(crate) rising_partial: bool,
-    /// `true` only for a full window whose every sample beat the one before
-    /// it. Equality counts as a dip, like a fall does.
+    /// `true` when no held sample fell by more than the ring's noise floor
+    /// — for a partial window too, which is what an advisory slope is read
+    /// from.
+    pub(crate) no_fall: bool,
+    /// `true` only for a full window that never fell.
     pub(crate) rising: bool,
     /// Oldest sample in the window, KiB.
     pub(crate) oldest: u64,
@@ -338,11 +356,12 @@ pub(crate) struct TrendWindow {
 impl TrendWindow {
     /// `newest - oldest` when the window is full and rising; `None` otherwise.
     /// A partial window can look steep and still say nothing — one more
-    /// sample may be the dip that ends it.
+    /// sample may be the dip that ends it. The growth never goes negative:
+    /// a net fall inside the noise floor reads as zero.
     #[must_use]
     pub(crate) const fn growth_kb(self) -> Option<u64> {
         if self.full && self.rising {
-            Some(self.newest - self.oldest)
+            Some(self.newest.saturating_sub(self.oldest))
         } else {
             None
         }
@@ -354,8 +373,8 @@ impl TrendWindow {
     /// [`growth_kb`]: Self::growth_kb
     #[must_use]
     pub(crate) const fn partial_growth_kb(self) -> Option<u64> {
-        if !self.full && self.rising_partial && self.samples >= 2 {
-            Some(self.newest - self.oldest)
+        if !self.full && self.no_fall && self.samples >= 2 {
+            Some(self.newest.saturating_sub(self.oldest))
         } else {
             None
         }
@@ -380,7 +399,23 @@ pub(crate) const fn project_growth(growth_kb: u64, samples: usize, width: usize)
     }
 }
 
-/// Does a monotonic window that grew this much name a leak? `trip_kb == 0`
+/// Growth a window of `width` samples must show to match `rate` per
+/// second over its `width - 1` intervals. Rounds UP, so the trip is never
+/// below the rate asked for. Saturates instead of overflowing.
+pub(crate) const fn window_trip_kb(rate: u64, sample_interval_ms: u64, width: usize) -> u64 {
+    if rate == 0 || sample_interval_ms == 0 || width < 2 {
+        return 0;
+    }
+    let trip = (rate as u128) * (sample_interval_ms as u128) * (width as u128 - 1);
+    let kb = trip / 1_000 + if trip % 1_000 != 0 { 1 } else { 0 };
+    if kb > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        kb as u64
+    }
+}
+
+/// Does a window that grew this much name a leak? `trip_kb == 0`
 /// disables the verdict.
 const fn crosses_trip(growth_kb: u64, trip_kb: u64) -> bool {
     trip_kb > 0 && growth_kb >= trip_kb
@@ -399,26 +434,27 @@ pub enum LeakClassification {
         /// How many samples the window holds so far.
         samples: usize,
     },
-    /// Full, rising, but the growth is under the trip mark.
+    /// Full, nothing fell inside it, and the growth is under the trip mark.
     Stable {
-        /// `newest - oldest` over the window, KiB.
+        /// `newest - oldest` over the window, KiB (never negative).
         growth_kb: u64,
     },
-    /// Full, rising, and the growth crossed the trip mark.
+    /// Full, nothing fell inside it, and the growth crossed the trip mark.
     Rising {
-        /// `newest - oldest` over the window, KiB.
+        /// `newest - oldest` over the window, KiB (never negative).
         growth_kb: u64,
         /// KiB per second over the window; `None` when the caller armed no
         /// interval (`0`) or the window is a single sample wide (`N < 2`).
         rate_kb_sec: Option<u64>,
     },
-    /// Full and NOT monotonic: something fell or flattened inside the window.
-    /// A sawtooth leak reads here and never trips the monotonic verdict —
-    /// this variant exists so that shape is nameable instead of invisible.
+    /// Full and something FELL inside the window: the run is broken, so the
+    /// growth says nothing. A sawtooth leak reads here and never trips the
+    /// verdict — this variant exists so that shape is nameable instead of
+    /// invisible.
     Sawtooth,
-    /// Partial window that has risen without a dip, for at least half the
-    /// window and at least three samples, and whose slope
-    /// projected across the full window would cross the trip mark.
+    /// Partial window that has not fallen, for at least half the window and
+    /// at least three samples, and whose slope projected across the full
+    /// window would cross the trip mark.
     ///
     /// **Advisory, never a latch.** One more sample can still be the dip that
     /// ends the run, so this variant never answers `is_rising()`; a caller may
@@ -525,8 +561,9 @@ impl MemoryReport {
         self.level.is_hard()
     }
 
-    /// `true` only for a full rising window that crossed the trip mark; a
-    /// leak is UNDER both limits, which is why it is not a `MemoryVerdict`.
+    /// `true` only for a full window that never fell and crossed the trip
+    /// mark; a leak is UNDER both limits, which is why it is not a
+    /// `MemoryVerdict`.
     #[must_use]
     pub const fn is_leaking(self) -> bool {
         self.trend.is_rising()
@@ -558,8 +595,8 @@ impl MemoryReport {
 }
 
 /// Level and trend in one cold-path value: [`MemoryWatch`] answers "over
-/// budget yet", the ring answers "rising without a dip", and this owns both
-/// so a caller keeps one structure and asks one question.
+/// budget yet", the ring answers "never fell", and this owns both so a
+/// caller keeps one structure and asks one question.
 ///
 /// [`sample`](Self::sample) feeds the ring and hands back a [`MemoryReport`];
 /// [`verdict`](Self::verdict) re-reads the same report without feeding. Both
@@ -612,10 +649,48 @@ impl<const N: usize> MemoryTrend<N> {
     pub const fn new(soft_kb: u64, hard_kb: u64, trip_kb: u64, sample_interval_ms: u64) -> Self {
         Self {
             levels: MemoryWatch::new(soft_kb, hard_kb),
-            ring: TrendRing::new(),
+            ring: TrendRing::new(0),
             trip_kb,
             sample_interval_ms,
         }
+    }
+
+    /// Level limits, a leak trip mark given as a RATE (KiB per second) and
+    /// the caller's sampling interval (ms).
+    ///
+    /// The window spans `N - 1` intervals, so the rate is converted into the
+    /// growth the window has to show; the mark rounds UP, so the trip is
+    /// never below the rate asked for. A `0` rate, a `0` interval or a
+    /// window too narrow to span time (`N < 2`) leaves the verdict
+    /// disabled.
+    #[must_use]
+    pub const fn with_rate_trip(
+        soft_kb: u64,
+        hard_kb: u64,
+        rate_kb_sec: u64,
+        sample_interval_ms: u64,
+    ) -> Self {
+        Self::new(
+            soft_kb,
+            hard_kb,
+            window_trip_kb(rate_kb_sec, sample_interval_ms, N),
+            sample_interval_ms,
+        )
+    }
+
+    /// The noise floor (KiB): a fall of at most this much inside the window
+    /// is noise and keeps the run alive. `0` (the default) means every fall
+    /// breaks it.
+    #[must_use]
+    pub const fn with_noise_kb(mut self, noise_kb: u64) -> Self {
+        self.ring = self.ring.with_noise_kb(noise_kb);
+        self
+    }
+
+    /// Configured noise floor, KiB (`0` = every fall breaks the window).
+    #[must_use]
+    pub const fn noise_kb(&self) -> u64 {
+        self.ring.noise_kb()
     }
 
     /// Level limits only — the leak verdict is disabled.
@@ -681,11 +756,12 @@ impl<const N: usize> MemoryTrend<N> {
     }
 }
 
-// COMPILE-TIME GATE: 10 samples + two usizes (96 B on a 64-bit target,
-// 88 B on a 32-bit one). The detector rides the same cold tick as the level
-// watch and must stay a plain value the tick can keep on its stack.
+// COMPILE-TIME GATE: 10 samples + two usizes + the noise floor (104 B on
+// a 64-bit target, 96 B on a 32-bit one). The detector rides the same cold
+// tick as the level watch and must stay a plain value the tick can keep on
+// its stack.
 const _: () = {
-    const EXPECTED: usize = 10 * 8 + 2 * core::mem::size_of::<usize>();
+    const EXPECTED: usize = 10 * 8 + 2 * core::mem::size_of::<usize>() + 8;
     assert!(
         core::mem::size_of::<TrendRing<10>>() == EXPECTED,
         "TrendRing<10> must stay 10 x u64 + 2 x usize"
@@ -735,7 +811,7 @@ mod tests {
 
     #[test]
     fn trend_ring_reports_only_a_full_monotonic_window() {
-        let mut w: TrendRing<4> = TrendRing::new();
+        let mut w: TrendRing<4> = TrendRing::new(0);
         assert_eq!(w.window().samples, 0);
         // A short window is not evidence, however steep.
         assert_eq!(w.push(10), None);
@@ -752,38 +828,38 @@ mod tests {
     }
 
     #[test]
-    fn trend_ring_clears_on_one_dip_and_needs_a_full_new_window() {
-        let mut w: TrendRing<3> = TrendRing::new();
+    fn trend_ring_clears_on_one_fall_and_keeps_a_plateau() {
+        let mut w: TrendRing<3> = TrendRing::new(0);
         assert_eq!(w.push(100), None);
         assert_eq!(w.push(200), None);
         assert_eq!(w.push(300), Some(200));
 
-        // A dip is not a leak, and it empties the evidence: the next two
+        // A fall is not a leak, and it empties the evidence: the next two
         // samples cannot revive a verdict even though both rise again.
         assert_eq!(w.push(250), None);
         assert!(w.window().full);
         assert_eq!(w.push(260), None);
         assert_eq!(w.push(270), Some(20), "a fresh, full rising window");
 
-        // A plateau is not a leak either: equality must fail the same test
-        // a dip does, or a flat working set reads as rising forever.
-        let mut flat: TrendRing<3> = TrendRing::new();
+        // A plateau is not a fall: an equal sample keeps the run alive, so a
+        // flat working set grows nothing instead of breaking.
+        let mut flat: TrendRing<3> = TrendRing::new(0);
         assert_eq!(flat.push(500), None);
         assert_eq!(flat.push(500), None);
-        assert_eq!(flat.push(500), None);
-        let mut flat_then_rise: TrendRing<3> = TrendRing::new();
+        assert_eq!(flat.push(500), Some(0), "a flat window grew nothing");
+        let mut flat_then_rise: TrendRing<3> = TrendRing::new(0);
         assert_eq!(flat_then_rise.push(500), None);
         assert_eq!(flat_then_rise.push(500), None);
         assert_eq!(
             flat_then_rise.push(501),
-            None,
-            "one equal neighbour clears it"
+            Some(1),
+            "one equal neighbour does not clear the run"
         );
     }
 
     #[test]
     fn trend_ring_of_zero_can_never_report() {
-        let mut w: TrendRing<0> = TrendRing::new();
+        let mut w: TrendRing<0> = TrendRing::new(0);
         assert_eq!(w.push(1), None);
         assert_eq!(w.push(2), None);
         assert_eq!(w.len(), 0);
@@ -793,13 +869,13 @@ mod tests {
 
     #[test]
     fn window_reads_ends_and_shape_without_consuming_evidence() {
-        let mut w: TrendRing<4> = TrendRing::new();
+        let mut w: TrendRing<4> = TrendRing::new(0);
         assert_eq!(
             w.window(),
             TrendWindow {
                 samples: 0,
                 full: false,
-                rising_partial: false,
+                no_fall: false,
                 rising: false,
                 oldest: 0,
                 newest: 0
@@ -813,7 +889,7 @@ mod tests {
         let half = w.window();
         assert_eq!((half.samples, half.oldest, half.newest), (2, 10, 20));
         assert!(!half.full && !half.rising);
-        assert!(half.rising_partial);
+        assert!(half.no_fall);
         assert_eq!(half.growth_kb(), None, "two samples are not a trend");
         assert_eq!(
             half.partial_growth_kb(),
@@ -842,7 +918,7 @@ mod tests {
 
     #[test]
     fn growth_rate_divides_by_the_span_the_caller_owns() {
-        let mut w: TrendRing<4> = TrendRing::new();
+        let mut w: TrendRing<4> = TrendRing::new(0);
         for sample in [1_000u64, 2_000, 3_000, 4_000] {
             w.push(sample);
         }
@@ -851,12 +927,12 @@ mod tests {
         assert_eq!(w.growth_rate_kb_sec(1_000), Some(1_000));
         // No interval, or a window that spans no time, names no rate.
         assert_eq!(w.growth_rate_kb_sec(0), None);
-        let mut one: TrendRing<1> = TrendRing::new();
+        let mut one: TrendRing<1> = TrendRing::new(0);
         one.push(7);
         assert_eq!(one.growth_rate_kb_sec(500), None, "N < 2 spans no time");
 
         // A dip clears the rate with the verdict.
-        let mut dipped: TrendRing<3> = TrendRing::new();
+        let mut dipped: TrendRing<3> = TrendRing::new(0);
         dipped.push(10);
         dipped.push(20);
         dipped.push(19);
@@ -865,7 +941,7 @@ mod tests {
 
     #[test]
     fn classification_names_every_shape() {
-        let mut warming: TrendRing<3> = TrendRing::new();
+        let mut warming: TrendRing<3> = TrendRing::new(0);
         warming.push(1);
         warming.push(2);
         assert_eq!(
@@ -873,7 +949,7 @@ mod tests {
             LeakClassification::Warming { samples: 2 }
         );
 
-        let mut steady: TrendRing<3> = TrendRing::new();
+        let mut steady: TrendRing<3> = TrendRing::new(0);
         for sample in [100u64, 150, 200] {
             steady.push(sample);
         }
@@ -882,7 +958,7 @@ mod tests {
             LeakClassification::Stable { growth_kb: 100 }
         );
 
-        let mut rising: TrendRing<3> = TrendRing::new();
+        let mut rising: TrendRing<3> = TrendRing::new(0);
         for sample in [100u64, 200, 300] {
             rising.push(sample);
         }
@@ -905,7 +981,7 @@ mod tests {
         assert!(rising.classify(120, 500).is_rising());
 
         // The sawtooth: a real leak that the monotonic trip can never see.
-        let mut saw: TrendRing<4> = TrendRing::new();
+        let mut saw: TrendRing<4> = TrendRing::new(0);
         for sample in [100u64, 400, 200, 500] {
             saw.push(sample);
         }
@@ -916,7 +992,7 @@ mod tests {
 
     #[test]
     fn advisory_names_a_steep_partial_window_early_and_never_latches() {
-        let mut w: TrendRing<6> = TrendRing::new();
+        let mut w: TrendRing<6> = TrendRing::new(0);
         for sample in [100u64, 200, 300] {
             w.push(sample);
         }
@@ -973,7 +1049,7 @@ mod tests {
     fn advisory_needs_three_samples_and_at_least_half_a_window() {
         // N = 10: four rising samples project past the mark, but half a
         // window is five, so the slope is not named yet.
-        let mut narrow: TrendRing<10> = TrendRing::new();
+        let mut narrow: TrendRing<10> = TrendRing::new(0);
         for sample in [100u64, 200, 300, 400] {
             narrow.push(sample);
         }
@@ -995,7 +1071,7 @@ mod tests {
         );
 
         // Two samples is a tick and a half — never a trend, however steep.
-        let mut two: TrendRing<10> = TrendRing::new();
+        let mut two: TrendRing<10> = TrendRing::new(0);
         two.push(1);
         two.push(1_000_000);
         assert_eq!(
@@ -1004,7 +1080,7 @@ mod tests {
         );
 
         // A slope that would NOT cross the mark stays warming.
-        let mut calm: TrendRing<6> = TrendRing::new();
+        let mut calm: TrendRing<6> = TrendRing::new(0);
         for sample in [100u64, 101, 102] {
             calm.push(sample);
         }
@@ -1019,8 +1095,9 @@ mod tests {
             LeakClassification::Warming { samples: 3 }
         );
 
-        // A dip or a plateau inside the held samples clears the slope.
-        let mut dipped: TrendRing<6> = TrendRing::new();
+        // A fall inside the held samples clears the slope; a plateau does
+        // not, but a flat slope crosses no mark either.
+        let mut dipped: TrendRing<6> = TrendRing::new(0);
         for sample in [100u64, 200, 150] {
             dipped.push(sample);
         }
@@ -1028,7 +1105,7 @@ mod tests {
             dipped.classify(120, 500),
             LeakClassification::Warming { samples: 3 }
         );
-        let mut flat: TrendRing<6> = TrendRing::new();
+        let mut flat: TrendRing<6> = TrendRing::new(0);
         for sample in [100u64, 100, 100] {
             flat.push(sample);
         }
@@ -1038,12 +1115,89 @@ mod tests {
         );
 
         // A window narrower than the minimum sample count can never advise.
-        let mut tiny: TrendRing<2> = TrendRing::new();
+        let mut tiny: TrendRing<2> = TrendRing::new(0);
         tiny.push(1);
         assert_eq!(
             tiny.classify(1, 500),
             LeakClassification::Warming { samples: 1 }
         );
+    }
+
+    #[test]
+    fn a_plateau_keeps_the_run_and_the_leak_verdict_fires() {
+        // RSS moves in allocator steps: an equal sample is not a fall.
+        let mut w: TrendRing<4> = TrendRing::new(0);
+        assert_eq!(w.push(100), None);
+        assert_eq!(w.push(102), None);
+        assert_eq!(w.push(102), None, "a plateau keeps the run");
+        assert_eq!(w.push(104), Some(4), "the net growth names the leak");
+        assert!(w.window().rising);
+        assert_eq!(
+            w.classify(3, 500),
+            LeakClassification::Rising {
+                growth_kb: 4,
+                rate_kb_sec: Some(2),
+            },
+            "four KiB over three 500 ms intervals"
+        );
+    }
+
+    #[test]
+    fn a_flat_window_is_stable_and_a_fall_still_breaks_it() {
+        let mut flat: TrendRing<3> = TrendRing::new(0);
+        for sample in [100u64, 100, 100] {
+            flat.push(sample);
+        }
+        assert_eq!(
+            flat.classify(1, 500),
+            LeakClassification::Stable { growth_kb: 0 },
+            "a flat working set grew nothing"
+        );
+
+        let mut fell: TrendRing<3> = TrendRing::new(0);
+        for sample in [100u64, 200, 150] {
+            fell.push(sample);
+        }
+        assert_eq!(
+            fell.classify(1, 500),
+            LeakClassification::Sawtooth,
+            "a fall is not noise by default"
+        );
+    }
+
+    #[test]
+    fn the_noise_floor_keeps_a_small_fall_from_breaking_the_window() {
+        let mut quiet: TrendRing<3> = TrendRing::new(50);
+        quiet.push(100);
+        quiet.push(200);
+        assert_eq!(
+            quiet.push(180),
+            Some(80),
+            "a fall inside the noise floor keeps the run"
+        );
+
+        // Without the floor the same fall breaks it.
+        let mut strict: TrendRing<3> = TrendRing::new(0);
+        strict.push(100);
+        strict.push(200);
+        assert_eq!(strict.push(180), None);
+    }
+
+    #[test]
+    fn the_rate_trip_converts_a_rate_into_the_window_growth() {
+        // N = 4 spans three intervals of 500 ms: 64 KiB/s is 96 KiB over the
+        // window.
+        let trend: MemoryTrend<4> = MemoryTrend::with_rate_trip(0, 0, 64, 500);
+        assert_eq!(trend.trip_kb(), 96);
+
+        // A rate of zero, an unknown interval or a window too narrow to
+        // span time leave the verdict disabled.
+        let no_rate: MemoryTrend<4> = MemoryTrend::with_rate_trip(0, 0, 0, 500);
+        assert_eq!(no_rate.trip_kb(), 0);
+        let no_interval: MemoryTrend<4> = MemoryTrend::with_rate_trip(0, 0, 64, 0);
+        assert_eq!(no_interval.trip_kb(), 0);
+        let narrow: MemoryTrend<1> = MemoryTrend::with_rate_trip(0, 0, 64, 500);
+        assert_eq!(narrow.trip_kb(), 0);
     }
 
     #[test]

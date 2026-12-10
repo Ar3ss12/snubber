@@ -113,9 +113,9 @@ $Failed = 0
 $Passed = $Total - $Ignored
 
 # A positive floor turns parse regressions and empty runs into failures. The
-# floor tracks the current suite: the crate carries 939 registered tests
-# (86 unit + 802 integration in 104 files + 51 doc-tests), 932 of them green
-# and 7 ignored, so a cfg slip that drops more than 32 tests fails here
+# floor tracks the current suite: the crate carries 947 registered tests
+# (89 unit + 807 integration in 105 files + 51 doc-tests), 940 of them green
+# and 7 ignored, so a cfg slip that drops more than 47 tests fails here
 # instead of clearing a bar set when the suite was smaller. The PowerShell
 # twin carries the SAME floor: two floors are two truths, and the weaker one
 # wins.

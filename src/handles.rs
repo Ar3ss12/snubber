@@ -6,13 +6,18 @@
 //! derivative of the count.
 //!
 //! A probe that cannot read its count returns `None` and NO sample is
-//! recorded: feeding `0` would be a dip that clears the window and
+//! recorded: feeding `0` would be a fall that clears the window and
 //! silently disarms the detector on the one platform whose probe failed.
+//!
+//! A plateau does NOT clear the window (a pool that holds steady for one
+//! sample is not a dip), but a fall does: for a count, a fall means a
+//! handle was closed. A caller who samples a noisy counter can arm a noise
+//! floor with [`HandleWatch::with_noise_kb`].
 //!
 //! `Advisory` is an early slope, never a latch: `is_leaking` stays
 //! `false` for it.
 
-use crate::memory::{LeakClassification, TrendRing};
+use crate::memory::{window_trip_kb, LeakClassification, TrendRing};
 
 /// Monotonic window over an externally sampled handle count.
 ///
@@ -46,10 +51,39 @@ impl<const N: usize> HandleWatch<N> {
     #[must_use]
     pub const fn new(trip: u64, sample_interval_ms: u64) -> Self {
         Self {
-            ring: TrendRing::new(),
+            ring: TrendRing::new(0),
             trip,
             sample_interval_ms,
         }
+    }
+
+    /// A trip given as a RATE (per second) instead of a growth. The window
+    /// spans `N - 1` intervals, so the rate is converted into the growth the
+    /// window has to show; the mark rounds UP. A `0` rate, a `0` interval
+    /// or a window too narrow to span time (`N < 2`) leaves the verdict
+    /// disabled.
+    #[must_use]
+    pub const fn with_rate_trip(rate_per_sec: u64, sample_interval_ms: u64) -> Self {
+        Self::new(
+            window_trip_kb(rate_per_sec, sample_interval_ms, N),
+            sample_interval_ms,
+        )
+    }
+
+    /// The noise floor (handles): a fall of at most this much inside the
+    /// window is noise and keeps the run alive. `0` (the default) means
+    /// every fall breaks it — the right default for a count, where a fall
+    /// means a handle was closed.
+    #[must_use]
+    pub const fn with_noise_kb(mut self, noise_kb: u64) -> Self {
+        self.ring = self.ring.with_noise_kb(noise_kb);
+        self
+    }
+
+    /// Configured noise floor, handles (`0` = every fall breaks the window).
+    #[must_use]
+    pub const fn noise_kb(&self) -> u64 {
+        self.ring.noise_kb()
     }
 
     /// Sample the count once through a caller-supplied probe.
@@ -85,7 +119,7 @@ impl<const N: usize> HandleWatch<N> {
     }
 
     /// Handle growth per second over the window; `None` while the window is
-    /// short, not monotonic, or the caller armed no interval.
+    /// short, fell inside it, or the caller armed no interval.
     #[must_use]
     pub fn growth_rate_per_sec(&self) -> Option<u64> {
         self.ring.growth_rate_kb_sec(self.sample_interval_ms)
@@ -130,8 +164,8 @@ mod tests {
         );
         assert_eq!(
             watch.sample(&mut probe).map(LeakClassification::code),
-            Some("sawtooth"),
-            "a full window of equal samples is not monotonic"
+            Some("stable"),
+            "a full window of equal samples grew nothing"
         );
         assert!(!watch.is_leaking());
 

@@ -1639,8 +1639,8 @@ match verdict {
 * **`MemoryWatch` / `MemoryVerdict`** are `core`-only and `Copy` (32 B), so
   firmware can reuse the verdict math without the `std` node.
 * **A leak is the derivative, not the level.** `MemoryWatch` answers "over
-  budget yet"; a leak is a working set that rises on every sample of a full
-  window without one dip. `MemoryTrend<N>` owns both halves — one ring, one
+  budget yet"; a leak is a working set that never falls inside a full window.
+  `MemoryTrend<N>` owns both halves — one ring, one
   structure, and a verdict that never hides one behind the other:
 
   ```rust
@@ -1670,23 +1670,27 @@ match verdict {
   `trend.verdict()` re-reads the same report without feeding the ring, and
   `trend.classification()` returns just the `trend` half.
 
-  The window only decides when it is full and every sample beats its
-  predecessor; one sample below its predecessor clears it, because a healthy
-  process is allowed to oscillate (a collection, a tray collapse, a pool
-  draining). `N` is policy, not the detector's; `N = 0` never reports. The
-  trip mark is a growth (`trip_kb == 0` disables the verdict) and stays
-  caller policy: the crate names the growth, your app names the threshold.
-  `Sawtooth` is the honest gap in the monotonic rule — a leak that climbs and
-  drops never trips, and this variant makes it nameable instead of invisible.
+  The window only decides when it is full and nothing fell inside it. An
+  equal sample is NOT a fall — RSS moves in allocator steps — while a fall
+  clears the window, because a healthy process is allowed to oscillate (a
+  collection, a tray collapse, a pool draining). A caller whose counter is
+  noisy arms a noise floor (`with_noise_kb`): a fall of at most that much
+  keeps the window alive. `N` is policy, not the detector's; `N = 0` never
+  reports. The trip mark is a growth (`trip_kb == 0` disables the verdict) and
+  stays caller policy: the crate names the growth, your app names the
+  threshold — as a growth (`MemoryTrend::new`) or as a rate
+  (`MemoryTrend::with_rate_trip`, KiB per second over the window's own span).
+  `Sawtooth` is the honest gap in that rule — a leak that climbs and drops
+  never trips, and this variant makes it nameable instead of invisible.
   Rates divide by the span the caller owns: `growth * 1000 / ((N - 1) *
   interval_ms)`, `None` when `interval_ms == 0` or `N < 2`.
 
   A partial window can still name its slope: when it holds at least
-  3 samples — at least half of `N` — rose without a
-  dip, and its growth projected linearly across a full window (`growth *
+  3 samples — at least half of `N` — never fell, and its growth projected
+  linearly across a full window (`growth *
   (N - 1) / (samples - 1)`) would cross the trip mark, the shape is
   `Advisory`. It is an early signal for logs and dashboards, never a latch:
-  one more sample can be the dip that ends the run, so `is_rising()` and
+  one more sample can be the fall that ends the run, so `is_rising()` and
   `is_leaking()` stay `false` and `is_pressured()` unchanged. The advisory
   rate divides by the intervals actually held (`samples - 1`), not `N - 1`.
 * **`HandleWatch<N>` is that rule for counts, not bytes.** A leaked `HANDLE`,
@@ -3827,8 +3831,8 @@ the chapter map above.
 | `node.note_pulse_stall(lag_ms)` | 1.5 / std | structural: 1 atomic max | Record missed pulse into `Snapshot` (the pulse fields) + `AnomalyKind::PulseStall` |
 | `node.note_memory_kb(used_kb)` + `memory_verdict()` | 3 / std | 1 lock + 1 atomic store | External RSS sample → `MemoryVerdict` (Ok/Soft/Hard) |
 | `MemoryWatch` + `MemoryVerdict` | 4 / core | 32 B, `Copy` | Verdict math for firmware |
-| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `96` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window |
-| `HandleWatch<N>::sample(probe)` / `note(count)` | 4 / core | the ring plus two `u64`s, no clock, no allocation | Handle/fd/socket leak by derivative |
+| `MemoryTrend<N>::sample(used_kb)` / `verdict()` | 4 / core | 32 B level watch + a `104` B ring at `N = 10`, `Copy`, no clock | One structure, both halves: `MemoryReport { level, trend }` — a `Soft` level never hides a `Rising { growth_kb, rate_kb_sec }` window; `with_rate_trip` and `with_noise_kb` set the mark and the noise floor |
+| `HandleWatch<N>::sample(probe)` / `note(count)` | 4 / core | the ring plus two `u64`s, no clock, no allocation | Handle/fd/socket leak by derivative; `with_rate_trip` and `with_noise_kb` set the mark and the noise floor |
 | `MemoryPolicy::new(soft, hard)` + `note(used)` | 4 / std | pure integer compares | Supervisor verdict: soft drains, hard kills |
 | `Supervisor::run_supervised_guard_with_memory(..)` | 4 / std | 1 sampler call / 10 ms tick | Lease + RSS watchdog |
 | `Rotation::new(policy)` + `observe(verdict, now)` | 4 / std | pure integer compares, caller clock | Preventive rotation: a soft window of `grace_ms`, then bounded generation retirements |
