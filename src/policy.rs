@@ -13,7 +13,6 @@ use core::fmt;
 /// Categorized failure classification for transactional and runtime faults.
 ///
 /// Dense, zero-allocation `Copy` enum sized by [`FaultKind::COUNT`].
-/// Enables indexed table lookups and metrics tracking without hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FaultKind {
@@ -39,17 +38,16 @@ pub enum FaultKind {
     PoisonedPayload,
     /// Supervised child process terminated anomalously or timed out past lease.
     ProcessDied,
-    /// Work slot relinquished to satisfy a higher-priority `Priority::Critical` admission.
-    /// Classified as operational load shedding; does not indicate system failure.
+    /// Work slot relinquished for a higher-priority `Priority::Critical`
+    /// admission; operational shedding, not a failure.
     Preempted,
-    /// Token bucket exhausted (`rate_per_sec`); admission shed before a slot
-    /// was taken. Operational load shedding with its OWN column — never
-    /// merged into `BulkheadFull`, never fed to that kind's policy.
+    /// Token bucket exhausted (`rate_per_sec`); shed before a slot was taken.
+    /// Operational shedding: its own column, never merged into
+    /// `BulkheadFull`.
     RateLimited,
-    /// A rollback body ran past the armed `rollback_budget_ms`. The body
-    /// RETURNED (the transaction already settled); this record names the
-    /// overrun for the post-mortem. Never a timeout, never a failure
-    /// streak: a slow compensation is an observation, not a dead task.
+    /// A rollback body ran past the armed `rollback_budget_ms`; the body
+    /// returned (the transaction already settled). An observation, not a
+    /// failure: it never feeds the breaker streak.
     RollbackStall,
 }
 
@@ -96,14 +94,8 @@ impl FaultKind {
         Self::RollbackStall,
     ];
 
-    /// Discriminates unrecoverable failures from operational backpressure shedding.
-    ///
-    /// * `true` — Catastrophic: anomalous termination (`Panic`, `Timeout`, `ProcessDied`)
-    ///   or uncommitted drops (`ImplicitDrop`). Feeds circuit breaker consecutive failure streaks.
-    /// * `false` — Operational Shedding: defensive backpressure limits (`BulkheadFull`,
-    ///   `BufferOverflow`, `EvictedOldest`, `StaleEpoch`, `BreakerOpen`, `PoisonedPayload`,
-    ///   `Preempted`, `RateLimited`) and observations (`RollbackStall` — the body returned).
-    ///   Tracked in telemetry; does not increment breaker failure streaks.
+    /// Catastrophic: an unrecoverable failure that feeds the breaker's failure
+    /// streak. Everything else is operational shedding — telemetry only.
     #[must_use]
     pub const fn is_catastrophic(self) -> bool {
         match self {
@@ -135,10 +127,10 @@ pub enum Priority {
 }
 
 impl Priority {
-    /// Number of priority lanes — FORMAT CONTRACT, not a tunable.
+    /// Number of priority lanes — a format contract, not a tunable.
     ///
-    /// The wire histogram, telemetry arrays and preemption law are
-    /// indexed `0..COUNT`; changing it is a snapshot/wire version bump.
+    /// The wire histogram, telemetry arrays and preemption law are indexed
+    /// `0..COUNT`; changing it is a snapshot/wire version bump.
     pub const COUNT: usize = 3;
 
     /// Every lane in ascending order (`Background → Normal → Critical`).
@@ -147,7 +139,7 @@ impl Priority {
     /// Highest valid lane index, for bounds-clamping per-lane counters.
     pub(crate) const MAX_INDEX: usize = Self::COUNT - 1;
 
-    /// Numerical representation of priority ranking.
+    /// The lane index of this priority.
     #[inline]
     #[must_use]
     pub const fn code(self) -> u8 {
@@ -169,7 +161,7 @@ impl Priority {
         }
     }
 
-    /// Determines if this priority tier is authorized to request preemption.
+    /// `true` when this lane may request preemption.
     #[inline]
     #[must_use]
     pub const fn may_preempt(self) -> bool {
@@ -177,8 +169,7 @@ impl Priority {
     }
 }
 
-// The doc table calls `Priority::COUNT` a compile-asserted format ceiling;
-// this is that assert. Changing COUNT is a snapshot/wire version bump.
+// Wire format contract: changing COUNT bumps snapshot/wire version.
 const _: () = assert!(
     Priority::COUNT == 3,
     "Priority::COUNT is a published wire contract (3 priority lanes)"
@@ -186,18 +177,11 @@ const _: () = assert!(
 
 /// Victim set for a cooperative preempt request.
 ///
-/// [`Priority::may_preempt`] names the aggressor under the default
-/// policy; a policy only changes WHO counts as a victim:
+/// The aggressor is [`Priority::may_preempt`]; the policy only changes which
+/// occupancy counts as a victim. An equal-or-senior occupant never yields.
 ///
-/// * [`Self::BackgroundOnly`] (default) — knock only when every held slot
-///   is `Background`; `Critical` vs `Normal` never preempts.
-/// * [`Self::StrictSenior`] — knock whenever every held slot is strictly
-///   junior to the aggressor: `Normal` may knock `Background`, `Critical`
-///   may knock `Background` + `Normal`. Equal-or-senior occupancy never
-///   preempts (no inversion).
-///
-/// The node never forces: victims observe `Directive::Preempted` on their
-/// own conduit and settle themselves (R5 — zero deadlock).
+/// The node never forces: victims observe `Directive::Preempted` and settle
+/// themselves.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreemptPolicy {
@@ -219,7 +203,7 @@ pub enum FaultDetail {
 }
 
 impl FaultDetail {
-    /// Borrows the underlying diagnostic string.
+    /// The diagnostic text, borrowed.
     #[inline]
     #[must_use]
     pub fn detail(&self) -> &str {
@@ -230,7 +214,7 @@ impl FaultDetail {
         }
     }
 
-    /// Returns `true` if backed by a static reference.
+    /// `true` when the text is a static reference.
     #[inline]
     #[must_use]
     pub fn is_static(&self) -> bool {
@@ -268,8 +252,7 @@ impl fmt::Display for FaultDetail {
     }
 }
 
-// COMPILE-TIME INVARIANTS:
-// Enforces table bounds and alignment guarantees at build time.
+// COMPILE-TIME INVARIANTS: table bounds and lane codes, checked at build time.
 const _: () = {
     assert!(
         FaultKind::COUNT == 14,
@@ -305,8 +288,6 @@ const _: () = {
         Priority::MAX_INDEX + 1 == Priority::COUNT,
         "CRITICAL: Priority::MAX_INDEX must stay the highest dense lane index"
     );
-    // Catastrophic classification contract:
-    // Only uncommitted drops, panics, timeouts, and process deaths feed circuit breaker streaks.
     assert!(FaultKind::ImplicitDrop.is_catastrophic());
     assert!(FaultKind::Panic.is_catastrophic());
     assert!(FaultKind::Timeout.is_catastrophic());
@@ -357,9 +338,9 @@ pub enum LogLevel {
 
 /// Action executed by the node upon encountering a classified fault.
 ///
-/// NOTE: Intentionally does not implement `PartialEq` or `Eq` due to `Custom(fn())`.
-/// Function pointer comparisons under Identical Code Folding (ICF) and across codegen
-/// units do not guarantee stable identity. Use [`FaultAction::kind_name`] or `matches!`.
+/// No `PartialEq`/`Eq`: function pointers under Identical Code Folding (ICF)
+/// and across codegen units have no stable identity. Use
+/// [`FaultAction::kind_name`] or `matches!`.
 #[derive(Clone, Copy)]
 pub enum FaultAction {
     /// Suppress action; increment internal telemetry counters only.
@@ -372,16 +353,15 @@ pub enum FaultAction {
     TripBreaker,
     /// Invokes a custom function pointer outside the node lock.
     Custom(fn()),
-    /// Synchronously parks caller thread up to `ms` waiting for capacity.
+    /// Synchronously parks the caller thread up to `ms` waiting for capacity.
     ///
-    /// # Safety & Runtime Warnings
-    /// Invokes `std::thread::sleep`. Forbidden in async contexts under Tokio
-    /// to avoid worker pool starvation. Use async gate pacing instead.
+    /// Calls `std::thread::sleep`: forbidden in async contexts under Tokio
+    /// (worker-pool starvation). Use async gate pacing instead.
     BlockCaller(u64),
 }
 
 impl FaultAction {
-    /// Returns the variant name for testing and diagnostics.
+    /// Variant name, for diagnostics and tests.
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
         match self {
@@ -535,15 +515,14 @@ const fn spread_hash(mut salt: u64) -> u64 {
 
 /// `base_ms` moved by at most `spread_percent` in either direction.
 ///
-/// The result lies in `[base − base·p/100, base + base·p/100]`, so the band
-/// is symmetric around the advice the node gave and its mean stays `base_ms`.
-/// `spread_percent == 0` (or `base_ms == 0`) returns the base unchanged;
-/// `spread_percent == 100` is full jitter, `[0, 2·base]`.
+/// The result lies in `[base − base·p/100, base + base·p/100]`;
+/// `spread_percent == 0` (or `base_ms == 0`) returns the base unchanged,
+/// and `100` is full jitter, `[0, 2·base]`.
 ///
-/// This is spread, not randomness: the same salt always yields the same
-/// millisecond count. `salt == 0` hashes to `0` and therefore always lands on
-/// the low edge of the band — treat it as "no jitter" (`spread_percent = 0`)
-/// rather than as a neutral value.
+/// Spread, not randomness: the same salt always yields the same millisecond
+/// count. `salt == 0` hashes to `0` and always lands on the low edge of the
+/// band — treat it as "no jitter" (`spread_percent = 0`), not as a neutral
+/// value.
 ///
 /// ```
 /// use snubber::jitter_ms;
@@ -571,15 +550,12 @@ pub const fn jitter_ms(base_ms: u64, spread_percent: u8, salt: u64) -> u64 {
 
 /// Additive-increase / multiplicative-decrease concurrency ceiling.
 ///
-/// The classic congestion-control law, applied to admissions: each good
-/// window buys one `step` of headroom, each pressure event keeps
-/// `keep_percent` of the current ceiling. It converges on the largest limit
-/// the downstream actually sustains instead of the one somebody guessed at
-/// build time, and it never goes below `min` (livelock) or above `max`.
+/// Each clean window adds `step`; each pressure event keeps `keep_percent`
+/// of the ceiling. The ceiling never drops below `min` or rises above `max`.
 ///
 /// Feed it **one outcome per window** — a second of traffic, a batch, a
 /// macro run — never one per admission: an additive step per admission makes
-/// the ceiling grow without bound between two samples, which is not AIMD.
+/// the ceiling grow without bound between two samples.
 ///
 /// ```
 /// use snubber::AimdLimit;

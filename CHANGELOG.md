@@ -1125,6 +1125,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   and the invariants did not. Both say it now, and a tripwire keeps them
   saying it.
 
+- **THE POLICY MODULE SPOKE AT LENGTH WHERE A CONTRACT BELONGS.** The
+  rustdoc for `RateLimited`, `RollbackStall`, `PreemptPolicy`, `AimdLimit`
+  and `jitter_ms` read like a User Guide section -- capitals, essays, and a
+  doc-comment that listed all fourteen `FaultKind` variants in prose while
+  the match sat right below it. The WHY stayed where it belongs: the ICF note
+  on `FaultAction::Custom`, the SplitMix64 finalizer and its "no entropy
+  source" caveat, the `std::thread::sleep` / Tokio warning on `BlockCaller`,
+  why a returned `RollbackStall` is not catastrophic, and the AIMD clamp
+  and the one-outcome-per-window rule. The named blocks lost 38 % of their
+  lines; the module's comment lines went 196 -> 172.
+
 ### Breaking changes
 
 - `AsyncResource::into_inner` returns `Option<T>` instead of `T`.
