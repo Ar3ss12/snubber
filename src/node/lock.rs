@@ -1,9 +1,8 @@
-//! Poison-tolerant lock access, bound to a node ledger.
+//! lock.rs — poison-tolerant access to a lock the caller already holds:
+//! the SAME `Mutex`, a counted poison recovery.
 
 use super::SnubberNode;
 
-/// Poison-tolerant mutex access bound to a node ledger.
-///
 /// The SAME [`Mutex`](std::sync::Mutex) the caller already holds -- it does
 /// not replace the lock (the canonical law lives in
 /// [`SnubberNode::lock_poison_tolerant`]). A poisoned lock recovers the

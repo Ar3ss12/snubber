@@ -1,11 +1,8 @@
-//! Scoped resource encapsulation with transactional rollback guarantees.
+//! protect.rs — a resource bound to a transaction: it comes back on commit,
+//! and it is rolled back and dropped on every other exit.
 //!
-//! A transaction either COMMITS -- the guard is disarmed and the resource
-//! comes back -- or ROLLS BACK: the guard runs its rollback closure and the
-//! resource is dropped. The resource cannot outlive the transaction.
-//!
-//! `Protected` is core-only; `SafeLockExt` needs `std` and lives with the
-//! node (`snubber::node::SafeLockExt`).
+//! Core-only: `SafeLockExt` needs `std` and lives with the node
+//! (`snubber::node::SafeLockExt`).
 
 use super::SnubberGuard;
 use core::ops::{Deref, DerefMut};
@@ -13,19 +10,16 @@ use core::ops::{Deref, DerefMut};
 #[cfg(feature = "std")]
 pub use crate::node::SafeLockExt;
 
-/// Resource bound to a transactional rollback guard.
-///
 /// The guard is declared FIRST: drop glue drops the fields in declaration
 /// order, so the rollback runs BEFORE the resource is released.
 #[must_use = "Protected resource must be consumed via commit() to retrieve the inner value, or dropped/aborted to trigger rollback"]
 pub struct Protected<T, F: FnOnce()> {
     guard: SnubberGuard<F>,
-    /// Not behind an `Option`: only `commit`/`abort` move it out.
     resource: T,
 }
 
 impl<T, F: FnOnce()> Protected<T, F> {
-    /// Binds a resource to an armed guard.
+    /// Binds the resource to the guard.
     #[inline]
     pub fn new(resource: T, guard: SnubberGuard<F>) -> Self {
         Self { guard, resource }
@@ -55,8 +49,7 @@ impl<T, F: FnOnce()> Protected<T, F> {
     }
 
     /// Runs the rollback and drops the resource -- an abort is a burn, so the
-    /// resource is NOT returned (an async teardown belongs in
-    /// `AsyncResource`). Returns the guard's event.
+    /// resource is NOT returned (an async teardown belongs in `AsyncResource`).
     #[inline]
     pub fn abort(self, reason: &'static str) -> super::SnubberEvent<()> {
         self.guard.abort(reason)
