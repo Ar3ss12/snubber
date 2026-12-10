@@ -293,7 +293,45 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   header is in SECONDS (RFC 9110), so a 1000 ms advice was published as
   "1000" -- a thousand seconds, not one. The value is converted now,
   rounding UP (a client that comes back too early is a client that comes
-  back too early).
+  back too early), and the exact millisecond advice rides NEXT to it in
+  `x-retry-after-ms`, so a client that can act on milliseconds does not
+  have to guess. MEASURED over a real connection against the template: a
+  refused admission answers `retry-after: 1` and `x-retry-after-ms: 10`.
+
+- **THE AXUM TEMPLATE HAD NO WORK IN IT.** The handler admitted a ticket
+  and committed it on the next line -- the shape a developer copies, then
+  fills with `db.query().await`, and the copied shape had never shown
+  what happens when the AWAIT is where the request dies. The template now
+  runs a cancellable downstream call between the admission and the settle,
+  and names the BACKEND exits: `ticket.commit()` when the work succeeded,
+  `ticket.fail(FaultKind::Timeout)` when the downstream failed (the node
+  books the fault, so a downstream that stays broken opens the breaker and
+  the next request gets a 503 instead of a slow answer). The client-side
+  exit is the one the node's declared benign class already covers.
+
+- **THE LEASE TEMPLATE'S RESOURCE NEVER EXISTED.** `AsyncResource::new`
+  sat AFTER the `match outcome` and the next line took it back with
+  `into_inner()`: the closer's mailbox stayed empty for the whole run,
+  and the "a resource with an async teardown moves to the reaper" contract
+  -- the one the crate spends a channel and a gauge on -- was never shown.
+  The resource is armed INSIDE the work now, before the first `.await`, so
+  the frame that dies hands it to the closer and the frame that survives
+  takes it back.
+
+- **THE LEASE TEMPLATE HAD TWO OWNERS FOR ONE FAILURE.** The sync
+  rollback body refunded the order AND the reaper refunded it: two refunds
+  for one dead transaction, the exact shape the crate's lease law
+  forbids. The template now shows the law, and its reaper and closer
+  actually run: the work that fails on a LIVE stack is compensated IN
+  PLACE (the guard is disarmed AFTER the compensation, so no death notice
+  flies), and the work the deadline KILLS is compensated by the reaper.
+
+- **THE LEASE TEMPLATE IGNORED ITS OWN SHUTDOWN BARRIER.** It slept 50 ms
+  and dropped the tasks: a sleep is a GUESS, and `is_quiescent()` is the
+  barrier the crate documents for exactly this. The shutdown waits for the
+  barrier (no live transaction AND no pending teardown), reads the books,
+  then drops the senders -- so both mailboxes close and the background
+  tasks end on their own.
 - **THE STREAMING RECIPE DID NOT COMPILE.** The 4.6c snippet declared
   `const buf: usize` and then reused `buf` for the mutable array, so
   `state.chunks(buf)` passed the ARRAY where the chunk size belongs.

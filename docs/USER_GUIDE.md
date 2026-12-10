@@ -120,6 +120,12 @@ The gate admits the request, and every refusal becomes a status the client
 can act on: 429 with a `Retry-After` when the bulkhead is full, 503 when
 the breaker is open, 400 when the input is rejected.
 
+`Retry-After` counts in SECONDS (RFC 9110) while the crate's advice counts
+in milliseconds, so the template converts it (rounding UP) and sends the
+exact value next to it in `x-retry-after-ms`: a client that honours the
+standard header waits at least a second, and a client that can act on
+milliseconds does not have to guess.
+
 The perimeter admits a **slot ticket**, not a guard. On an HTTP edge the
 client is the one who leaves, and a client that hangs up is ordinary
 traffic, not a server fault -- so the node DECLARES the benign exit class
@@ -129,15 +135,61 @@ default stays fail-closed. The ticket carries no rollback body: the
 downstream call is the application's own business, and an HTTP request
 that unwinds has nothing to undo in the node.
 
+The ticket has FOUR exits, and the perimeter names all of them: `commit()`
+when the work succeeded, `fail(kind)` when the BACKEND failed (the node
+books the fault, so a downstream that stays broken opens the breaker),
+`cancel()` when the client left, and the bare `Drop` -- which on a
+`ClientSide` node is the same benign exit, counted without a mutex.
+
 ```rust
+//! Production template: an HTTP perimeter that sheds instead of dying.
+//!
+//! The handler admits the request through the gate as a SLOT TICKET,
+//! maps every refusal to an HTTP verdict (429, 503, 400) and holds the
+//! slot for the whole request.
+//!
+//! The node DECLARES the benign exit class: on an HTTP edge the client
+//! is the one who leaves, and a client that hangs up is ordinary
+//! traffic, not a server fault. So a request cancelled mid-flight is
+//! counted in the ticket's own column -- no fault, no streak, no mutex
+//! -- while the default stays fail-closed.
+//!
+//! The ticket has FOUR exits, and the perimeter uses three of them:
+//!
+//! * `commit()` -- the work succeeded; the slot comes home and the
+//!   failure streak is wiped;
+//! * `fail(kind)` -- the BACKEND failed; the node books the fault, so a
+//!   downstream that stays broken opens the breaker;
+//! * `cancel()` -- the CLIENT left; one lock-free counter, no fault;
+//! * the bare `Drop` -- nobody declared the exit, so the node's policy
+//!   decides: on this node it is the same benign exit as `cancel()`.
+//!
+//! Run:
+//! ```powershell
+//! cargo run --manifest-path templates/axum_gate/Cargo.toml
+//! ```
+//!
+//! Try it:
+//! ```powershell
+//! curl.exe -X POST http://localhost:3000/charge -d "7"     # 200: committed
+//! curl.exe -X POST http://localhost:3000/charge -d "0"     # 502: the ticket failed
+//! curl.exe -X POST http://localhost:3000/charge -d "abc"   # 400: never admitted
+//! ```
+
 use axum::extract::State;
-use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
+use axum::http::{header::RETRY_AFTER, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use snubber::{
-    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, Refusal, SnubberNode,
+    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, FaultKind, Refusal, SnubberNode,
 };
+use std::time::Duration;
+use tokio::time::sleep;
+
+/// The exact advice, in the unit the crate speaks. `Retry-After` is in
+/// SECONDS (RFC 9110); this one is in MILLISECONDS.
+const RETRY_AFTER_MS: HeaderName = HeaderName::from_static("x-retry-after-ms");
 
 #[derive(Clone)]
 struct App {
@@ -146,7 +198,7 @@ struct App {
 
 /// The request: the order id in the body.
 async fn charge(State(app): State<App>, body: String) -> Response {
-    // The input check runs before the admission: a bad request never takes
+    // The input check runs BEFORE the admission: a bad request never takes
     // a slot and never touches the downstream.
     let order_id: u64 = match body.trim().parse() {
         Ok(id) => id,
@@ -162,9 +214,42 @@ async fn charge(State(app): State<App>, body: String) -> Response {
         Err(err) => return verdict(&err),
     };
 
-    // ... the real work would run here ...
-    ticket.commit();
-    (StatusCode::OK, format!("charged {order_id}")).into_response()
+    // The work: a downstream call that can be CANCELLED. If the client
+    // hangs up here, the request future is dropped and the ticket's bare
+    // Drop runs -- and on a `ClientSide` node that is a BENIGN exit: one
+    // lock-free counter, no fault, no streak, no mutex. The breaker does
+    // not open because the CLIENT left.
+    match call_downstream(order_id).await {
+        Ok(receipt) => {
+            // SUCCESS: the slot is released and the failure streak is
+            // wiped. No fault, no allocation, no mutex.
+            ticket.commit();
+            (StatusCode::OK, format!("charged {order_id}: {receipt}")).into_response()
+        }
+        Err(err) => {
+            // The BACKEND failed, not the client. The ticket books it (a
+            // FaultRecord, the failure streak, the policy table), so a
+            // downstream that stays broken opens the breaker and the next
+            // request gets a 503 instead of a slow answer.
+            ticket.fail(FaultKind::Timeout);
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("the downstream failed: {err}"),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The downstream call. A real one is a database or a gateway; this one
+/// sleeps, so the request can be cancelled while it is in flight.
+async fn call_downstream(order_id: u64) -> Result<String, &'static str> {
+    sleep(Duration::from_millis(20)).await;
+    if order_id == 0 {
+        // A deterministic failure, so the `fail` branch is reachable.
+        return Err("the downstream did not answer in time");
+    }
+    Ok(format!("receipt-{order_id}"))
 }
 
 /// The refusal mapper: every verdict is an HTTP status the client can act
@@ -174,9 +259,11 @@ fn verdict(err: &EnterError) -> Response {
         Refusal::Backoff => {
             // Capacity is full: tell the client when to come back.
             // `Retry-After` is in SECONDS (RFC 9110) and the crate's
-            // advice is in milliseconds -- so convert, rounding UP: a
+            // advice is in MILLISECONDS -- so convert, rounding UP: a
             // client that comes back too early is a client that comes
-            // back too early.
+            // back too early. The exact advice rides NEXT to it, in the
+            // unit the crate actually speaks, so a client that can act
+            // on milliseconds does not have to guess.
             let wait_ms = retry_after_ms(err);
             let wait_s = wait_ms.saturating_add(999) / 1000;
             let mut response =
@@ -185,12 +272,19 @@ fn verdict(err: &EnterError) -> Response {
                 if let Ok(value) = HeaderValue::from_str(&wait_s.to_string()) {
                     response.headers_mut().insert(RETRY_AFTER, value);
                 }
+                if let Ok(value) = HeaderValue::from_str(&wait_ms.to_string()) {
+                    response.headers_mut().insert(RETRY_AFTER_MS, value);
+                }
             }
             response
         }
         Refusal::FailFast => {
             // The breaker is open: the downstream is degraded.
-            (StatusCode::SERVICE_UNAVAILABLE, "the downstream is unavailable").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the downstream is unavailable",
+            )
+                .into_response()
         }
         Refusal::BadRequest => {
             (StatusCode::BAD_REQUEST, "the request was rejected").into_response()
@@ -233,13 +327,54 @@ exactly once. A transaction that dies sends its death notice to the reaper,
 and a resource whose teardown is asynchronous moves to the closer instead
 of dying on the stack that owned it.
 
+ONE owner per failure, and the template shows all three exits in one run:
+the work that succeeds commits silently; the work that fails on a LIVE
+stack is compensated IN PLACE, and no death notice flies; the work the
+deadline kills is compensated by the REAPER, because there was no
+`.await` left to compensate on. The resource is armed INSIDE the work,
+before the first await, so a dead frame hands it to the closer instead of
+dropping a socket on the floor -- and on the honest-error path it is taken
+back, so the compensation and the closer never own the same object.
+
+The shutdown is the last part of the contract: `is_quiescent()` is the
+strict barrier (no live transaction AND no pending teardown), and the node
+goes only after it opens.
+
 ```rust
+//! Production template: one request, one transaction, one reaper.
+//!
+//! The handler holds a slot for the whole transaction; the work and the
+//! deadline race in a `select!`; the lease channel carries the death notice
+//! to a background reaper, and the resource mailbox carries the object that
+//! needs an async teardown.
+//!
+//! The transaction has THREE exits, and this run shows all of them:
+//!
+//! | order | what happens | who compensates |
+//! |---|---|---|
+//! | 1 | the work wins | nobody -- the transaction commits silently |
+//! | 2 | the DEADLINE wins and kills the frame | the REAPER -- the stack died with the work |
+//! | 3 | the work fails | nobody -- the compensation ran IN PLACE |
+//!
+//! ONE owner per failure: order 2 is compensated by the reaper (the stack
+//! died, there was no `.await` left to compensate on), order 3 is
+//! compensated in place (the stack was alive). Never both for one
+//! transaction -- two owners would mean two refunds for one dead order.
+//!
+//! Run:
+//! ```powershell
+//! cargo run --manifest-path templates/tokio_lease/Cargo.toml
+//! ```
+
 use snubber::{AsyncResource, LeaseChannel, ResourceChannel, SnubberNode};
 use std::error::Error;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// A resource whose teardown is async: it cannot die on the stack that owns
+/// The request budget. Order 2 sleeps past it.
+const DEADLINE: Duration = Duration::from_millis(50);
+
+/// A resource whose teardown is ASYNC: it cannot die on the stack that owns
 /// it, so it moves to the reaper instead.
 struct Outbox {
     lines: Vec<String>,
@@ -253,6 +388,24 @@ impl Outbox {
     }
 }
 
+/// The backend call, with its budget.
+async fn do_work(order_id: u64) -> Result<(), Box<dyn Error + Send + Sync>> {
+    match order_id {
+        // The fast path: the work fits in the budget.
+        1 => {
+            sleep(Duration::from_millis(10)).await;
+            Ok(())
+        }
+        // The slow path: the DEADLINE wins the race and kills this frame.
+        2 => {
+            sleep(Duration::from_millis(500)).await;
+            Ok(())
+        }
+        // The honest failure: the backend said no, and the stack is alive.
+        _ => Err("the backend refused the order".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // One node owns the bulkhead, the breaker and the lease sink.
@@ -262,7 +415,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .lease_sink(lease_tx)
         .build();
 
-    // The reaper: one task compensates the transactions that died.
+    // The reaper: it compensates the transactions that DIED -- the ones
+    // whose stack was killed before the compensation could run.
     let reaper = tokio::spawn(async move {
         while let Some(delivery) = lease_rx.recv_async().await {
             let event = delivery.event;
@@ -271,6 +425,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 event.context, event.stage
             );
             // ... compensate here: refund, release, retry ...
+            // The compensation MUST be idempotent: a scope cancelled
+            // DURING a compensation leaves the reaper to compensate too.
+            println!("[reaper] order {}: the refund is issued", event.context);
             // The acknowledgement is what lets the slot come home.
             let _ = delivery.settle_compensated();
         }
@@ -280,10 +437,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (res_tx, res_rx) = ResourceChannel::pair_bound::<Outbox>(16, &node);
     let closer = tokio::spawn(async move {
         while let Some(mut hand) = res_rx.recv_async().await {
-            // The teardown runs in place -- and it may fail.
+            println!("[closer] tearing down {} line(s)", hand.value().lines.len());
+            // The teardown runs IN PLACE -- and it may fail.
             let closed = hand.value_mut().flush().await.is_ok();
             if closed {
-                // Only on Ok: the node can now prove the teardown ended.
+                // Only on Ok: the node can now PROVE the teardown ended.
                 let _ = hand.settle_teardown();
             }
             // On Err the node books an unfinished teardown: the resource may
@@ -293,54 +451,108 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // The request path.
     for order_id in 1..=3u64 {
-        // The slot is held for the whole transaction.
-        let mut guard =
-            node.enter_auto(|| println!("[request] rollback: release the order"))?;
-        guard.set_context(order_id);
-
-        // The work and the deadline race. Whoever wins, the slot comes home
-        // exactly once: commit() on success, the rollback on the error path.
+        // The TRANSACTION lives inside the work future: when the deadline
+        // kills the future, the transaction dies WITH it -- the guard
+        // fires its death notice to the reaper, and the armed resource
+        // falls to the closer.
         let work = async {
-            sleep(Duration::from_millis(10)).await;
-            Ok::<(), std::io::Error>(())
+            // The slot is held for the whole transaction.
+            let mut guard = node
+                .enter_async_auto(|| {
+                    // The guard's OWN rollback: LOCAL cleanup only. The
+                    // BUSINESS compensation (the refund) belongs to
+                    // whoever OWNS this failure -- here, or in the
+                    // reaper, but never both: two owners would mean two
+                    // refunds for one dead transaction.
+                })
+                .await?;
+            guard.set_context(order_id);
+
+            // The resource is ARMED before the first await: if this frame
+            // dies mid-flight, the resource MOVES to the closer instead of
+            // dying on the stack that owned it.
+            let armed = AsyncResource::new(
+                Outbox {
+                    lines: vec![format!("receipt-{order_id}")],
+                },
+                res_tx.clone(),
+            );
+
+            match do_work(order_id).await {
+                Ok(()) => {
+                    // SUCCESS: the resource comes back to the caller and
+                    // the transaction commits -- silently, no event, no
+                    // compensation.
+                    guard.commit();
+                    Ok(armed.into_inner())
+                }
+                Err(err) => {
+                    // The HONEST error: the stack is alive, so the
+                    // compensation runs HERE, in place, with the slot
+                    // still held.
+                    //
+                    // The resource is taken BACK first: the compensation
+                    // and the closer must never own the same object, so
+                    // it is closed here and the closer never sees it.
+                    let mut outbox = armed.into_inner();
+                    let _ = outbox.flush().await;
+                    println!("[request] order {order_id}: compensated in place");
+                    // The guard is disarmed AFTER the compensation: the
+                    // compensation already ran, so NO death notice flies
+                    // and the reaper has nothing left to do.
+                    guard.settle_compensated();
+                    Err(err)
+                }
+            }
         };
+
+        // The deadline: a real request has a budget.
         let deadline = async {
-            sleep(Duration::from_secs(1)).await;
+            sleep(DEADLINE).await;
         };
+
         let outcome = tokio::select! {
             result = work => result,
-            _ = deadline => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the deadline won",
-            )),
+            _ = deadline => Err("the deadline won".into()),
         };
 
         match outcome {
-            Ok(()) => {
-                guard.commit();
-            }
+            Ok(outbox) => println!(
+                "[request] order {order_id} committed with {} line(s)",
+                outbox.lines.len()
+            ),
             Err(err) => println!("[request] order {order_id} failed: {err}"),
         }
-
-        // A resource that needs an async teardown: it is moved to the
-        // reaper when the scope ends, and it comes back on success.
-        let armed = AsyncResource::new(
-            Outbox {
-                lines: vec!["receipt".to_string()],
-            },
-            res_tx.clone(),
-        );
-        let _outbox = armed.into_inner();
     }
 
-    // Let the reaper see the death notices, then read the node's own books.
-    sleep(Duration::from_millis(50)).await;
+    // The shutdown, in the order that makes it honest.
+    //
+    // 1. The BARRIER. `is_quiescent()` is the STRICT form: no live
+    //    transaction AND no pending teardown. The reaper holds the slot
+    //    of a dead transaction until it has compensated it, and the
+    //    closer holds a teardown until it has flushed -- so THIS wait is
+    //    what proves that nothing is still in flight.
+    while !node.is_quiescent() {
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // The books, read before the node goes.
     let stats = node.stats();
     println!(
-        "[node] {} transactions started, {} trips",
-        stats.total_started, stats.breaker_trips
+        "[node] {} transactions started, {} trips, {} implicit drops",
+        stats.total_started, stats.breaker_trips, stats.implicit_drops
     );
-    drop((reaper, closer, res_tx));
+
+    // 2. The senders go: the resource mailbox first (its sender holds a
+    //    handle to the node), then the node itself -- the node holds the
+    //    lease mailbox's LAST sender, so dropping it CLOSES that channel
+    //    and the reaper can end.
+    drop(res_tx);
+    drop(node);
+
+    // 3. The background tasks end on their own: both mailboxes are closed.
+    let _ = reaper.await;
+    let _ = closer.await;
     Ok(())
 }
 ```

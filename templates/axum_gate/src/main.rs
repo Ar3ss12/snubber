@@ -10,19 +10,42 @@
 //! counted in the ticket's own column -- no fault, no streak, no mutex
 //! -- while the default stays fail-closed.
 //!
+//! The ticket has FOUR exits, and the perimeter uses three of them:
+//!
+//! * `commit()` -- the work succeeded; the slot comes home and the
+//!   failure streak is wiped;
+//! * `fail(kind)` -- the BACKEND failed; the node books the fault, so a
+//!   downstream that stays broken opens the breaker;
+//! * `cancel()` -- the CLIENT left; one lock-free counter, no fault;
+//! * the bare `Drop` -- nobody declared the exit, so the node's policy
+//!   decides: on this node it is the same benign exit as `cancel()`.
+//!
 //! Run:
 //! ```powershell
 //! cargo run --manifest-path templates/axum_gate/Cargo.toml
 //! ```
+//!
+//! Try it:
+//! ```powershell
+//! curl.exe -X POST http://localhost:3000/charge -d "7"     # 200: committed
+//! curl.exe -X POST http://localhost:3000/charge -d "0"     # 502: the ticket failed
+//! curl.exe -X POST http://localhost:3000/charge -d "abc"   # 400: never admitted
+//! ```
 
 use axum::extract::State;
-use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
+use axum::http::{header::RETRY_AFTER, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use snubber::{
-    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, Refusal, SnubberNode,
+    classify, retry_after_ms, AsyncGate, BenignExits, EnterError, FaultKind, Refusal, SnubberNode,
 };
+use std::time::Duration;
+use tokio::time::sleep;
+
+/// The exact advice, in the unit the crate speaks. `Retry-After` is in
+/// SECONDS (RFC 9110); this one is in MILLISECONDS.
+const RETRY_AFTER_MS: HeaderName = HeaderName::from_static("x-retry-after-ms");
 
 #[derive(Clone)]
 struct App {
@@ -47,9 +70,42 @@ async fn charge(State(app): State<App>, body: String) -> Response {
         Err(err) => return verdict(&err),
     };
 
-    // ... the real work would run here ...
-    ticket.commit();
-    (StatusCode::OK, format!("charged {order_id}")).into_response()
+    // The work: a downstream call that can be CANCELLED. If the client
+    // hangs up here, the request future is dropped and the ticket's bare
+    // Drop runs -- and on a `ClientSide` node that is a BENIGN exit: one
+    // lock-free counter, no fault, no streak, no mutex. The breaker does
+    // not open because the CLIENT left.
+    match call_downstream(order_id).await {
+        Ok(receipt) => {
+            // SUCCESS: the slot is released and the failure streak is
+            // wiped. No fault, no allocation, no mutex.
+            ticket.commit();
+            (StatusCode::OK, format!("charged {order_id}: {receipt}")).into_response()
+        }
+        Err(err) => {
+            // The BACKEND failed, not the client. The ticket books it (a
+            // FaultRecord, the failure streak, the policy table), so a
+            // downstream that stays broken opens the breaker and the next
+            // request gets a 503 instead of a slow answer.
+            ticket.fail(FaultKind::Timeout);
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("the downstream failed: {err}"),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The downstream call. A real one is a database or a gateway; this one
+/// sleeps, so the request can be cancelled while it is in flight.
+async fn call_downstream(order_id: u64) -> Result<String, &'static str> {
+    sleep(Duration::from_millis(20)).await;
+    if order_id == 0 {
+        // A deterministic failure, so the `fail` branch is reachable.
+        return Err("the downstream did not answer in time");
+    }
+    Ok(format!("receipt-{order_id}"))
 }
 
 /// The refusal mapper: every verdict is an HTTP status the client can act
@@ -59,9 +115,11 @@ fn verdict(err: &EnterError) -> Response {
         Refusal::Backoff => {
             // Capacity is full: tell the client when to come back.
             // `Retry-After` is in SECONDS (RFC 9110) and the crate's
-            // advice is in milliseconds -- so convert, rounding UP: a
+            // advice is in MILLISECONDS -- so convert, rounding UP: a
             // client that comes back too early is a client that comes
-            // back too early.
+            // back too early. The exact advice rides NEXT to it, in the
+            // unit the crate actually speaks, so a client that can act
+            // on milliseconds does not have to guess.
             let wait_ms = retry_after_ms(err);
             let wait_s = wait_ms.saturating_add(999) / 1000;
             let mut response =
@@ -70,12 +128,19 @@ fn verdict(err: &EnterError) -> Response {
                 if let Ok(value) = HeaderValue::from_str(&wait_s.to_string()) {
                     response.headers_mut().insert(RETRY_AFTER, value);
                 }
+                if let Ok(value) = HeaderValue::from_str(&wait_ms.to_string()) {
+                    response.headers_mut().insert(RETRY_AFTER_MS, value);
+                }
             }
             response
         }
         Refusal::FailFast => {
             // The breaker is open: the downstream is degraded.
-            (StatusCode::SERVICE_UNAVAILABLE, "the downstream is unavailable").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the downstream is unavailable",
+            )
+                .into_response()
         }
         Refusal::BadRequest => {
             (StatusCode::BAD_REQUEST, "the request was rejected").into_response()
