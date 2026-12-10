@@ -1008,6 +1008,16 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   now points at `docs/INVARIANTS.md`, where the invariants live, and
   says only what the helper does.
 
+- **THE COLD FRAME COULD NAME A DEAD TAPE CELL.** `FlightTape::from_raw`
+  bounded `next` and `len` SEPARATELY, so a frame whose cursor
+  disagreed with its length produced a tape that disagreed with ITSELF:
+  `iter()` and `oldest()` read the live region `0..len`, while
+  `newest()` and `last_with_code()` walked from the cursor into cells
+  the tape never owned. The ring invariant is restored at the boundary -- a
+  tape that is not full holds its cells at `0..len`, so `next` MUST be
+  `len` -- and a decoded frame now names only live cells. Pinned by a
+  test that feeds `from_raw` a crooked cursor.
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
@@ -1020,7 +1030,7 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **979 passed / 0 failed / 7 ignored** (85 unit + 850
+The suite is now **980 passed / 0 failed / 7 ignored** (86 unit + 850
 integration in 103 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

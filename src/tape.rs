@@ -3,7 +3,7 @@
 //!
 //! The node's own flight recorder is a `VecDeque` behind `std`: a recorder
 //! that allocates on the way to a crash is the first thing to fail. `code`
-//! is the CALLER's vocabulary — the crate stores it and never interprets it.
+//! is the caller's vocabulary — the crate stores it and never interprets it.
 
 /// One tape cell: `(epoch, task_id, code)`, 24 B on 64-bit, `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -18,8 +18,7 @@ pub struct TapeEntry {
 }
 
 impl TapeEntry {
-    /// Empty cell (all zeros); every field is public, so this is just a
-    /// shorthand for the array initializer.
+    /// Zeroed placeholder entry.
     pub const EMPTY: Self = Self {
         epoch: 0,
         task_id: 0,
@@ -40,7 +39,7 @@ impl TapeEntry {
 /// Fixed-capacity tape of the most recent [`TapeEntry`] values.
 ///
 /// `N` is the number of events the tape remembers; recording past it
-/// overwrites the oldest cell, so the tape always holds the LAST `N` events
+/// overwrites the oldest cell, so the tape always holds the last `N` events
 /// in order. `N = 0` is legal and records nothing (a tape sized from a
 /// config value must not turn a zero into a panic).
 ///
@@ -143,8 +142,7 @@ impl<const N: usize> FlightTape<N> {
         }
     }
 
-    /// Most recent entry carrying `code` — the "what was the last thing this
-    /// task did before it died" query, walked newest first.
+    /// Most recent entry matching `code`, searched newest first.
     #[must_use]
     pub fn last_with_code(&self, code: u32) -> Option<&TapeEntry> {
         for age in 0..self.len {
@@ -201,11 +199,12 @@ impl<const N: usize> FlightTape<N> {
         if N == 0 {
             return Self::new();
         }
-        Self {
-            slots,
-            next: next % N,
-            len: len.min(N),
-        }
+        let len = len.min(N);
+        // The ring invariant: a tape that is not full holds its cells at
+        // 0..len, so `next` MUST be `len` -- else `newest()` names a
+        // dead cell. Pinned by the hostile-frame test.
+        let next = if len < N { len } else { next % N };
+        Self { slots, next, len }
     }
 }
 
@@ -293,5 +292,33 @@ mod tests {
         tape.record_code(9, 9, 9);
         assert!(tape.iter().map(|e| e.code).eq([9u32]));
         assert_eq!(tape.len(), 1, "a cleared tape starts over, not half-full");
+    }
+
+    #[test]
+    fn a_hostile_next_cannot_disagree_with_the_live_region() {
+        // `next = 4` with `len = 2`: the live cells are 0..2, so a reader
+        // that trusts `next` names slot 3 -- a cell the tape never owned.
+        let slots = [
+            TapeEntry::new(1, 10, 11),
+            TapeEntry::new(2, 20, 22),
+            TapeEntry::EMPTY,
+            TapeEntry::new(99, 99, 99),
+            TapeEntry::EMPTY,
+            TapeEntry::EMPTY,
+        ];
+        let tape = FlightTape::<6>::from_raw(slots, 4, 2);
+        assert!(
+            tape.iter().map(|e| e.code).eq([11u32, 22]),
+            "the live region is 0..len"
+        );
+        assert_eq!(
+            tape.newest().map(|e| e.code),
+            Some(22),
+            "newest is the last live cell, not a dead one"
+        );
+        assert!(
+            tape.last_with_code(99).is_none(),
+            "a dead cell is never named"
+        );
     }
 }
