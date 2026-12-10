@@ -975,8 +975,8 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **925 passed / 0 failed / 7 ignored** (85 unit + 796
-integration in 102 files + 50 doc-tests).
+The suite is now **976 passed / 0 failed / 7 ignored** (85 unit + 847
+integration in 102 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 
