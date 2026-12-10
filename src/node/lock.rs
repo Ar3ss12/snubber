@@ -1,5 +1,9 @@
 //! lock.rs — poison-tolerant access to a lock the caller already holds:
 //! the SAME `Mutex`, a counted poison recovery.
+//!
+//! WHY HERE: the trait needs a `SnubberNode` — it is an adapter over
+//! `lock_poison_tolerant` — so it lives with the node, and the core-only
+//! `protect` module keeps no `std` item of its own.
 
 use super::SnubberNode;
 
