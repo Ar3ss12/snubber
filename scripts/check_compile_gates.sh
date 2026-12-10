@@ -69,7 +69,7 @@ fi
 # Gate 2: Saturating arithmetic on counters in src/node.rs
 # (scoped to node.rs on purpose: the fields are private to it — tests,
 # benches, and examples define their own unrelated `in_flight`s.)
-echo -n "[2/7] Auditing saturating counters in src/node.rs... "
+echo -n "[2/7] Auditing saturating counters in the node module... "
 # Scope is DERIVED at run time, not hand-listed: every `pub u64` /
 # `pub [u64; N]` field of the SnubberStats ledger plus NodeInner's
 # `in_flight`. The hand-maintained list this replaces had already drifted
@@ -118,7 +118,7 @@ if [ -n "${COUNTER_NAMES}" ]; then
 fi
 
 # Gate 3: Lock-hygiene audit in Phase A/C
-echo -n "[3/7] Auditing zero-panic mutex discipline in src/node.rs... "
+echo -n "[3/7] Auditing zero-panic mutex discipline in the node module... "
 # Division of labour since the 0.6.11 audit: panic-macro discipline
 # (`unwrap`/`expect`/`panic!`) is carried by the compiler oracle
 # `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` in
@@ -157,7 +157,7 @@ scan_hits() { # $1 = haystack, $2 = pattern; sets SCAN_HITS / SCAN_RC
     SCAN_HITS="$(printf '%s\n' "$1" | grep -En "$2")" && SCAN_RC=0 || SCAN_RC=$?
 }
 if [ -n "$GATE3_BAD" ]; then
-    echo "FAIL: could not extract the lock-path function bodies from src/node.rs: ${GATE3_BAD}(renamed or moved?)"
+    echo "FAIL: could not extract the lock-path function bodies from the node module: ${GATE3_BAD}(renamed or moved?)"
     FAILURES=$((FAILURES + 1))
 else
     scan_hits "$(printf '%s\n%s\n' "$GATE3_SYNC" "$GATE3_RECORD")" \

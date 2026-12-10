@@ -57,7 +57,7 @@ if (Test-Path "$RepoRoot\src\node") {
 }
 
 # Gate 2: Saturating arithmetic on counters in src/node.rs
-Write-Host "[2/7] Auditing saturating counters in src/node.rs..." -NoNewline
+Write-Host "[2/7] Auditing saturating counters in the node module..." -NoNewline
 # Scope is DERIVED at run time, not hand-listed: every pub u64 / pub [u64; N]
 # field of the SnubberStats ledger plus NodeInner's in_flight. Parity with
 # the .sh gate: both derive the same set from the same struct, so a new
@@ -90,7 +90,7 @@ if ($CounterNames.Count -le 1) {
 }
 
 # Gate 3: Lock-hygiene audit in Phase A/C (no foreign calls / formatting under lock)
-Write-Host "[3/7] Auditing zero-panic mutex discipline in src/node.rs..." -NoNewline
+Write-Host "[3/7] Auditing zero-panic mutex discipline in the node module..." -NoNewline
 # Extract each lock-path body from its signature line to the closing brace
 # at the SIGNATURE's indent. Parity with the .sh gate: all three functions
 # are scanned, not only record_locked. Select-String is line-based and
@@ -126,7 +126,7 @@ foreach ($Name in $Gate3Bodies.Keys) {
 $SyncBodies = @($Gate3Bodies["enter_inner"]) + @($Gate3Bodies["record_locked"])
 $AsyncBody = @($Gate3Bodies["enter_async_attempt"])
 if ($Gate3Missing.Count -gt 0) {
-    Write-Host " FAIL: could not extract lock-path bodies from src\node.rs: $($Gate3Missing -join ', ') (renamed or moved?)" -ForegroundColor Red
+    Write-Host " FAIL: could not extract lock-path bodies from the node module: $($Gate3Missing -join ', ') (renamed or moved?)" -ForegroundColor Red
     $Failures++
 } else {
     # Panic-macro discipline (unwrap/expect/panic!) moved to the compiler
