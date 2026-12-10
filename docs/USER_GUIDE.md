@@ -854,7 +854,11 @@ On firmware the same `kick()` strokes the hardware WDT (`WdtSink`;
 A hardware ISR cannot take a mutex, sleep, or call `enter()`. It
 pushes a packed `IsrSignal` (`opcode:8 | reason:8 | value:16` in one
 `AtomicU32`); the main loop pops and steers. `head`/`tail` are
-`AtomicU8` — M0-safe byte atomics, no CAS, no `cpsid i`.
+`AtomicU8` — byte atomics, no CAS, no `cpsid i` (the ring's counters and
+its `shed` counter need none). The TRIP LATCH is different: `trip_word`
+is an `AtomicU32` whose `fetch_or`/`swap` need a CAS, so the bridge
+needs `thumbv7em` (Cortex-M4/M7) or a `portable-atomic` shim — a bare
+Cortex-M0 (`thumbv6m`) has neither.
 
 ```rust
 use snubber::{IsrBridge, IsrSignal, OP_EMERGENCY_TRIP, OP_PULSE};

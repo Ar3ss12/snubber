@@ -1019,6 +1019,20 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   test that feeds `from_raw` a crooked cursor. The law is published as
   invariant 46 (`docs/INVARIANTS.md`).
 
+- **THE ISR RING NEEDS NO CAS, AND `pending()` NO LONGER UNDERFLOWS.**
+  The `shed` counter was incremented through a `compare_exchange_weak`
+  loop that defended against TWO producers -- which the SPSC contract
+  forbids anyway: the producer owns `head` and `shed` alone, so a plain
+  saturating load-then-store is enough and the ring needs no CAS at all.
+  `pending()` read `head` BEFORE `tail`, so a monitor thread could see
+  a head the consumer had already passed: the modular difference
+  underflowed and `.min(16)` reported a FULL ring on an empty one. It
+  now reads the tail first and the foreign index with `Acquire`. The
+  opcode `0` reserve is documented where a user packs the opcode, and
+  the guide's "M0-safe" claim is scoped to what is really M0-safe: the
+  trip latch's `fetch_or`/`swap` need a CAS, so the bridge needs
+  `thumbv7em` (Cortex-M4/M7) or a `portable-atomic` shim.
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
@@ -1031,8 +1045,8 @@ AsyncResource::into_inner
 
 ### Test count
 
-The suite is now **980 passed / 0 failed / 7 ignored** (86 unit + 850
-integration in 103 files + 51 doc-tests).
+The suite is now **982 passed / 0 failed / 7 ignored** (86 unit + 852
+integration in 104 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 

@@ -1,8 +1,6 @@
 //! isr.rs — the lock-free SPSC ring from an interrupt to the main loop:
 //! 16 slots, and the emergency trips bypass the ring.
 //!
-//! FORMAT CONTRACT: 16 slots is the published ceiling — the mask, the
-//! `u8` head/tail counters and the firmware-side producer all assume it.
 //! SPSC CONTRACT: the ISR owns `head`, the main loop owns `tail`; two
 //! producers on one bridge corrupt the ring regardless of the atomics.
 //!
@@ -45,6 +43,10 @@ pub struct IsrSignal {
 
 impl IsrSignal {
     /// Pack a signal (`reason` = sensor id, `value` = reading/counter).
+    ///
+    /// Opcode `0` is RESERVED: `try_pop` skips a cell whose opcode is
+    /// `0` (a malformed cell), so a signal packed with opcode `0` never
+    /// comes back out of the ring.
     #[inline]
     #[must_use]
     pub const fn new(opcode: u8, reason: u8, value: u16) -> Self {
@@ -119,9 +121,8 @@ pub struct IsrBridge {
 }
 
 impl IsrBridge {
-    /// Empty bridge (call once at boot; for a `static` bridge use
-    /// `IsrBridge::new()` in a `static` initializer — the array is
-    /// built cell-by-cell with no shared interior-mutable const).
+    /// Empty bridge (call once at boot; in a `static` initializer use
+    /// `IsrBridge::new()` -- explicit array init for MSRV 1.70).
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
@@ -185,28 +186,18 @@ impl IsrBridge {
     /// (saturating); emergency trips never go through here — they use
     /// `trip()` and bypass the ring.
     ///
-    /// Single producer per bridge: the ISR owns `head`, the main loop owns
-    /// `tail` (SPSC). Two producers sharing one bridge would corrupt the
-    /// ring regardless of the atomics.
+    /// The producer owns `head` alone (SPSC — see the module contract).
     #[inline]
     pub fn try_push(&self, signal: IsrSignal) -> Result<(), IsrPushError> {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= ISR_RING_CAP as u8 {
-            // Saturating add as one CAS loop: a load-then-add let two
-            // producers on the u16::MAX edge wrap the counter to zero
-            // exactly when shed volume matters most.
-            let mut cur = self.shed.load(Ordering::Relaxed);
-            while cur < u16::MAX {
-                match self.shed.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
+            // Saturating add: the producer owns `shed` alone, so a plain
+            // load-then-store is enough. A CAS loop defended against two
+            // producers -- which the SPSC contract forbids anyway.
+            let cur = self.shed.load(Ordering::Relaxed);
+            if cur < u16::MAX {
+                self.shed.store(cur + 1, Ordering::Relaxed);
             }
             return Err(IsrPushError::Full);
         }
@@ -241,15 +232,17 @@ impl IsrBridge {
     }
 
     /// Signals waiting (`head - tail`, wrapping-safe).
+    ///
+    /// The tail is read FIRST: `head` only moves forward, so a fresh
+    /// `head` over an older `tail` cannot underflow the difference.
     #[inline]
     pub fn pending(&self) -> u8 {
-        let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
         head.wrapping_sub(tail).min(ISR_RING_CAP as u8)
     }
 
-    /// Empty probe for the hot-loop poll (`conduit.check_directive()`
-    /// + `bridge.is_empty()` = two `Acquire` loads, no locks, no sleep).
+    /// Empty probe for the hot-loop poll (one `Acquire` load, no locks, no sleep).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.tail.load(Ordering::Relaxed) == self.head.load(Ordering::Acquire)
@@ -276,8 +269,7 @@ const _: () = {
 };
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-// tests exercise the panic paths on purpose; the unwinds ARE the contract
+#[allow(clippy::expect_used)]
 mod unit_tests {
     use super::*;
 
