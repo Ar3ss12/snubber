@@ -29,6 +29,7 @@
 //!   src/node/books.rs     the counter books
 //!   src/node/recording.rs the flight tape
 //!   src/node/ledger.rs    the node ledger
+//!   src/node/lock.rs      poison-tolerant lock access
 //!   src/node/permits.rs   the permits
 //!   src/node/profile.rs   the execution profile
 //!   src/node/bodies.rs    the rollback bodies
@@ -68,11 +69,16 @@ mod bodies;
 mod books;
 mod builder;
 mod ledger;
+mod lock;
 mod permits;
 mod profile;
 mod recording;
 mod settle;
 mod telemetry;
+
+/// Poison-tolerant lock access. The trait lives with the node because it
+/// needs one: it adapts `lock_poison_tolerant` for a foreign mutex.
+pub use lock::SafeLockExt;
 
 /// One recorded fault: what, where, in which transaction.
 ///

@@ -943,7 +943,20 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   mechanical (a rename at the use site). The name `SlotPermit` now belongs
   to the NEW perimeter ticket -- a different contract with different exits.
 
+### Changed
+
+- **`SafeLockExt` MOVED to the node module, and every path still
+  resolves.** The trait is an adapter over
+  `SnubberNode::lock_poison_tolerant`, so it now lives with the node
+  (`snubber::node::SafeLockExt`) instead of inside the core-only
+  `protect` module -- the core module keeps no `std` item of its own.
+  `snubber::SafeLockExt` and `snubber::protect::SafeLockExt` both still
+  resolve (the old path is a re-export), so no caller changes; the
+  declaration below names the trait because the surface gate measures the
+  module that DECLARES an item, and the declaration moved.
+
 <!-- api-breaks
+SafeLockExt
 SnapshotV1
 SlotPermit
 LeasePermit
