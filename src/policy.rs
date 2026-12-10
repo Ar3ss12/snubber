@@ -4,6 +4,10 @@
 //! failures and the declarative policy types live here, so even `no_std`
 //! firmware can classify faults. Policy EXECUTION belongs to the node;
 //! capturing commands need `alloc` and live in `ClosurePolicy`.
+//!
+//! The pacing math (jitter, AIMD) lives here too: it is traffic control,
+//! not a fault catalog -- and a third algorithm is what earns a file of its
+//! own (`pacing.rs`), not the second.
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -515,14 +519,13 @@ const fn spread_hash(mut salt: u64) -> u64 {
 
 /// `base_ms` moved by at most `spread_percent` in either direction.
 ///
-/// The result lies in `[base − base·p/100, base + base·p/100]`;
-/// `spread_percent == 0` (or `base_ms == 0`) returns the base unchanged,
-/// and `100` is full jitter, `[0, 2·base]`.
+/// The band is `[base − base·p/100, base + base·p/100]`: `spread_percent == 0`
+/// (or `base_ms == 0`) returns the base unchanged, and `100` — or anything
+/// above it — is full jitter, `[0, 2·base]`.
 ///
 /// Spread, not randomness: the same salt always yields the same millisecond
-/// count. `salt == 0` hashes to `0` and always lands on the low edge of the
-/// band — treat it as "no jitter" (`spread_percent = 0`), not as a neutral
-/// value.
+/// count. `salt == 0` hashes to `0` — it always lands on the low edge of the
+/// band, i.e. "no jitter" (`spread_percent = 0`), not a neutral value.
 ///
 /// ```
 /// use snubber::jitter_ms;
@@ -538,6 +541,14 @@ pub const fn jitter_ms(base_ms: u64, spread_percent: u8, salt: u64) -> u64 {
     if base_ms == 0 || spread_percent == 0 {
         return base_ms;
     }
+    // A spread over 100 % is FULL JITTER: the band is [0, 2·base]. Without
+    // the clamp the spread could exceed the base, and the subtraction below
+    // would underflow.
+    let spread_percent = if spread_percent > 100 {
+        100
+    } else {
+        spread_percent
+    };
     let spread = ((base_ms as u128 * spread_percent as u128) / 100) as u64;
     if spread == 0 {
         return base_ms;
@@ -553,9 +564,9 @@ pub const fn jitter_ms(base_ms: u64, spread_percent: u8, salt: u64) -> u64 {
 /// Each clean window adds `step`; each pressure event keeps `keep_percent`
 /// of the ceiling. The ceiling never drops below `min` or rises above `max`.
 ///
-/// Feed it **one outcome per window** — a second of traffic, a batch, a
-/// macro run — never one per admission: an additive step per admission makes
-/// the ceiling grow without bound between two samples.
+/// Feed it **one outcome per window**, never one per admission: an additive
+/// step per admission makes the ceiling grow without bound between two
+/// samples.
 ///
 /// ```
 /// use snubber::AimdLimit;
@@ -816,6 +827,33 @@ mod tests {
                 u64::MAX - spread
             );
         }
+    }
+
+    #[test]
+    fn a_spread_over_a_hundred_is_full_jitter() {
+        // The band of a full spread is [0, 2·base]. A spread OVER 100 % must
+        // not compute a spread of 2·base and then subtract it from base:
+        // that underflowed -- a panic in a debug build, a wrapped number in
+        // a release one.
+        let v = jitter_ms(1_000, 200, 7);
+        assert!(
+            (0..=2_000).contains(&v),
+            "200 % must stay inside the full-jitter band: {v}"
+        );
+        assert_eq!(
+            v,
+            jitter_ms(1_000, 100, 7),
+            "a spread over 100 % IS full jitter: the same salt, the same value"
+        );
+
+        // The top of the range: the band saturates, it does not wrap, and the
+        // call must not panic at all.
+        let big = jitter_ms(u64::MAX, 200, 7);
+        assert_eq!(
+            big,
+            jitter_ms(u64::MAX, 100, 7),
+            "a spread over 100 % IS full jitter at the top of the range too"
+        );
     }
 
     #[test]

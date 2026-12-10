@@ -1030,17 +1030,17 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   lines of a captured `cargo test` run -- but a captured run can print a
   suite's tests more than once: `tests/rotation.rs` printed its 13 tests
   THREE times in one run, so the parsed sum read 965 tests where the suite
-  has 953. The gate now counts the REGISTERED tests through
+  had 953. The gate now counts the REGISTERED tests through
   `cargo test -- --list` (the ignored lanes through the same list with
   `--ignored`), so the number is enumerated once instead of summed out of a
-  log. The floor moved 700 -> 900: the crate carries 953 registered tests
-  (89 unit + 813 integration in 105 files + 51 doc-tests), 946 of them green
-  and 7 ignored, so a `cfg` slip that drops more than 53 tests fails here.
+  log. The floor moved 700 -> 900: the crate carries 954 registered tests
+  (90 unit + 813 integration in 105 files + 51 doc-tests), 947 of them green
+  and 7 ignored, so a `cfg` slip that drops more than 47 green tests fails here.
 
 - **AND THE PUBLISHED NUMBER COUNTED THE DOC-TESTS TWICE.** The documented
   figure was the `--list` total PLUS the doc-test total -- but
   `cargo test -- --list` already lists the doc-tests, under their own
-  `Doc-tests` header. The suite has 953 registered tests, 946 green and 7
+  `Doc-tests` header. The suite has 954 registered tests, 947 green and 7
   ignored; the count below now says so. The 0.10.0 section keeps the figure
   it published (849), which carries the same double-count (801 real + 48
   doc-tests): it is the record of that release, and the method that produced
@@ -1135,6 +1135,15 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   why a returned `RollbackStall` is not catastrophic, and the AIMD clamp
   and the one-outcome-per-window rule. The named blocks lost 38 % of their
   lines; the module's comment lines went 196 -> 172.
+- **THE JITTER BAND BROKE ITSELF ABOVE 100 %.** `jitter_ms(base_ms,
+  spread_percent, salt)` computed the spread as `base_ms·p/100` and then
+  subtracted it from the base, so a spread over 100 % made the band go
+  NEGATIVE and `base_ms - spread` panicked with "attempt to subtract with
+  overflow" in a debug build (a wrapped number in a release one). A spread
+  over 100 % is FULL JITTER now, `[0, 2·base]`, and the band never goes
+  negative. MEASURED: `jitter_ms(1_000, 200, 7)` panicked before the fix; it
+  now returns a value inside `[0, 2_000]` and equals
+  `jitter_ms(1_000, 100, 7)` -- the same salt, the same value.
 
 ### Breaking changes
 
@@ -1285,7 +1294,7 @@ RankedEntry::snapshot_v1
 
 ### Test count
 
-The suite is now **946 passed / 0 failed / 7 ignored** (89 unit + 813
+The suite is now **947 passed / 0 failed / 7 ignored** (90 unit + 813
 integration in 105 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

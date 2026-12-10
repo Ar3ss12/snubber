@@ -3648,6 +3648,8 @@ let limit = if window_was_clean {
   supplies variation and gets determinism back (that is what makes the band
   testable). Pass a salt that differs per waiter — `salt == 0` hashes to `0`
   and always lands on the low edge, i.e. no jitter at all.
+* **A spread over `100 %` is full jitter** (`[0, 2·base]`): the band never
+  goes negative.
 
 ### Runtime node names
 
