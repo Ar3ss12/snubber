@@ -627,7 +627,8 @@ const _: () = {
 ///      books. A rollback runs outside it (Layer-1 guards own no lock at
 ///      all). Every guard runs a `SeqCst` fence before the rollback body
 ///      (and before the `commit` disarm) — that narrows the reordering
-///      window for free on x86/x64, but a fence alone pairs with NOTHING:
+///      window (an `mfence` on x86/x64 -- not free), but a fence alone pairs
+///      with NOTHING:
 ///      publishing to foreign state still needs `Release` and observing
 ///      it needs `Acquire` — or your own lock. `Relaxed` on both ends may
 ///      expose a stale value on another core (F13).
@@ -772,8 +773,9 @@ impl<F: FnOnce()> Drop for SnubberGuard<F> {
             // Memory hygiene: a `SeqCst` fence before the emergency body
             // orders this thread's prior writes ahead of the rollback's
             // reads. Same honesty as `abort` above — the fence narrows the
-            // reordering window (free on x86/x64); cross-thread sharing
-            // still needs a real `Release`/`Acquire` pair or a lock (F13).
+            // reordering window (an `mfence` on x86/x64, not free);
+            // cross-thread sharing still needs a real `Release`/`Acquire`
+            // pair or a lock (F13).
             // Bullet 1 — double-panic abort: if the worker is already
             // unwinding AND the rollback itself panics, Rust aborts
             // the whole process. Under `std` we swallow the second panic;

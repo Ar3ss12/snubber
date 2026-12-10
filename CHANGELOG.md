@@ -996,6 +996,18 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   counts allocations: MEASURED, with the guard removed the observer
   allocates twice on an unarmed node (`left: 2, right: 0`).
 
+- **`contract.rs` NO LONGER CARRIES A SECOND COPY OF THE ROLLBACK
+  CONTRACT — AND THE COPY WAS WRONG.** The module header restated the
+  four MUSTs above a twelve-line helper, and three of the claims were
+  false: a re-entrant `enter` from a rollback was called a "deadlock
+  hazard" (it is governed by `RollbackReentrancy::{Allow, Refuse}` and
+  does not deadlock); the `SeqCst` fence was called "free on x86/x64"
+  (it is an `mfence` — tens of cycles); and the header said the
+  watchdog "will still fire your rollback twice", contradicting the
+  Single-Shot Rollback Guarantee it cites in the same breath. The module
+  now points at `docs/INVARIANTS.md`, where the invariants live, and
+  says only what the helper does.
+
 <!-- api-breaks
 SafeLockExt
 check_idempotent
