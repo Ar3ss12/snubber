@@ -68,6 +68,12 @@ jobs:
         run: cargo check --locked --no-default-features
 
       - name: TRUE no_std Gate (bare-metal target, core + alloc)
+        # thumbv7em carries NO 64-bit CAS (`target_has_atomic = "64"` is
+        # false there), so this lane compiles the crate's 32-bit-atomics
+        # branch: the `AtomicU32` pulse, its width law, and every
+        # `AtomicU64` use that would not exist there. No runtime test
+        # can reach that branch (bare metal has no test harness), so the
+        # crate's build-time checks are what cover it.
         env:
           RUSTFLAGS: "-D warnings"
         run: |
@@ -75,9 +81,13 @@ jobs:
           cargo check --locked --no-default-features --features alloc --target thumbv7em-none-eabihf
 
       - name: 32-bit Pointer-Width Gate (i686, core + alloc)
-        # The crate claims 32-bit support (PulseTick AtomicU32 split,
-        # usize-shaped sizes). An `usize == 8` assumption compiles on
-        # x86_64 and breaks the 32-bit build; this gate catches it.
+        # POINTER width, not atomics width: x86 has `cmpxchg8b`, so
+        # `target_has_atomic = "64"` is TRUE here and the crate's
+        # `AtomicU32` pulse branch never activates on i686. The
+        # atomics-width class belongs to the bare-metal lane above
+        # (thumbv7em has no 64-bit CAS); this lane catches an
+        # `usize == 8` assumption, which compiles on x86_64 and breaks
+        # the 32-bit build.
         # Runtime execution on a 32-bit process is covered by the Windows
         # x86 lane in test-matrix (same pointer width, provable locally).
         env:

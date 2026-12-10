@@ -300,18 +300,15 @@ impl IdlePark for SpinPark {
     }
 }
 
-#[cfg(target_has_atomic = "64")]
+// The pulse is ONE atomic on every target: 8 B where 64-bit CAS exists,
+// 4 B where it does not. The expectation comes from the TARGET, so the
+// check runs wherever the crate compiles -- including the bare-metal
+// targets, where no test harness exists and a runtime test could never
+// reach the 32-bit branch.
 const _: () = {
     assert!(
-        core::mem::size_of::<WorkerPulse>() == 8,
-        "WorkerPulse must stay one AtomicU64 (8 bytes)"
-    );
-};
-#[cfg(not(target_has_atomic = "64"))]
-const _: () = {
-    assert!(
-        core::mem::size_of::<WorkerPulse>() == 4,
-        "WorkerPulse must stay one AtomicU32 (4 bytes) without 64-bit CAS"
+        core::mem::size_of::<WorkerPulse>() == if cfg!(target_has_atomic = "64") { 8 } else { 4 },
+        "WorkerPulse must stay one atomic (8 B with 64-bit CAS, 4 B without)"
     );
 };
 
@@ -363,16 +360,5 @@ mod unit_tests {
         assert_eq!(watch.idle_ms(1200), 150);
         pulse.kick();
         assert!(watch.observe(pulse.tick(), 5000));
-    }
-
-    // The width follows the target's atomics: 8 B with a 64-bit CAS, 4 B
-    // without one (ARMv6-M / ARMv7-M). The pulse is one atomic store
-    // either way, so the width is not a contract.
-    #[test]
-    fn pulse_width_follows_the_target_atomics() {
-        #[cfg(target_has_atomic = "64")]
-        assert_eq!(core::mem::size_of::<WorkerPulse>(), 8);
-        #[cfg(not(target_has_atomic = "64"))]
-        assert_eq!(core::mem::size_of::<WorkerPulse>(), 4);
     }
 }

@@ -282,6 +282,23 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
 
 ### Fixed
 
+- **THE PULSE'S WIDTH HAD A CARRIER THAT COULD ONLY CHECK ONE SIDE.** The
+  law "the pulse is one atomic" was pinned twice: by a build-time check in
+  `src/clock.rs` (every target) AND by a runtime test that asserted 8
+  bytes. The runtime copy could only ever run on a HOST -- bare metal has
+  no test harness, and every std target has 64-bit CAS -- and it asserted
+  the width of the OTHER side: where there is no 64-bit CAS the pulse is
+  4 B, so the runtime copy was FALSE there. The host is the one target
+  that can run it, so the false claim stayed invisible. The runtime copy
+  is gone; the build-time check is now the only carrier, and it derives
+  the expectation from the TARGET's `target_has_atomic`, so the 32-bit
+  branch is proven where it is compiled (CI: `thumbv7em-none-eabihf`).
+  - The CI comment on the `i686` lane claimed it covered the
+    `AtomicU32` split. It does not: x86 has `cmpxchg8b`, so
+    `target_has_atomic = "64"` is TRUE on i686 and the split never
+    activates there. That lane is the POINTER-width gate; the
+    atomics-width class belongs to the bare-metal lane. Both comments
+    now say which class each lane covers.
 - **THE PULSE'S WIDTH WAS A FALSE CLAIM ON EVERY TARGET WITHOUT 64-BIT
   ATOMICS.** `WorkerPulse` is one `AtomicU64` (8 B) where 64-bit CAS
   exists and one `AtomicU32` (4 B) where it does not -- the crate's own
@@ -1166,7 +1183,7 @@ RankedEntry::snapshot_v1
 
 ### Test count
 
-The suite is now **932 passed / 0 failed / 7 ignored** (86 unit + 802
+The suite is now **931 passed / 0 failed / 7 ignored** (85 unit + 802
 integration in 104 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09

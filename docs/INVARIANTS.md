@@ -1678,6 +1678,28 @@ newest — and both must see the SAME cells.
 
 Verification: `src/tape.rs::tests::a_hostile_next_cannot_disagree_with_the_live_region` (a crooked cursor must not make the two views disagree), `tests/diagnostics.rs::a_hostile_tape_cursor_stays_inside_the_ring` (a CRC-valid frame with an out-of-range length and cursor: the length is clamped, the cursor wrapped, the ring still records) and `tests/diagnostics.rs::the_flight_tape_survives_the_frame_round_trip` (an honest frame restores the tape byte-for-byte).
 
+### Invariant 47: the pulse is ONE atomic, on every target
+
+`WorkerPulse` is a single atomic counter: 8 B where 64-bit CAS exists
+(`AtomicU64`), 4 B where it does not (`AtomicU32` -- ARMv6-M / ARMv7-M).
+The width is a property of the TARGET, not a contract of the crate; what
+the contract IS is that the pulse stays ONE atomic, so the worker
+advances it with a single release store and the watcher reads it with a
+single acquire load.
+
+- The width law is checked at BUILD time, in `src/clock.rs`, with the
+  expectation derived from the target's `target_has_atomic`: 8 B with a
+  64-bit CAS, 4 B without.
+- A runtime test could not carry it. Bare metal has no test harness and
+  every std target has 64-bit CAS, so the 32-bit branch is COMPILED (CI:
+  `thumbv7em-none-eabihf`) but never RUN -- the build-time check is the
+  only place that branch can be proven, which is why it is the only
+  carrier.
+
+Verification: the build-time check in `src/clock.rs` fires on every
+target the crate is compiled for -- the host and `thumbv7em-none-eabihf`
+in CI alike.
+
 ### Test synchronization convention: handshake, not sleep margins
 
 A test that needs another thread to free a resource must synchronize on an
