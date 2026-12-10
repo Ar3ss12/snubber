@@ -969,10 +969,10 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   see, since both fields are private. It states the guarantee the caller
   can rely on now: the rollback runs BEFORE the resource is released, so
   the resource is still alive while the rollback executes. The declaration
-  order itself is an internal `// INVARIANT:` note above the `guard`
-  field, and a tripwire test pins it: swap the two fields (a field sort
-  for alignment would do it) and `tests/guard.rs` goes RED — the
-  rollback would see a dead resource.
+  order itself is a one-line internal note above the `guard` field that
+  points at the tripwire test, which pins it: swap the two fields (a
+  field sort for alignment would do it) and `tests/guard.rs` goes RED —
+  the rollback would see a dead resource.
 
 <!-- api-breaks
 SafeLockExt

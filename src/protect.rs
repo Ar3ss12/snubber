@@ -14,9 +14,7 @@ pub use crate::node::SafeLockExt;
 /// alive while the rollback executes.
 #[must_use = "Protected resource must be consumed via commit() to retrieve the inner value, or dropped/aborted to trigger rollback"]
 pub struct Protected<T, F: FnOnce()> {
-    // INVARIANT: the guard field is declared FIRST -- drop glue drops the
-    // fields in declaration order, so the rollback runs while the resource is
-    // alive. Swap the two fields and the resource dies before the rollback.
+    // Drop order: guard first; verified by drop-order test.
     guard: SnubberGuard<F>,
     resource: T,
 }

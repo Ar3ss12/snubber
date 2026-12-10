@@ -254,8 +254,7 @@ fn commit_releases_resource_intact() {
 fn error_drops_resource_and_executes_rollback_once() {
     static ROLLBACKS_ON_DROP: AtomicU32 = AtomicU32::new(0);
     ROLLBACKS_ON_DROP.store(0, Ordering::SeqCst);
-    // The rollback must SEE the resource alive: the guard field drops first,
-    // so the resource is still there when the rollback runs.
+    // The rollback must SEE the resource alive.
     let state_marker = Arc::new(AtomicU32::new(0)); // 1 = alive, 2 = dropped
     let seen_by_rollback = Arc::new(AtomicU32::new(0));
     struct ResourceProbe {
@@ -274,8 +273,7 @@ fn error_drops_resource_and_executes_rollback_once() {
     let seen = Arc::clone(&seen_by_rollback);
     let guard = SnubberGuard::new(2, 2, move || {
         ROLLBACKS_ON_DROP.fetch_add(1, Ordering::SeqCst);
-        // A panic inside the rollback is SWALLOWED by the guard, so the
-        // observation is recorded here and the verdict is asserted outside.
+        // A panic here is swallowed by the guard: record, assert outside.
         seen.store(marker_in_rollback.load(Ordering::SeqCst), Ordering::SeqCst);
     });
     let mut p = Protected::new(res, guard);
@@ -300,9 +298,7 @@ fn error_drops_resource_and_executes_rollback_once() {
 
 #[test]
 fn protected_runs_the_rollback_before_it_releases_the_resource() {
-    // The compiler cannot see the ORDER of the two fields of `Protected`:
-    // swap them (a field sort for alignment would do it) and the resource
-    // dies BEFORE the rollback runs. This log is the tripwire.
+    // Drop order: the rollback runs BEFORE the resource is dropped.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Event {
         Rollback,
