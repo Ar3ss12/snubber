@@ -299,7 +299,13 @@ fn the_reader_thread_path_verifies_the_keyed_tag() {
 fn the_key_never_appears_in_a_debug_dump() {
     let text = format!("{:?}", key(0xAB));
     assert!(text.contains("AuthKey("), "the key is labelled");
-    assert!(!text.contains("abab"), "the key bytes are not printed");
+    // The WHOLE key in hex, not a fragment: the fingerprint is eight hex
+    // digits of a hash, and a fragment of it can be anything -- the test
+    // must not depend on the fingerprint's content.
+    let mut hex = [0u8; 32];
+    key(0xAB).write_hex(&mut hex);
+    let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
+    assert!(!text.contains(hex), "the key bytes are not printed");
 }
 
 /// The public surface is what the app needs: the PRF and the

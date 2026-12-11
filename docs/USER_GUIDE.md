@@ -2558,7 +2558,16 @@ and a homebrew PRNG is not a key. The app mints one with the OS
 (getrandom, BCryptGenRandom, /dev/urandom) and hands the same 16 bytes to
 both ends. `AuthKey::from_hex` / `write_hex` carry it as 32 hex digits — the
 provisioning path (an env var, a mode-0600 file, the OS key store). The
-key's `Debug` prints a fingerprint, never the bytes.
+key's `Debug` prints a fingerprint, never the bytes, and the hasher's
+`Debug` prints no state at all -- its state words are the key XORed with
+a constant.
+
+Two properties a key needs and the crate owes it: `AuthKey` does NOT
+implement `Hash` (a map keyed by a secret hands the raw bytes to the
+map's hasher -- use `fingerprint()` as the map key) and its `PartialEq`
+is CONSTANT TIME, like the tag comparison. The tag itself is SipHash-2-4
+as the spec defines it: the length the finalization mixes in is the
+message length modulo 256.
 
 Worker side (sign) and supervisor side (verify):
 

@@ -6,22 +6,46 @@
 //! recomputes it and forges a frame that verifies.
 //!
 //! THE KEY IS THE APP'S BUSINESS: the crate never mints one (no deps, and
-//! std has no CSPRNG), so mint it with the OS CSPRNG and hand the 16
-//! bytes over. A key does NOT help against a COMPROMISED producer — it
-//! closes the log-injection and third-party-in-the-pipe vectors, nothing
-//! more.
+//! std has no CSPRNG). A key does NOT help against a COMPROMISED producer
+//! — it closes the log-injection and third-party-in-the-pipe vectors,
+//! nothing more.
 
 /// A 128-bit authentication key.
 ///
 /// The key is a secret: the crate holds it in memory for the lifetime of
 /// the drain and never writes it anywhere.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// THE PROVISIONING SCHEME: the app mints the key with the OS CSPRNG,
+/// writes it where the child can read it, and hands BOTH ends the same
+/// 32 hex characters. In an ENVIRONMENT VARIABLE, never in ARGV — argv is
+/// visible to every process on the machine, an environment variable is
+/// not.
+///
+/// `PartialEq` is CONSTANT TIME, and `Hash` is NOT implemented: a secret
+/// a `HashMap` would hash RAW is a secret one leak away from. A key in a
+/// map belongs under its `fingerprint()`.
+#[derive(Clone, Copy)]
 pub struct AuthKey([u8; 16]);
+
+impl PartialEq for AuthKey {
+    /// CONSTANT TIME: a key comparison must not leak how many bytes
+    /// matched — the same law the tag comparison obeys.
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= self.0[i] ^ other.0[i];
+        }
+        core::hint::black_box(diff) == 0
+    }
+}
+
+impl Eq for AuthKey {}
 
 impl AuthKey {
     /// Wrap 16 key bytes.
     ///
-    /// The bytes must come from an OS CSPRNG — see the module docs.
+    /// The bytes must come from an OS CSPRNG — see the provisioning
+    /// scheme above.
     #[inline]
     #[must_use]
     pub const fn new(bytes: [u8; 16]) -> Self {
@@ -69,11 +93,8 @@ impl AuthKey {
 
     /// Parse 32 hex digits (case-insensitive) into a key.
     ///
-    /// The provisioning path: the app mints the key with the OS CSPRNG,
-    /// writes it where the child can read it, and hands both ends the
-    /// same 32 characters. `None` on anything that is not exactly 32 hex
-    /// digits — a truncated or malformed key must never become a
-    /// predictable key.
+    /// `None` on anything that is not exactly 32 hex digits — a truncated
+    /// or malformed key must never become a predictable key.
     #[must_use]
     pub fn from_hex(text: &str) -> Option<Self> {
         let bytes = text.as_bytes();
@@ -89,13 +110,10 @@ impl AuthKey {
         Some(Self(out))
     }
 
-    /// This key as 32 ASCII hex digits.
+    /// This key as 32 ASCII hex digits, lowercase, no separators.
     ///
     /// The inverse of [`AuthKey::from_hex`], ready for an environment
     /// variable or a file: `cmd.env("SNUBBER_KEY", std::str::from_utf8(&key.hex())?)`.
-    ///
-    /// The provisioning path hands the same string to both ends. Lowercase,
-    /// no separators.
     #[inline]
     #[must_use]
     pub fn hex(&self) -> [u8; 32] {
@@ -104,11 +122,7 @@ impl AuthKey {
         out
     }
 
-    /// Read a key from an environment variable (32 hex digits).
-    ///
-    /// The provisioning path: the parent hands the child the key in the
-    /// ENVIRONMENT, never in ARGV — argv is visible to every process on
-    /// the machine, an environment variable is not.
+    /// Read a key from the named environment variable (32 hex digits).
     ///
     /// `None` when the variable is absent, empty or malformed: a
     /// truncated key must never become a predictable key.
@@ -120,9 +134,6 @@ impl AuthKey {
     }
 
     /// Write this key as 32 hex digits into `out`.
-    ///
-    /// The inverse of [`AuthKey::from_hex`]: the provisioning path
-    /// hands the same string to both ends. Lowercase, no separators.
     ///
     /// # Panics
     /// If `out` is shorter than 32 bytes.
@@ -161,7 +172,7 @@ impl core::fmt::Debug for AuthKey {
 /// the same bytes: the one-shot is the hasher fed once. That is the law
 /// the reference vectors pin — a stream split anywhere must tag like the
 /// whole buffer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SipHasher {
     v0: u64,
     v1: u64,
@@ -169,10 +180,25 @@ pub struct SipHasher {
     v3: u64,
     /// The partial block (bytes not yet forming a full 8-byte word).
     tail: u64,
-    /// How many bytes of `tail` are real.
-    ntail: usize,
-    /// Total bytes fed — the length the finalization mixes in.
-    length: usize,
+    /// How many bytes of `tail` are real (0..=7).
+    ntail: u8,
+    /// The message length in BYTES, modulo 256 — the byte the
+    /// finalization mixes into the last block.
+    length: u8,
+}
+
+/// The hasher's footprint: four state words, the tail word, and TWO
+/// bytes. The counters are bytes, not `usize`: the spec's length byte is
+/// the length modulo 256, and a `usize` counter saturates on a 32-bit
+/// target and freezes that byte at 0xff.
+const _: () = assert!(core::mem::size_of::<SipHasher>() == 48);
+
+impl core::fmt::Debug for SipHasher {
+    /// Prints NO state: `v0` and `v1` are the key XORed with a CONSTANT,
+    /// so a debug dump would hand the key to whoever reads it.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SipHasher {{ .. }}")
+    }
 }
 
 impl SipHasher {
@@ -198,21 +224,23 @@ impl SipHasher {
     /// Any split is legal: the tag of the stream is the tag of its
     /// concatenation.
     pub fn update(&mut self, data: &[u8]) {
-        self.length = self.length.saturating_add(data.len());
+        // The length the finalization mixes in is the message length in
+        // BYTES, modulo 256 — the spec's last block.
+        self.length = self.length.wrapping_add(data.len() as u8);
         let mut off = 0usize;
 
         // A partial block from the previous chunk: top it up first.
         if self.ntail > 0 {
-            let need = 8 - self.ntail;
+            let need = 8 - self.ntail as usize;
             if data.len() < need {
                 for (i, &byte) in data.iter().enumerate() {
-                    self.tail |= (byte as u64) << (8 * (self.ntail + i));
+                    self.tail |= (byte as u64) << (8 * (self.ntail as usize + i));
                 }
-                self.ntail += data.len();
+                self.ntail += data.len() as u8;
                 return;
             }
             for (i, &byte) in data[..need].iter().enumerate() {
-                self.tail |= (byte as u64) << (8 * (self.ntail + i));
+                self.tail |= (byte as u64) << (8 * (self.ntail as usize + i));
             }
             let m = self.tail;
             self.tail = 0;
@@ -225,23 +253,23 @@ impl SipHasher {
         }
 
         // Whole blocks straight from the chunk.
-        while off + 8 <= data.len() {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(&data[off..off + 8]);
-            let m = u64::from_le_bytes(word);
+        let mut chunks = data[off..].chunks_exact(8);
+        for chunk in &mut chunks {
+            let m = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
             self.v3 ^= m;
             sip_round(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
             sip_round(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
             self.v0 ^= m;
-            off += 8;
         }
 
         // The new remainder.
-        let rest = &data[off..];
+        let rest = chunks.remainder();
         for (i, &byte) in rest.iter().enumerate() {
             self.tail |= (byte as u64) << (8 * i);
         }
-        self.ntail = rest.len();
+        self.ntail = rest.len() as u8;
     }
 
     /// The tag of everything fed so far.
@@ -299,7 +327,9 @@ pub fn ct_eq(a: &[u8; 8], b: &[u8; 8]) -> bool {
     for i in 0..8 {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    // The barrier: without it the optimizer may rewrite the walk into an
+    // early exit, and the comparison stops being constant time.
+    core::hint::black_box(diff) == 0
 }
 
 /// SipHash-2-4 (Aumasson & Bernstein, 2012) under `key`.
@@ -363,8 +393,9 @@ mod auth_tests {
         AuthKey::new(bytes)
     }
 
-    /// A fixed-size `core::fmt::Write` sink: no allocator, so this module's unit
-    /// tests also build in the `core`-only (no_std) configuration.
+    /// A fixed-size `core::fmt::Write` sink: no allocator, so this module's
+    /// unit tests stay `core`-only. The test harness links std anyway, so
+    /// only `tests/auth_hardening.rs` can keep a `std::` item out.
     struct FixedBuf {
         bytes: [u8; 64],
         len: usize,
@@ -432,7 +463,30 @@ mod auth_tests {
         core::fmt::write(&mut buf, format_args!("{key:?}")).expect("writes");
         let text = buf.as_str();
         assert!(text.contains("AuthKey("), "the key is labelled");
-        assert!(!text.contains("ab"), "the key bytes are not printed");
+        // The WHOLE key in hex, not a two-character fragment: the
+        // fingerprint is eight hex digits of a hash, and a fragment of it
+        // can be anything -- the test must not depend on its content.
+        let mut hex = [0u8; 32];
+        key.write_hex(&mut hex);
+        let hex = core::str::from_utf8(&hex).expect("hex is ASCII");
+        assert!(!text.contains(hex), "the key bytes are not printed");
+    }
+
+    /// The state words are the key XORed with a CONSTANT, so a debug dump
+    /// of a hasher would hand the key to whoever reads it.
+    #[test]
+    fn the_hasher_debug_prints_no_key_material() {
+        let key = reference_key();
+        let mut hasher = key.hasher();
+        hasher.update(b"payload");
+        let mut buf = FixedBuf::new();
+        core::fmt::write(&mut buf, format_args!("{hasher:?}")).expect("writes");
+        let text = buf.as_str();
+        assert!(!text.contains("v0"), "no state word is printed: {text}");
+        let mut hex = [0u8; 32];
+        key.write_hex(&mut hex);
+        let hex = core::str::from_utf8(&hex).expect("hex is ASCII");
+        assert!(!text.contains(hex), "the key is not printed");
     }
 
     /// The streaming twin must tag like the one-shot for EVERY split —
@@ -457,6 +511,21 @@ mod auth_tests {
         }
     }
 
+    /// The length the finalization mixes in is the message length in BYTES,
+    /// modulo 256 -- the spec's last block. A counter that saturated would
+    /// freeze that byte at 0xff.
+    #[test]
+    fn the_length_byte_is_the_length_modulo_256() {
+        let key = reference_key();
+        let mut hasher = key.hasher();
+        hasher.update(&[0u8; 255]);
+        assert_eq!(hasher.length, 255, "the length byte counts the bytes");
+        hasher.update(&[0u8; 1]);
+        assert_eq!(hasher.length, 0, "256 bytes is a full turn: zero");
+        hasher.update(&[0u8; 1]);
+        assert_eq!(hasher.length, 1, "257 bytes is one past the turn");
+    }
+
     /// Byte-at-a-time is the worst case for a streaming hash: every chunk
     /// is a partial block.
     #[test]
@@ -468,7 +537,7 @@ mod auth_tests {
         }
         let mut hasher = key.hasher();
         for byte in &data {
-            hasher.update(std::slice::from_ref(byte));
+            hasher.update(core::slice::from_ref(byte));
         }
         assert_eq!(hasher.tag(), key.tag(&data));
     }
@@ -502,12 +571,12 @@ mod auth_tests {
         );
         assert_eq!(AuthKey::from_hex("00"), None, "a short key is refused");
         assert_eq!(
-            AuthKey::from_hex(&"z".repeat(32)),
+            AuthKey::from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
             None,
             "a non-hex key is refused"
         );
         assert_eq!(
-            AuthKey::from_hex(&"0".repeat(31)),
+            AuthKey::from_hex("0000000000000000000000000000000"),
             None,
             "an odd-length key is refused"
         );
@@ -527,6 +596,87 @@ mod auth_tests {
             assert!(
                 !key.verify(b"state bytes", &forged),
                 "byte {byte} must fail"
+            );
+        }
+    }
+
+    /// The SipHash-2-4 reference, transcribed from the paper: the length
+    /// byte is `len & 0xff`, the spec's last block. The crate's hasher and
+    /// this one must agree for EVERY length -- including the ones past
+    /// 255, where the length byte wraps and a counter that did NOT wrap
+    /// would mix a different byte into the final block.
+    fn reference_sip_hash_2_4(key: &[u8; 16], data: &[u8]) -> u64 {
+        fn round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+            *v0 = v0.wrapping_add(*v1);
+            *v1 = v1.rotate_left(13);
+            *v1 ^= *v0;
+            *v0 = v0.rotate_left(32);
+            *v2 = v2.wrapping_add(*v3);
+            *v3 = v3.rotate_left(16);
+            *v3 ^= *v2;
+            *v0 = v0.wrapping_add(*v3);
+            *v3 = v3.rotate_left(21);
+            *v3 ^= *v0;
+            *v2 = v2.wrapping_add(*v1);
+            *v1 = v1.rotate_left(17);
+            *v1 ^= *v2;
+            *v2 = v2.rotate_left(32);
+        }
+
+        let k0 = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        let k1 = u64::from_le_bytes([
+            key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+        ]);
+        let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+        let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+        let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+        let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+        let mut rest = data;
+        while rest.len() >= 8 {
+            let m = u64::from_le_bytes([
+                rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+            ]);
+            v3 ^= m;
+            round(&mut v0, &mut v1, &mut v2, &mut v3);
+            round(&mut v0, &mut v1, &mut v2, &mut v3);
+            v0 ^= m;
+            rest = &rest[8..];
+        }
+
+        let mut b = (data.len() as u64 & 0xff) << 56;
+        for (i, byte) in rest.iter().enumerate() {
+            b |= (*byte as u64) << (8 * i);
+        }
+        v3 ^= b;
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= b;
+
+        v2 ^= 0xff;
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+        round(&mut v0, &mut v1, &mut v2, &mut v3);
+
+        v0 ^ v1 ^ v2 ^ v3
+    }
+
+    /// The spec's length byte is the length MODULO 256: a message of 256
+    /// bytes has a length byte of ZERO. A counter that did not wrap mixed
+    /// a DIFFERENT byte into the final block -- and the tag stopped being
+    /// SipHash at 256 bytes, on every platform.
+    #[test]
+    fn the_tag_matches_the_spec_past_the_length_byte_wrap() {
+        let key = reference_key();
+        let data: [u8; 600] = core::array::from_fn(|i| (i % 251) as u8);
+        for len in [0usize, 1, 7, 8, 255, 256, 257, 511, 512, 600] {
+            assert_eq!(
+                sip_hash_2_4(&key, &data[..len]),
+                reference_sip_hash_2_4(key.as_bytes(), &data[..len]),
+                "a {len}-byte message must tag like the reference"
             );
         }
     }

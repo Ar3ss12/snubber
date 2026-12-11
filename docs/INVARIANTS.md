@@ -592,16 +592,29 @@ on behalf of a stranger.
   they are different faults: one is a forgery, the other is a
   misconfiguration.
 - The tag comparison is CONSTANT TIME (`ct_eq`): a MAC must not leak how
-  many leading bytes matched.
+  many leading bytes matched -- and the walk sits behind an optimizer
+  barrier, because a comparison the optimizer may rewrite into an early
+  exit is not constant time.
 - The key is the APP's business. The crate never mints one (std has no
   CSPRNG, and a homebrew PRNG is not a key); it provides the primitive
   (`AuthKey`, `from_hex` / `write_hex`) and the honest limit: a key does
   not help against a COMPROMISED producer, and it does not replace a
   private channel.
+- The key is NOT hashable, and its comparison is CONSTANT TIME: a derived
+  `Hash` handed the raw secret bytes to whatever `Hasher` the map
+  carries, and a derived `PartialEq` returned on the first differing
+  byte. A key in a map belongs under its `fingerprint()`.
+- The hasher's `Debug` prints NO state: `v0` and `v1` are the key XORed
+  with a constant, so a derived `Debug` would have printed the key back.
+- The length the finalization mixes in is the message length MODULO 256
+  -- the spec's last block. The counter is a byte, so it cannot freeze
+  at 4 GiB the way a saturating `usize` did.
 
 Verification: `cargo test --test wire_auth` (forged frame, wrong key, wrong
 wire, poisoned state digest), `cargo test --lib auth` (the reference
-SipHash vectors).
+SipHash vectors, the length byte, the agreement with the spec past 255
+bytes), `cargo test --test auth_hardening` (the source laws: no `Hash`,
+no derived comparison, no state in a debug dump, core-only unit tests).
 
 ### Invariant 18: A Lane Executes Only the Tokens It Names
 

@@ -1033,14 +1033,14 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   had 953. The gate now counts the REGISTERED tests through
   `cargo test -- --list` (the ignored lanes through the same list with
   `--ignored`), so the number is enumerated once instead of summed out of a
-  log. The floor moved 700 -> 900: the crate carries 954 registered tests
-  (90 unit + 813 integration in 105 files + 51 doc-tests), 947 of them green
-  and 7 ignored, so a `cfg` slip that drops more than 47 green tests fails here.
+  log. The floor moved 700 -> 900: the crate carries 963 registered tests
+  (93 unit + 819 integration in 106 files + 51 doc-tests), 956 of them green
+  and 7 ignored, so a `cfg` slip that drops more than 56 green tests fails here.
 
 - **AND THE PUBLISHED NUMBER COUNTED THE DOC-TESTS TWICE.** The documented
   figure was the `--list` total PLUS the doc-test total -- but
   `cargo test -- --list` already lists the doc-tests, under their own
-  `Doc-tests` header. The suite has 954 registered tests, 947 green and 7
+  `Doc-tests` header. The suite has 963 registered tests, 956 green and 7
   ignored; the count below now says so. The 0.10.0 section keeps the figure
   it published (849), which carries the same double-count (801 real + 48
   doc-tests): it is the record of that release, and the method that produced
@@ -1144,6 +1144,45 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   negative. MEASURED: `jitter_ms(1_000, 200, 7)` panicked before the fix; it
   now returns a value inside `[0, 2_000]` and equals
   `jitter_ms(1_000, 100, 7)` -- the same salt, the same value.
+- **THE LENGTH BYTE WAS A COUNTER, NOT THE SPEC'S BYTE.** The
+  finalization mixes the message length into the last block as ONE BYTE
+  -- the length modulo 256, the SipHash rule. The crate kept the length
+  in a `usize` and saturated it: on a 32-bit target a stream past 4 GiB
+  froze the counter at `u32::MAX`, and the FROZEN byte was mixed in
+  instead of the length modulo 256. The counter is a `u8` now -- a byte
+  cannot freeze at 4 GiB -- and `SipHasher` shrinks 56 -> 48 bytes.
+  MEASURED by mutation: with the counter back in a `usize` the tripwire
+  is RED ("256 bytes is a full turn: zero, left: 256, right: 0"), and
+  the agreement with the spec still holds for every length up to 600 --
+  the shift `<< 56` did the modulo BY ACCIDENT, so the old code was not
+  wrong on a 64-bit target. The law is now STRUCTURAL, not accidental.
+- **THE HASHER'S DEBUG DUMP PRINTED THE KEY.** `SipHasher` derived
+  `Debug`, and its state words are the key XORed with a CONSTANT: a
+  debug dump of a hasher handed the key to whoever read it. The `Debug`
+  impl prints no state now, and the key's own `Debug` keeps printing only
+  a fingerprint.
+- **THE KEY'S COMPARISON RETURNED ON THE FIRST DIFFERENCE.** The derived
+  `PartialEq` compares the array byte by byte and stops at the first
+  mismatch, so it leaked how many leading bytes matched -- the law
+  `ct_eq` obeys for the tag. The comparison is manual now and walks
+  every byte behind an optimizer barrier.
+- **THE TAG COMPARISON HAD NO OPTIMIZER BARRIER.** `ct_eq` walked all
+  eight bytes, but nothing stopped the optimizer from rewriting the walk
+  into an early exit -- and a comparison that may exit early is not
+  constant time. `core::hint::black_box` closes the door.
+- **THE DEBUG TEST CHECKED A TWO-CHARACTER FRAGMENT.** The tripwire
+  asserted that the dump does not contain "ab" -- but the fingerprint is
+  EIGHT hex digits of a hash, and a fragment of it can be anything: the
+  test passed or failed on the fingerprint's CONTENT, not on the law. It
+  checks the WHOLE key in hex now (in the unit test and in
+  `tests/wire_auth.rs`).
+- **THE CORE-ONLY CLAIM WAS NOT PROVABLE.** The auth unit tests were
+  written to build without std and without alloc (the `FixedBuf` sink),
+  but two of them reached for `std::slice::from_ref` and `str::repeat` --
+  and the crate's test harness links std under `cfg(test)`, so nothing
+  noticed. The tests are core-only now, and a source tripwire
+  (`tests/auth_hardening.rs`) keeps them there: the class the bare-metal
+  lane cannot SEE is the class a source gate has to read.
 
 ### Breaking changes
 
@@ -1167,6 +1206,13 @@ COMMAND that reproduces them, never a link to a file no reader can fetch.
   `LeaseDelivery::permit` is an `Option<LeasePermit>`. The migration is
   mechanical (a rename at the use site). The name `SlotPermit` now belongs
   to the NEW perimeter ticket -- a different contract with different exits.
+
+- **`AuthKey` NO LONGER IMPLEMENTS `Hash`.** The derived `Hash` handed
+  the raw secret bytes to whatever `Hasher` the map carries: a key in a
+  `HashMap` is one leak away from the log. Use the key's `fingerprint()`
+  as the map key -- two keys with the same fingerprint are the same key.
+  `PartialEq` stays (and is now constant time), so `assert_eq!` and the
+  `Option<AuthKey>` comparisons keep working.
 
 ### Changed
 
@@ -1290,12 +1336,13 @@ SnubberNode::snapshot_v1
 SnubberNode::snapshot_v1_in
 RankedNode::snapshot_v1
 RankedEntry::snapshot_v1
+AuthKey
 -->
 
 ### Test count
 
-The suite is now **947 passed / 0 failed / 7 ignored** (90 unit + 813
-integration in 105 files + 51 doc-tests).
+The suite is now **956 passed / 0 failed / 7 ignored** (93 unit + 819
+integration in 106 files + 51 doc-tests).
 
 ## 0.10.0 — 2026-12-09
 
