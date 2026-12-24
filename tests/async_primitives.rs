@@ -470,7 +470,7 @@ fn admitted_on_spurious_repoll_leaves_no_ghost_waiter() {
 
     let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
     assert!(f1.as_mut().poll(&mut cx).is_pending(), "f1 parks");
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
+    let mut f2 = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(f2.as_mut().poll(&mut cx).is_pending(), "f2 parks");
 
     // Settles the held guard: the freed slot is handed to the FIRST
@@ -514,9 +514,9 @@ fn admitted_on_spurious_repoll_leaves_no_ghost_waiter() {
     // Two more parkers: with a ghost present one of them would be
     // falsely rejected with QueueFull although no real waiter occupied
     // the queue.
-    let mut f3 = Box::pin(node.enter_async(4, 4, || {}));
+    let mut f3 = std::pin::pin!(node.enter_async(4, 4, || {}));
     assert!(f3.as_mut().poll(&mut cx).is_pending());
-    let mut f4 = Box::pin(node.enter_async(5, 5, || {}));
+    let mut f4 = std::pin::pin!(node.enter_async(5, 5, || {}));
     match f4.as_mut().poll(&mut cx) {
         Poll::Pending => {}
         Poll::Ready(Ok(_)) => panic!("f4 must park, not be admitted"),
@@ -546,7 +546,7 @@ fn future_dropped_after_settle_pop_hands_the_slot_to_the_next_waiter() {
     let mut cx_a = std::task::Context::from_waker(&wa);
     let mut cx_b = std::task::Context::from_waker(&wb);
     let mut fut_a = Box::pin(node.enter_async(2, 2, || {}));
-    let mut fut_b = Box::pin(node.enter_async(3, 3, || {}));
+    let mut fut_b = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(fut_a.as_mut().poll(&mut cx_a).is_pending(), "A parks");
     assert!(fut_b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
     assert_eq!(node.waiter_len(), 2);

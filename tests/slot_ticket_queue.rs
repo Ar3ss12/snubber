@@ -59,7 +59,7 @@ fn a_parked_ticket_is_handed_the_slot_when_the_holder_commits() {
 
     let (wakes, waker) = CountingWake::new();
     let mut cx = Context::from_waker(&waker);
-    let mut parked = Box::pin(node.admit_slot_async());
+    let mut parked = std::pin::pin!(node.admit_slot_async());
     assert!(
         parked.as_mut().poll(&mut cx).is_pending(),
         "the ticket parks"
@@ -107,7 +107,7 @@ fn a_fresh_ticket_cannot_steal_the_reserved_slot() {
 
     let (a_wakes, a_waker) = CountingWake::new();
     let mut cx_a = Context::from_waker(&a_waker);
-    let mut a = Box::pin(node.admit_slot_async());
+    let mut a = std::pin::pin!(node.admit_slot_async());
     assert!(a.as_mut().poll(&mut cx_a).is_pending(), "A parks");
 
     holder.commit();
@@ -115,7 +115,7 @@ fn a_fresh_ticket_cannot_steal_the_reserved_slot() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.admit_slot_async());
+    let mut b = std::pin::pin!(node.admit_slot_async());
     assert!(
         b.as_mut().poll(&mut cx_b).is_pending(),
         "B may NOT take the reserved slot"
@@ -192,7 +192,7 @@ fn a_cancelled_granted_ticket_hands_the_slot_to_the_next_waiter() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.admit_slot_async());
+    let mut b = std::pin::pin!(node.admit_slot_async());
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks behind A");
     assert_eq!(node.queue_depth(), 2);
 
@@ -230,12 +230,12 @@ fn a_full_queue_refuses_the_ticket_with_queue_full() {
 
     let (a_wakes, waker_a) = CountingWake::new();
     let mut cx_a = Context::from_waker(&waker_a);
-    let mut a = Box::pin(node.admit_slot_async());
+    let mut a = std::pin::pin!(node.admit_slot_async());
     assert!(a.as_mut().poll(&mut cx_a).is_pending(), "A parks");
 
     let (_b, waker_b) = CountingWake::new();
     let mut cx_b = Context::from_waker(&waker_b);
-    let mut b = Box::pin(node.admit_slot_async());
+    let mut b = std::pin::pin!(node.admit_slot_async());
     match b.as_mut().poll(&mut cx_b) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         Poll::Ready(Err(err)) => panic!("the queue is full: expected QueueFull, got {err:?}"),
@@ -259,7 +259,7 @@ fn a_disabled_queue_refuses_the_ticket_fast() {
 
     let (_c, waker) = CountingWake::new();
     let mut cx = Context::from_waker(&waker);
-    let mut parked = Box::pin(node.admit_slot_async());
+    let mut parked = std::pin::pin!(node.admit_slot_async());
     match parked.as_mut().poll(&mut cx) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         Poll::Ready(Err(err)) => panic!("the queue is disabled: expected QueueFull, got {err:?}"),
@@ -285,12 +285,12 @@ fn the_evicted_ticket_resolves_with_queue_full() {
 
     let (a_wakes, a_waker) = CountingWake::new();
     let mut cx_a = Context::from_waker(&a_waker);
-    let mut a = Box::pin(node.admit_slot_async());
+    let mut a = std::pin::pin!(node.admit_slot_async());
     assert!(a.as_mut().poll(&mut cx_a).is_pending(), "A parks");
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.admit_slot_async());
+    let mut b = std::pin::pin!(node.admit_slot_async());
     assert!(
         b.as_mut().poll(&mut cx_b).is_pending(),
         "B parks and evicts A"
@@ -331,7 +331,7 @@ fn a_ticket_that_outlived_its_lease_is_refused() {
 
     let (_c, waker) = CountingWake::new();
     let mut cx = Context::from_waker(&waker);
-    let mut parked = Box::pin(node.admit_slot_async());
+    let mut parked = std::pin::pin!(node.admit_slot_async());
     assert!(
         parked.as_mut().poll(&mut cx).is_pending(),
         "the ticket parks"
@@ -361,7 +361,7 @@ fn the_ticket_equation_holds_through_the_queue() {
 
     let (_c, waker) = CountingWake::new();
     let mut cx = Context::from_waker(&waker);
-    let mut parked = Box::pin(node.admit_slot_async());
+    let mut parked = std::pin::pin!(node.admit_slot_async());
     assert!(
         parked.as_mut().poll(&mut cx).is_pending(),
         "the ticket parks"

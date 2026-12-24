@@ -49,7 +49,7 @@ fn fake_waker() -> std::task::Waker {
 /// queues. The lease runs on the wall clock: a stalled host only makes the
 /// wait LONGER, which is the direction this test needs.
 fn expire_one_waiter(node: &SnubberNode, epoch: u64, ttl_ms: u64) -> EnterError {
-    let mut fut = Box::pin(node.enter_async(epoch, epoch, || {}));
+    let mut fut = std::pin::pin!(node.enter_async(epoch, epoch, || {}));
     let waker = fake_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(

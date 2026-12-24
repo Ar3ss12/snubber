@@ -226,9 +226,9 @@ fn reentrant_admission_from_async_rollback_parks_instead_of_hanging() {
     let (caller, rollback_node) = (node.clone(), node.clone());
     let (v, s) = (Arc::clone(&verdict), Arc::clone(&started));
     bounded("async re-entry", move || {
-        let mut future = Box::pin(caller.enter_async_auto(move || {
+        let mut future = std::pin::pin!(caller.enter_async_auto(move || {
             s.store(true, Ordering::SeqCst);
-            let mut nested = Box::pin(rollback_node.enter_async_auto(|| {}));
+            let mut nested = std::pin::pin!(rollback_node.enter_async_auto(|| {}));
             let waker = noop_waker();
             let mut cx = Context::from_waker(&waker);
             v.store(
@@ -733,7 +733,7 @@ fn rollback_reentrancy_policy_refuse_returns_error() {
                         },
                         Ordering::SeqCst,
                     );
-                    let mut fut = Box::pin(body_node.enter_async_auto(|| {}));
+                    let mut fut = std::pin::pin!(body_node.enter_async_auto(|| {}));
                     let waker = noop_waker();
                     let mut cx = Context::from_waker(&waker);
                     av.store(

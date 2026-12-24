@@ -287,11 +287,10 @@ fn a_finished_compensation_is_not_an_interruption() {
         .lease_sink(tx)
         .build();
 
-    let mut fut = Box::pin(
-        node.scoped_async(|| async { Ok::<(), &'static str>(()) }, async {
+    let mut fut = std::pin::pin!(node
+        .scoped_async(|| async { Ok::<(), &'static str>(()) }, async {
             Err::<u32, &'static str>("work failed")
-        }),
-    );
+        }),);
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     match fut.as_mut().poll(&mut cx) {

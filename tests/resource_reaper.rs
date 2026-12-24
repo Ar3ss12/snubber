@@ -116,7 +116,7 @@ fn the_channel_ends_when_the_last_sender_is_gone() {
 #[test]
 fn the_receiver_parks_and_is_woken_by_the_sender() {
     let (tx, rx) = ResourceChannel::pair::<u32>(4);
-    let mut fut = Box::pin(rx.recv_async());
+    let mut fut = std::pin::pin!(rx.recv_async());
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(
@@ -168,7 +168,7 @@ fn a_cancelled_wait_does_not_strand_the_resource() {
 
     // A waiter parks and is then CANCELLED (a select! branch lost).
     {
-        let mut fut = Box::pin(rx.recv_async());
+        let mut fut = std::pin::pin!(rx.recv_async());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -178,7 +178,7 @@ fn a_cancelled_wait_does_not_strand_the_resource() {
     // queue, not vanish with the cancelled wait.
     assert_eq!(tx.send(7), ResourceSend::Sent);
 
-    let mut fut = Box::pin(rx2.recv_async());
+    let mut fut = std::pin::pin!(rx2.recv_async());
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     match fut.as_mut().poll(&mut cx) {

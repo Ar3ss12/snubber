@@ -93,7 +93,7 @@ fn async_ttl_timeout_is_exported() {
 
     let w = fake_waker(1);
     let mut cx = Context::from_waker(&w);
-    let mut fut = Box::pin(node.enter_async(2, 2, || {}));
+    let mut fut = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
 
     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -130,18 +130,18 @@ fn async_evict_oldest_is_exported() {
 
     let w1 = fake_waker(1);
     let mut cx1 = Context::from_waker(&w1);
-    let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f1 = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(matches!(f1.as_mut().poll(&mut cx1), Poll::Pending));
 
     let w2 = fake_waker(2);
     let mut cx2 = Context::from_waker(&w2);
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
+    let mut f2 = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(matches!(f2.as_mut().poll(&mut cx2), Poll::Pending));
 
     // Third waiter overflows the cap: the oldest (f1) is evicted.
     let w3 = fake_waker(3);
     let mut cx3 = Context::from_waker(&w3);
-    let mut f3 = Box::pin(node.enter_async(4, 4, || {}));
+    let mut f3 = std::pin::pin!(node.enter_async(4, 4, || {}));
     assert!(matches!(f3.as_mut().poll(&mut cx3), Poll::Pending));
 
     let s = node.stats();

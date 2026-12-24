@@ -123,7 +123,7 @@ fn a_cancelled_wait_does_not_strand_the_event() {
 
     // Waiter A parks and is then CANCELLED (a select! branch lost).
     {
-        let mut fut = Box::pin(rx.recv_async());
+        let mut fut = std::pin::pin!(rx.recv_async());
         let waker = counting_waker(0);
         let mut cx = Context::from_waker(&waker);
         assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -134,7 +134,7 @@ fn a_cancelled_wait_does_not_strand_the_event() {
     assert_eq!(tx.send(event(7)), LeaseSend::Sent);
 
     // The next waiter (a fresh future) finds it.
-    let mut fut = Box::pin(rx2.recv_async());
+    let mut fut = std::pin::pin!(rx2.recv_async());
     let waker = counting_waker(1);
     let mut cx = Context::from_waker(&waker);
     match fut.as_mut().poll(&mut cx) {
@@ -149,7 +149,7 @@ fn a_cancelled_wait_does_not_steal_the_event_from_the_waiter_that_is_left() {
     let rx2 = rx.clone();
 
     // Waiter B parks FIRST and stays.
-    let mut b = Box::pin(rx2.recv_async());
+    let mut b = std::pin::pin!(rx2.recv_async());
     let waker = counting_waker(1);
     let mut cx = Context::from_waker(&waker);
     assert!(b.as_mut().poll(&mut cx).is_pending());
@@ -157,7 +157,7 @@ fn a_cancelled_wait_does_not_steal_the_event_from_the_waiter_that_is_left() {
     // Waiter A parks and is cancelled: its waker is retired, and it must
     // not take the event that belongs to B.
     {
-        let mut a = Box::pin(rx.recv_async());
+        let mut a = std::pin::pin!(rx.recv_async());
         let waker = counting_waker(0);
         let mut cx = Context::from_waker(&waker);
         assert!(a.as_mut().poll(&mut cx).is_pending());

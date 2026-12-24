@@ -173,7 +173,7 @@ fn a_parked_waiter_still_receives_the_freed_slot() {
     let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut parked = Box::pin(node.enter_async(2, 2, || {}));
+    let mut parked = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(
         parked.as_mut().poll(&mut cx).is_pending(),
         "the waiter parks"
@@ -232,7 +232,7 @@ fn a_waiter_that_parks_during_a_settle_is_always_woken() {
         let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
-        let mut parked = Box::pin(node.enter_async(2, 2, || {}));
+        let mut parked = std::pin::pin!(node.enter_async(2, 2, || {}));
 
         // The settle runs CONCURRENTLY with the park: the release and the
         // depth read race the waiter's own occupancy read. The releaser
@@ -458,7 +458,7 @@ fn a_waiter_that_finds_the_slot_free_admits_itself() {
     let wakes = Arc::new(CountingWake(AtomicU64::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut future = Box::pin(node.enter_async(2, 2, || {}));
+    let mut future = std::pin::pin!(node.enter_async(2, 2, || {}));
     let guard = match future.as_mut().poll(&mut cx) {
         Poll::Ready(Ok(guard)) => guard,
         Poll::Ready(Err(err)) => panic!("the waiter was refused, got {err:?}"),

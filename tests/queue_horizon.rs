@@ -156,10 +156,10 @@ fn async_queue_full_refusal_keeps_full_policy() {
 
     let w = fake_waker(1);
     let mut cx = Context::from_waker(&w);
-    let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f1 = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(f1.as_mut().poll(&mut cx).is_pending(), "waiter parked");
 
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
+    let mut f2 = std::pin::pin!(node.enter_async(3, 3, || {}));
     match f2.as_mut().poll(&mut cx) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         _ => panic!("expected QueueFull"),
@@ -188,7 +188,7 @@ fn async_zero_capacity_refuses_immediately() {
 
     let w = fake_waker(1);
     let mut cx = Context::from_waker(&w);
-    let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f1 = std::pin::pin!(node.enter_async(2, 2, || {}));
     match f1.as_mut().poll(&mut cx) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         _ => panic!("a disabled queue must refuse"),

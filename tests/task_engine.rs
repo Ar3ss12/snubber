@@ -19,7 +19,7 @@ fn task_ttl_expired_rejects_in_queue() {
 
     // 2. Queue an async waiter
     let fut = node.enter_async(2, 2, || {});
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
 
     // Initial poll parks the waker
     let waker = futures_lite_fake_waker();
@@ -57,18 +57,18 @@ fn queue_capacity_reject_new_blocks_excess_waiters() {
 
     let w1 = futures_lite_fake_waker_id(1);
     let mut cx1 = core::task::Context::from_waker(&w1);
-    let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f1 = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(f1.as_mut().poll(&mut cx1).is_pending());
 
     let w2 = futures_lite_fake_waker_id(2);
     let mut cx2 = core::task::Context::from_waker(&w2);
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
+    let mut f2 = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(f2.as_mut().poll(&mut cx2).is_pending());
 
     // Queue is now full (2 waiters in queue). 3rd should be rejected with QueueFull!
     let w3 = futures_lite_fake_waker_id(3);
     let mut cx3 = core::task::Context::from_waker(&w3);
-    let mut f3 = Box::pin(node.enter_async(4, 4, || {}));
+    let mut f3 = std::pin::pin!(node.enter_async(4, 4, || {}));
     match f3.as_mut().poll(&mut cx3) {
         core::task::Poll::Ready(Err(EnterError::QueueFull)) => {}
         _ => panic!("expected QueueFull"),
@@ -89,18 +89,18 @@ fn queue_capacity_evict_oldest_discards_stale_waiter() {
 
     let w1 = futures_lite_fake_waker_id(1);
     let mut cx1 = core::task::Context::from_waker(&w1);
-    let mut f1 = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f1 = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(f1.as_mut().poll(&mut cx1).is_pending());
 
     let w2 = futures_lite_fake_waker_id(2);
     let mut cx2 = core::task::Context::from_waker(&w2);
-    let mut f2 = Box::pin(node.enter_async(3, 3, || {}));
+    let mut f2 = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(f2.as_mut().poll(&mut cx2).is_pending());
 
     // 3rd waiter evicts f1
     let w3 = futures_lite_fake_waker_id(3);
     let mut cx3 = core::task::Context::from_waker(&w3);
-    let mut f3 = Box::pin(node.enter_async(4, 4, || {}));
+    let mut f3 = std::pin::pin!(node.enter_async(4, 4, || {}));
     assert!(f3.as_mut().poll(&mut cx3).is_pending());
 
     assert_eq!(node.waiter_len(), 2);
@@ -228,7 +228,7 @@ fn enter_async_auto_and_is_expired_test() {
         .build();
 
     let fut = node.enter_async_auto(|| {});
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
     let waker = futures_lite_fake_waker();
     let mut cx = core::task::Context::from_waker(&waker);
 
@@ -311,7 +311,7 @@ fn spurious_repolls_do_not_reset_the_ttl_clock() {
         .build();
     let g1 = node.enter(1, 1, || {}).expect("first enters bulkhead");
 
-    let mut fut = Box::pin(node.enter_async(2, 2, || {}));
+    let mut fut = std::pin::pin!(node.enter_async(2, 2, || {}));
     let waker = futures_lite_fake_waker();
     let mut cx = core::task::Context::from_waker(&waker);
 

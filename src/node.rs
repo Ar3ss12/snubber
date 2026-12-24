@@ -2452,7 +2452,7 @@ mod async_poison_tests {
 
         let waker = Waker::from(Arc::new(NoopWake));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(node.enter_async(1, 1, || {}));
+        let mut fut = std::pin::pin!(node.enter_async(1, 1, || {}));
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(guard)) => {
                 guard.commit();

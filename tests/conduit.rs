@@ -174,7 +174,7 @@ fn shared_table_draft_handover_between_stages() {
 fn async_intercom_pause_and_resume_waking() {
     let (conduit, handle) = TaskConduit::<WorkerState>::pair(WorkerState::default());
 
-    let mut fut = Box::pin(conduit.wait_for_resume_async());
+    let mut fut = std::pin::pin!(conduit.wait_for_resume_async());
     let waker = fake_waker();
     let mut cx = Context::from_waker(&waker);
 
@@ -183,7 +183,7 @@ fn async_intercom_pause_and_resume_waking() {
 
     // Set Pause
     handle.send_directive(Directive::Pause);
-    let mut fut_paused = Box::pin(conduit.wait_for_resume_async());
+    let mut fut_paused = std::pin::pin!(conduit.wait_for_resume_async());
     assert_eq!(fut_paused.as_mut().poll(&mut cx), Poll::Pending);
 
     // Resume -> should return Ready(Ok(()))
@@ -192,7 +192,7 @@ fn async_intercom_pause_and_resume_waking() {
 
     // Cancel while paused -> should return Ready(Err(reason))
     handle.send_directive(Directive::Pause);
-    let mut fut_cancel = Box::pin(conduit.wait_for_resume_async());
+    let mut fut_cancel = std::pin::pin!(conduit.wait_for_resume_async());
     assert_eq!(fut_cancel.as_mut().poll(&mut cx), Poll::Pending);
 
     handle.send_directive(Directive::Cancel("remote_kill"));
@@ -285,7 +285,7 @@ fn re_poll_replaces_parked_waker_and_wakes_only_the_new_one() {
 
     let (conduit, handle) = TaskConduit::<WorkerState>::pair(WorkerState::default());
     handle.send_directive(Directive::Pause);
-    let mut fut = Box::pin(conduit.wait_for_resume_async());
+    let mut fut = std::pin::pin!(conduit.wait_for_resume_async());
 
     let old = flag_waker(&OLD);
     let mut old_cx = Context::from_waker(&old);

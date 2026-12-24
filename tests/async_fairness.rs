@@ -60,7 +60,7 @@ fn a_granted_waiter_owns_the_slot_a_fresh_arrival_cannot_steal_it() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
     assert_eq!(node.queue_depth(), 1, "B is in the queue");
 
@@ -72,7 +72,7 @@ fn a_granted_waiter_owns_the_slot_a_fresh_arrival_cannot_steal_it() {
     // FRESH task arrives.
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(
         c.as_mut().poll(&mut cx_c).is_pending(),
         "C may NOT take the reserved slot"
@@ -123,11 +123,11 @@ fn a_queued_waiter_is_never_refused_with_queue_full_after_a_wake() {
     // B and D fill the queue.
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
     let (d_wakes, d_waker) = CountingWake::new();
     let mut cx_d = Context::from_waker(&d_waker);
-    let mut d = Box::pin(node.enter_async(3, 3, || {}));
+    let mut d = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(d.as_mut().poll(&mut cx_d).is_pending(), "D parks");
     assert_eq!(node.queue_depth(), 2, "the queue is full");
 
@@ -140,7 +140,7 @@ fn a_queued_waiter_is_never_refused_with_queue_full_after_a_wake() {
     // there is NO free slot: B holds the reservation.
     let (x_wakes, x_waker) = CountingWake::new();
     let mut cx_x = Context::from_waker(&x_waker);
-    let mut x = Box::pin(node.enter_async(4, 4, || {}));
+    let mut x = std::pin::pin!(node.enter_async(4, 4, || {}));
     assert!(
         x.as_mut().poll(&mut cx_x).is_pending(),
         "X queues behind the reservation"
@@ -149,7 +149,7 @@ fn a_queued_waiter_is_never_refused_with_queue_full_after_a_wake() {
 
     // The queue is full: a LATE arrival is the one refused — not the task
     // that has been waiting since the first one.
-    let mut late = Box::pin(node.enter_async(5, 5, || {}));
+    let mut late = std::pin::pin!(node.enter_async(5, 5, || {}));
     match late.as_mut().poll(&mut cx_x) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         Poll::Ready(Err(err)) => {
@@ -199,7 +199,7 @@ fn a_cancelled_grant_returns_the_slot_and_hands_the_baton_on() {
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
 
     guard.commit();
@@ -243,7 +243,7 @@ fn a_zero_queue_capacity_refuses_immediately_without_parking() {
 
     let (_wakes, waker) = CountingWake::new();
     let mut cx = Context::from_waker(&waker);
-    let mut f = Box::pin(node.enter_async(2, 2, || {}));
+    let mut f = std::pin::pin!(node.enter_async(2, 2, || {}));
     match f.as_mut().poll(&mut cx) {
         Poll::Ready(Err(EnterError::QueueFull)) => {}
         Poll::Ready(Err(err)) => panic!("a disabled queue must refuse, got {err:?}"),
@@ -320,11 +320,11 @@ fn the_waiter_queue_is_served_in_order() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending());
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(c.as_mut().poll(&mut cx_c).is_pending());
 
     guard.commit();
@@ -362,7 +362,7 @@ fn an_abort_settles_into_a_reservation_not_a_hint() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
 
     guard.abort("planned");
@@ -372,7 +372,7 @@ fn an_abort_settles_into_a_reservation_not_a_hint() {
     // The stolen window: a fresh arrival may NOT take the reserved slot.
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(
         c.as_mut().poll(&mut cx_c).is_pending(),
         "C may NOT take the reserved slot"
@@ -424,12 +424,12 @@ fn a_granted_waiter_refused_by_the_breaker_gives_the_slot_back() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
 
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
 
     guard.commit();
@@ -479,12 +479,12 @@ fn a_granted_waiter_refused_by_memory_pressure_gives_the_slot_back() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
 
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
 
     guard.commit();
@@ -537,12 +537,12 @@ fn a_granted_waiter_whose_lease_expired_gives_the_slot_back() {
 
     let (b_wakes, b_waker) = CountingWake::new();
     let mut cx_b = Context::from_waker(&b_waker);
-    let mut b = Box::pin(node.enter_async(2, 2, || {}));
+    let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
     assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
 
     let (c_wakes, c_waker) = CountingWake::new();
     let mut cx_c = Context::from_waker(&c_waker);
-    let mut c = Box::pin(node.enter_async(3, 3, || {}));
+    let mut c = std::pin::pin!(node.enter_async(3, 3, || {}));
     assert!(c.as_mut().poll(&mut cx_c).is_pending(), "C parks");
 
     guard.commit();
@@ -611,7 +611,7 @@ fn a_fresh_arrival_cannot_barge_in_front_of_a_queued_waiter() {
         // B parks: it is announced and queued.
         let (b_wakes, b_waker) = CountingWake::new();
         let mut cx_b = Context::from_waker(&b_waker);
-        let mut b = Box::pin(node.enter_async(2, 2, || {}));
+        let mut b = std::pin::pin!(node.enter_async(2, 2, || {}));
         assert!(b.as_mut().poll(&mut cx_b).is_pending(), "B parks");
         assert_eq!(node.queue_depth(), 1, "B is in the queue");
 
