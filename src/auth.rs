@@ -194,12 +194,14 @@ pub struct SipHasher {
 ///
 /// The total carries the trailing padding to the alignment of `u64`:
 /// 8-byte alignment gives 48, 4-byte alignment (x86) gives 44.
-const _: () = assert!(core::mem::size_of::<SipHasher>()
-    == if core::mem::align_of::<u64>() == 8 {
-        48
-    } else {
-        44
-    });
+const _: () = assert!(
+    core::mem::size_of::<SipHasher>()
+        == if core::mem::align_of::<u64>() == 8 {
+            48
+        } else {
+            44
+        }
+);
 
 impl core::fmt::Debug for SipHasher {
     /// Prints NO state: `v0` and `v1` are the key XORed with a CONSTANT,
