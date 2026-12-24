@@ -159,10 +159,10 @@ jobs:
           cargo fmt --check --manifest-path templates/axum_gate/Cargo.toml
           cargo fmt --check --manifest-path templates/tokio_lease/Cargo.toml
 
-      - name: Template suite: the HTTP perimeter
+      - name: "Template suite: the HTTP perimeter"
         run: cargo test --locked --manifest-path templates/axum_gate/Cargo.toml
 
-      - name: Template suite: the async transaction
+      - name: "Template suite: the async transaction"
         run: cargo test --locked --manifest-path templates/tokio_lease/Cargo.toml
 
   # 1b. MSRV FLOOR: the library must build on the declared `rust-version`.
