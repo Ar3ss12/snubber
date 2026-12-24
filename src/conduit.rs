@@ -5,13 +5,14 @@
 //! same queue; no external dependency and no `unsafe`.
 
 use core::future::Future;
+use core::num::NonZeroU64;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 /// Directives sent by the caller/observer to the executing worker.
-#[must_use = "IGNORING DIRECTIVES INVITES DEADLOCK: match Proceed/Pause/Cancel/SkipStage/Preempted — never drop the verdict sight unseen"]
+#[must_use = "ignoring a directive invites deadlock: match it, never drop the verdict sight unseen"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Directive {
@@ -59,18 +60,20 @@ struct IntercomInner<S, D> {
     state: RwLock<S>,
     draft: Mutex<Option<D>>,
     conflated: AtomicU64,
+    /// The next waiter identity: one per parked future, never reused.
+    next_waker_id: AtomicU64,
     condvar: Condvar,
     wakers: Mutex<Vec<ParkedResumeWaker>>,
 }
 
-/// A parked `ResumeFuture` waiter: the waker plus an identity flag minted
-/// per future. Identity (`Arc::ptr_eq`) — not `will_wake` — drives dedup
+/// A parked `ResumeFuture` waiter: the waker plus the identity minted
+/// per future. Identity (a unique id) — not `will_wake` — drives dedup
 /// and `Drop` removal: two futures polled by one task share a waker, so a
 /// `will_wake` scan would cross-match and a sibling's cancellation would
 /// erase this entry (same class as the node's waiter queue, node.rs).
 struct ParkedResumeWaker {
     waker: Waker,
-    identity: Arc<AtomicBool>,
+    id: NonZeroU64,
 }
 
 /// The worker's task conduit gateway inside the executing task.
@@ -99,6 +102,7 @@ impl<S, D> TaskConduit<S, D> {
             state: RwLock::new(initial_state),
             draft: Mutex::new(None),
             conflated: AtomicU64::new(0),
+            next_waker_id: AtomicU64::new(1),
             condvar: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
         });
@@ -125,35 +129,39 @@ impl<S, D> TaskConduit<S, D> {
 
     /// Fast, non-blocking check for pending directives from the caller.
     pub fn check_directive(&self) -> Directive {
-        match self.inner.directive.load(Ordering::Acquire) {
+        self.directive_from_word(self.inner.directive.load(Ordering::Acquire))
+    }
+
+    /// Map one loaded directive word to its `Directive`.
+    fn directive_from_word(&self, word: u8) -> Directive {
+        match word {
             DIR_PAUSE => Directive::Pause,
-            DIR_CANCEL => {
-                let reason = self
-                    .inner
-                    .cancel_reason
-                    .lock()
-                    .map(|r| *r)
-                    .unwrap_or_else(|poisoned| *poisoned.into_inner())
-                    .unwrap_or("cancelled");
-                Directive::Cancel(reason)
-            }
+            DIR_CANCEL => Directive::Cancel(self.cancel_reason_or("cancelled")),
             DIR_SKIP_STAGE => {
-                // Auto-acknowledge skip directive back to proceed
-                self.inner.directive.store(DIR_PROCEED, Ordering::Release);
+                // Auto-acknowledge skip back to proceed. CAS, not a blind
+                // store: a Cancel/Pause/Preempted that landed between the
+                // load and this acknowledge must win, not be overwritten.
+                let _ = self.inner.directive.compare_exchange(
+                    DIR_SKIP_STAGE,
+                    DIR_PROCEED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 Directive::SkipStage
             }
-            DIR_PREEMPTED => {
-                let reason = self
-                    .inner
-                    .cancel_reason
-                    .lock()
-                    .map(|r| *r)
-                    .unwrap_or_else(|poisoned| *poisoned.into_inner())
-                    .unwrap_or("preempted");
-                Directive::Preempted(reason)
-            }
+            DIR_PREEMPTED => Directive::Preempted(self.cancel_reason_or("preempted")),
             _ => Directive::Proceed,
         }
+    }
+
+    /// The stop reason stored with the directive, through a poisoned lock.
+    fn cancel_reason_or(&self, fallback: &'static str) -> &'static str {
+        self.inner
+            .cancel_reason
+            .lock()
+            .map(|r| *r)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+            .unwrap_or(fallback)
     }
 
     /// Synchronously wait until caller resumes or cancels. Blocks current OS thread using `Condvar`.
@@ -162,21 +170,50 @@ impl<S, D> TaskConduit<S, D> {
     /// issues `condvar.notify_all()`. Spurious wakeups re-check the
     /// directive word, so exit latency is one context switch, not a quantum.
     pub fn wait_for_resume(&self) -> Result<(), &'static str> {
+        match self.wait_for_wake() {
+            Directive::Cancel(reason) | Directive::Preempted(reason) => Err(reason),
+            _ => Ok(()),
+        }
+    }
+
+    /// Sleep on the condvar while `Pause` is armed, then return the one
+    /// directive that released the worker.
+    ///
+    /// The directive word and the reason are read together under
+    /// `cancel_reason`: `send_directive(Cancel|Preempted)` writes both
+    /// under that lock. A second `check_directive()` after the wake would
+    /// consume a `SkipStage` that raced in, or pair the old reason with a
+    /// newer word.
+    fn wait_for_wake(&self) -> Directive {
         let mut reason_guard = self
             .inner
             .cancel_reason
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        while self.inner.directive.load(Ordering::Acquire) == DIR_PAUSE {
+        let mut word = self.inner.directive.load(Ordering::Acquire);
+        while word == DIR_PAUSE {
             reason_guard = self
                 .inner
                 .condvar
                 .wait(reason_guard)
                 .unwrap_or_else(|p| p.into_inner());
+            word = self.inner.directive.load(Ordering::Acquire);
         }
-        match self.inner.directive.load(Ordering::Acquire) {
-            DIR_CANCEL | DIR_PREEMPTED => Err(reason_guard.unwrap_or("cancelled")),
-            _ => Ok(()),
+        match word {
+            DIR_CANCEL => Directive::Cancel(reason_guard.unwrap_or("cancelled")),
+            DIR_PREEMPTED => Directive::Preempted(reason_guard.unwrap_or("preempted")),
+            DIR_SKIP_STAGE => {
+                // Same atomic acknowledge as `check_directive`: a newer
+                // Cancel/Pause/Preempted that raced in must survive.
+                let _ = self.inner.directive.compare_exchange(
+                    DIR_SKIP_STAGE,
+                    DIR_PROCEED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                Directive::SkipStage
+            }
+            _ => Directive::Proceed,
         }
     }
 
@@ -208,19 +245,13 @@ impl<S, D> TaskConduit<S, D> {
     /// }
     /// ```
     pub fn wait_while_paused(&self) -> Directive {
-        // Fast path: no pause armed.
-        match self.check_directive() {
-            Directive::Pause => {}
-            other => return other,
+        // Fast path: no pause armed — classify the word once.
+        let word = self.inner.directive.load(Ordering::Acquire);
+        if word != DIR_PAUSE {
+            return self.directive_from_word(word);
         }
-        // Slow path: kernel sleep; Cancel/Preempted surface as Err(reason).
-        match self.wait_for_resume() {
-            Ok(()) => self.check_directive(),
-            Err(reason) => match self.check_directive() {
-                Directive::Preempted(_) => Directive::Preempted(reason),
-                _ => Directive::Cancel(reason),
-            },
-        }
+        // Slow path: kernel sleep; the wake returns the exact directive.
+        self.wait_for_wake()
     }
 
     /// Publish an intermediate draft artifact onto the shared table.
@@ -306,23 +337,7 @@ impl<S, D> TaskHandle<S, D> {
             Directive::Pause => {
                 self.inner.directive.store(DIR_PAUSE, Ordering::Release);
             }
-            Directive::Cancel(reason) => {
-                // A poisoned reason cell still holds a valid slot. `.ok()`
-                // silently dropped the caller's reason and `wait_for_resume`
-                // fell back to the generic "cancelled" — recover, never
-                // discard the directive payload.
-                let mut reason_lock = match self.inner.cancel_reason.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                *reason_lock = Some(reason);
-                self.inner.directive.store(DIR_CANCEL, Ordering::Release);
-                // Notify while already holding `cancel_reason` (see
-                // `notify_sync`): same lost-wakeup discipline, no re-lock.
-                self.inner.condvar.notify_all();
-                drop(reason_lock);
-                self.wake_async();
-            }
+            Directive::Cancel(reason) => self.send_stop(DIR_CANCEL, reason),
             Directive::SkipStage => {
                 self.inner
                     .directive
@@ -330,18 +345,27 @@ impl<S, D> TaskHandle<S, D> {
                 Self::notify_sync(&self.inner);
                 self.wake_async();
             }
-            Directive::Preempted(reason) => {
-                let mut reason_lock = match self.inner.cancel_reason.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                *reason_lock = Some(reason);
-                self.inner.directive.store(DIR_PREEMPTED, Ordering::Release);
-                self.inner.condvar.notify_all();
-                drop(reason_lock);
-                self.wake_async();
-            }
+            Directive::Preempted(reason) => self.send_stop(DIR_PREEMPTED, reason),
         }
+    }
+
+    /// Publish a stop directive (`Cancel` or `Preempted`) with its reason.
+    fn send_stop(&self, code: u8, reason: &'static str) {
+        // A poisoned reason cell still holds a valid slot. `.ok()`
+        // silently dropped the caller's reason and `wait_for_resume`
+        // fell back to the generic "cancelled" — recover, never
+        // discard the directive payload.
+        let mut reason_lock = match self.inner.cancel_reason.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *reason_lock = Some(reason);
+        self.inner.directive.store(code, Ordering::Release);
+        // Notify while already holding `cancel_reason` (see
+        // `notify_sync`): same lost-wakeup discipline, no re-lock.
+        self.inner.condvar.notify_all();
+        drop(reason_lock);
+        self.wake_async();
     }
 
     /// Resume a paused worker (wakes sync condvar and async wakers).
@@ -414,15 +438,18 @@ impl<S, D> TaskHandle<S, D> {
 /// released, because dropping a `Waker` runs foreign executor code.
 pub struct ResumeFuture<S, D> {
     inner: Arc<IntercomInner<S, D>>,
-    identity: Option<Arc<AtomicBool>>,
+    identity: Option<NonZeroU64>,
 }
 
 impl<S, D> Drop for ResumeFuture<S, D> {
     fn drop(&mut self) {
-        if let Some(flag) = self.identity.take() {
+        if let Some(id) = self.identity.take() {
             // Identity-matched removal: only THIS future's entry is
             // retired, never a sibling's (a shared waker would make a
             // `will_wake`-based retain erase both).
+            //
+            // A future that resolved in `poll` clears its identity there,
+            // so this Drop takes no lock at all.
             //
             // Find under the lock, drop after it: the retired entry owns a
             // `Waker`, whose Drop runs executor code and may take executor
@@ -431,13 +458,13 @@ impl<S, D> Drop for ResumeFuture<S, D> {
             let removed = match self.inner.wakers.lock() {
                 Ok(mut wakers) => wakers
                     .iter()
-                    .position(|q| Arc::ptr_eq(&q.identity, &flag))
+                    .position(|q| q.id == id)
                     .map(|pos| wakers.swap_remove(pos)),
                 Err(poisoned) => {
                     let mut wakers = poisoned.into_inner();
                     wakers
                         .iter()
-                        .position(|q| Arc::ptr_eq(&q.identity, &flag))
+                        .position(|q| q.id == id)
                         .map(|pos| wakers.swap_remove(pos))
                 }
             };
@@ -450,26 +477,22 @@ impl<S, D> Future for ResumeFuture<S, D> {
     type Output = Result<(), &'static str>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Unpin: the only field is an Arc plus an Option<Waker>.
+        // Unpin: the only fields are an Arc and an Option<NonZeroU64>.
         let this = self.get_mut();
-        // P0 fix: read the directive WHILE holding the wakers lock.
-        //
-        // wake_async() also acquires the wakers lock before draining.
-        // This makes "write directive → drain wakers" and
-        // "read directive → push waker" mutually exclusive:
-        //
-        //   Case A — controller wins the lock first:
-        //     writes PROCEED → drains (empty list) → releases lock.
-        //     poller takes lock → sees PROCEED → Ready(Ok(())), no waker pushed.
-        //
-        //   Case B — poller wins the lock first:
-        //     reads PAUSE → pushes waker → returns Pending → releases lock.
-        //     controller takes lock → drains → wakes the task.
-        //
-        // The previous "register-then-read" approach had a gap between
-        // release of wakers lock and the directive load, leaving Case A
-        // open: controller could drain (empty list) before poller pushed,
-        // and poller would park forever.
+        // Fast path: nothing parked and no pause armed. No waker clone and
+        // no queue lock. A `Pause` can only be armed after this load, and
+        // this poll has already returned `Ready`, so the future never
+        // comes back; the linearization is clean.
+        if this.identity.is_none() {
+            match this.inner.directive.load(Ordering::Acquire) {
+                DIR_PROCEED | DIR_SKIP_STAGE => return Poll::Ready(Ok(())),
+                _ => {}
+            }
+        }
+        // Read the directive WHILE holding the wakers lock: `wake_async`
+        // also takes it before draining, so "write directive → drain" and
+        // "read directive → push waker" are mutually exclusive — either the
+        // drain sees the pushed waker, or the poll sees the new directive.
         // Clone before the lock: `Waker::clone` runs foreign vtable code
         // and may allocate; no executor code under the wakers mutex.
         let waker = cx.waker().clone();
@@ -481,9 +504,9 @@ impl<S, D> Future for ResumeFuture<S, D> {
         match dir {
             DIR_PAUSE => {
                 // Identity dedup: repeated polls of THIS future update its
-                // own entry (matched by the minted flag), never a sibling's.
-                if let Some(flag) = this.identity.as_ref() {
-                    if let Some(slot) = wakers.iter_mut().find(|q| Arc::ptr_eq(&q.identity, flag)) {
+                // own entry (matched by its id), never a sibling's.
+                if let Some(id) = this.identity {
+                    if let Some(slot) = wakers.iter_mut().find(|q| q.id == id) {
                         // Drop the replaced waker after the lock: its Drop
                         // runs executor code and may take executor locks.
                         let old = core::mem::replace(&mut slot.waker, waker);
@@ -492,32 +515,51 @@ impl<S, D> Future for ResumeFuture<S, D> {
                         return Poll::Pending;
                     }
                 }
-                let flag = Arc::new(AtomicBool::new(false));
-                this.identity = Some(Arc::clone(&flag));
-                wakers.push(ParkedResumeWaker {
-                    waker,
-                    identity: flag,
-                });
+                // One id per parked future, never reused. `fetch_add` can
+                // wrap to zero after 2^64 parks; `MIN` keeps it non-zero.
+                let id = NonZeroU64::new(this.inner.next_waker_id.fetch_add(1, Ordering::Relaxed))
+                    .unwrap_or(NonZeroU64::MIN);
+                this.identity = Some(id);
+                wakers.push(ParkedResumeWaker { waker, id });
                 // Remember the pushed entry so Drop can retire it.
                 Poll::Pending
             }
-            DIR_CANCEL | DIR_PREEMPTED => {
-                // The entry is about to resolve; nothing is parked anymore.
-                let reason = {
-                    let r = match this.inner.cancel_reason.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    (*r).unwrap_or("cancelled")
+            _ => {
+                // Resolving: no entry stays parked. Retire it under the
+                // lock we already hold (if `wake_async` has not drained it
+                // yet), clear the identity so Drop is lock-free, and drop
+                // the wakers lock BEFORE touching `cancel_reason` — the
+                // two mutexes are never nested in this order.
+                let removed = match this.identity.take() {
+                    Some(id) => wakers
+                        .iter()
+                        .position(|q| q.id == id)
+                        .map(|pos| wakers.swap_remove(pos)),
+                    None => None,
                 };
-                Poll::Ready(Err(reason))
+                drop(wakers);
+                drop(removed);
+                match dir {
+                    DIR_CANCEL | DIR_PREEMPTED => {
+                        let fallback = if dir == DIR_PREEMPTED {
+                            "preempted"
+                        } else {
+                            "cancelled"
+                        };
+                        let reason = match this.inner.cancel_reason.lock() {
+                            Ok(g) => *g,
+                            Err(poisoned) => *poisoned.into_inner(),
+                        };
+                        Poll::Ready(Err(reason.unwrap_or(fallback)))
+                    }
+                    _ => Poll::Ready(Ok(())),
+                }
             }
-            _ => Poll::Ready(Ok(())),
         }
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod waker_drop_tests {
     use super::*;
@@ -589,7 +631,7 @@ mod waker_drop_tests {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // tests exercise the panic paths on purpose; the unwinds ARE the contract
 mod poison_tests {
