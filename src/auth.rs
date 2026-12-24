@@ -191,7 +191,13 @@ pub struct SipHasher {
 /// bytes. The counters are bytes, not `usize`: the spec's length byte is
 /// the length modulo 256, and a `usize` counter saturates on a 32-bit
 /// target and freezes that byte at 0xff.
-const _: () = assert!(core::mem::size_of::<SipHasher>() == 48);
+///
+/// The total carries the trailing padding to the alignment of `u64`:
+/// 8-byte alignment gives 48, 4-byte alignment (x86) gives 44.
+const _: () = assert!(
+    core::mem::size_of::<SipHasher>()
+        == if core::mem::align_of::<u64>() == 8 { 48 } else { 44 }
+);
 
 impl core::fmt::Debug for SipHasher {
     /// Prints NO state: `v0` and `v1` are the key XORed with a CONSTANT,
